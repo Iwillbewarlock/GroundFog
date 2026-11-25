@@ -41,31 +41,27 @@ namespace RaymarchShaders
 		float prevPos[4];       // kTemporalPS: xyz = this PosAdjust - last frame's (to turn this frame's relative positions into last frame's), w = 1 if the history is usable
 		float temporal[4];      // kTemporalPS (ini [Render] TemporalBlend etc.): x = weight of this frame (0 = off), y = distance tolerance, z = 1 clamp history to the neighbours
 		float prevEye[4];       // kTemporalPS: xyz = last frame's eye relative to last frame's PosAdjust (from the inverse of prevViewProj)
-		float tune2[4];         // tests (2026-11-16, all 0 = as before): x = NoisePattern (1 = golden-ratio phase), y = that phase (0 - 1), z = DepthPick (1 = checkerboard min/max)
+		float tune2[4];         // tests (2026-11-16, all 0 = as before): x = NoisePattern (1 = golden-ratio phase), y = that phase (0 - 1), z = DepthPick (1 = checkerboard min/max), w = AutoBench bits (1 = no detail noise read, 2 = no early stop, 4 = no churn read)
 		float sunShadow[4];     // SunShadow (2026-11-17): x = strength (0 = off: the brightness is the height fraction, as before), y = blend toward
 		                        // the sunlit look (0 - 1: the sun's reach on the layer x day), z = lowest sun slant (sin of the elevation), w = 1 if SunCols (t12) is this frame's
 		float shadowProj0[16];  // the game's sun shadow, cascade 0: absolute world position (row vector) -> shadow map uv and depth (raw lightTransform)
 		float shadowProj1[16];  // cascade 1
 		float shadowSplit[4];   // x, y = cascade 0 and 1 end distances (units from the eye), z, w = their slices in the shadow map array (t13)
-		float shadowUse[4];     // x = 1 if the sun shadow map is valid this frame, y = depth bias, z = ShadowMatrixMode (diagnosis), w unused
+		float shadowUse[4];     // x = 1 if the sun shadow map is valid this frame, y = depth bias, z = ShadowMatrixMode (diagnosis), w = SceneShadow (0 = off)
 		float lightPos[16][4];  // LocalLights: xyz = the light relative to PosAdjust, w = radius (units)
 		float lightCol[16][4];  // rgb = colour x fade x LOD dimmer (working space), w unused
-		float lightInfo[4];     // x = lights in use (0 = off), y = strength x day dimming (ini [Render] LocalLightStrength), z = LocalLightReach
-		float misc[4];          // x = BankAmount (0 = off; the far tier's banks, as CSColumn's), y, z, w unused
+		float lightInfo[4];     // x = lights in use (0 = off), y = strength x day dimming (ini [Render] LocalLightStrength), z = LocalLightReach, w = 1: glow from the half-resolution pass (LocalLightHalfRes)
+		float misc[4];          // x = BankAmount (0 = off; the far tier's banks, as CSColumn's), y = tubes in use (TubeSetup), z = tube edge noise (0 = off; TubeCut), w = field time (s) for it
+		float tubes[24][2][4];  // tunnel mode (WindField::TubeRows): per row start x, y, z, radius there; end x, y, z, radius there (world)
+		float fluff[4];         // 3D volumetric shape (2026-11-20, roxorvic fog-v3): x = FluffAmount (0 = legacy), y = SkySelfShade (0 = off), z = depth ref (Thickness), w = EdgeTolerance (0 = legacy 0.15)
+		float fluff2[4];        // bindings: x = 1 if NoiseVol (t14) bound, y = 1 if VelCols (t15) bound, z = 1 if FogField (t16) bound, w = the fog's highest top over its ground (LocalGlowFog's band)
+		float fluff3[4];        // x, y = base wind (units/s), z = gust allowance (units/s): churn = |velocity - base| - allowance (0 below);
+		                        // w = BankDensity (0 = the density W is not scaled by the banks, as before)
 	};
-	static_assert(sizeof(RayCB) == 16 * 77);
+	inline constexpr int kMaxTubes = 24;   // = Streaks::kMaxRows and MAX_TUBES in the shader
+	static_assert(sizeof(RayCB) == 16 * (80 + 2 * kMaxTubes));
 	inline constexpr int kMaxLocalLights = 16;
 
-	// LocalLights: how much fog a light stands in, against the fog at the ground: the layer's profile (ProfileDensity's
-	// shape, exp(-a h / H)) at the light's height h over the ground, 1 at or under the ground, 0 from the layer's top H
-	// up. A light scatters only where there is fog round it (H-ll4, in game 2026-11-17: the torch in the player's hand,
-	// always next to the camera, tinted the fog in every direction, as the halo is integrated along the whole ray).
-	inline float LightFogWeight(float a_h, float a_H, float a_a)
-	{
-		if (!(a_H > 1.0f)) return 0.0f;
-		if (a_h <= 0.0f) return 1.0f;
-		return a_h < a_H ? std::exp(-std::max(a_a, 1e-3f) * a_h / a_H) : 0.0f;
-	}
 	inline constexpr float kUpperSteepnessCpp = 1.0f;   // the HLSL kUpperSteepness (the tall layer's profile)
 
 	inline constexpr const char* kCommon = R"(
@@ -96,16 +92,20 @@ cbuffer RayCB : register(b0)
 	float4 PrevPos;    // kTemporalPS: xyz = PosAdjust now - PosAdjust then, w = 1 if the history is usable
 	float4 TemporalP;  // kTemporalPS: x = this frame's weight (0 = off), y = distance tolerance, z = 1 clamp history
 	float4 PrevEye;    // kTemporalPS: xyz = last frame's eye relative to last frame's PosAdjust
-	float4 Tune2;      // tests: x = NoisePattern (1 = IGN plus golden-ratio phase .y), z = DepthPick (1 = checkerboard min/max)
+	float4 Tune2;      // tests: x = NoisePattern (1 = IGN plus golden-ratio phase .y), z = DepthPick (1 = checkerboard min/max), w = AutoBench bits (1 = no detail noise read, 2 = no early stop, 4 = no churn read)
 	float4 SunShadowP; // SunShadow: x = strength (0 = off), y = blend toward the sunlit look, z = lowest sun slant, w = 1 if SunCols is valid
 	row_major float4x4 ShadowProj0;   // the game's sun shadow cascades: float4(absolute world, 1) x M = (uv, depth)
 	row_major float4x4 ShadowProj1;
 	float4 ShadowSplit; // x, y = cascade end distances, z, w = their slices in SunShadowMap
-	float4 ShadowUse;   // x = 1 valid, y = depth bias, z = ShadowMatrixMode (bit 0: M x v instead of v x M; bit 1: relative to PosAdjust)
+	float4 ShadowUse;   // x = 1 valid, y = depth bias, z = ShadowMatrixMode (bit 0: M x v instead of v x M; bit 1: relative to PosAdjust), w = SceneShadow
 	float4 LightPos[16];   // LocalLights: xyz relative to PosAdjust, w = radius
 	float4 LightCol[16];   // rgb colour x fade x dimmer
-	float4 LightInfo;      // x = count (0 = off), y = strength x day dimming, z = reach (radius multiplier)
-	float4 Misc;           // x = BankAmount (0 = off)
+	float4 LightInfo;      // x = count (0 = off), y = strength x day dimming, z = reach (radius multiplier), w = 1: the composite takes the glow from GlowTex (the half-resolution pass kGlowPS)
+	float4 Misc;           // x = BankAmount (0 = off), y = tubes in use (TubeSetup), z = tube edge noise (0 = off), w = time (s)
+	float4 Tubes[48];      // MAX_TUBES x 2: start xyz + radius, end xyz + radius (world)
+	float4 Fluff;          // x = FluffAmount (0 = off), y = SkySelfShade (0 = off), z = depth ref (Thickness), w = EdgeTolerance (0 = legacy 0.15)
+	float4 Fluff2;         // x = NoiseVol bound, y = VelCols bound, z = FogField bound, w = highest fog top over the ground (units)
+	float4 Fluff3;         // xy = base wind, z = gust allowance (churn), w = BankDensity
 };
 
 static const float kUnitsPerMetre = 70.0;
@@ -115,12 +115,6 @@ struct VSOut
 	float4 pos : SV_POSITION;
 	float2 uv  : TEXCOORD0;
 };
-
-float LinearDepth(float d)
-{
-	const float denom = d - DepthP.x;
-	return abs(denom) > 1e-7 ? DepthP.y / denom : 1e9;
-}
 )";
 
 	inline constexpr const char* kVS = R"(
@@ -140,9 +134,86 @@ Texture2D<float4> Columns    : register(t1);   // H, W, ground z * known, known
 Texture2D<float2> UpperCols  : register(t4);   // the tall layer (steam, pooled fog): H x known, W x known; unbound = none
 Texture2D<float4> SunCols    : register(t12);  // SunShadow: optical depth toward the sun at 0, 1/3, 2/3, 1 of the cell's top (kSunColsCS)
 Texture2DArray<float> SunShadowMap : register(t13);   // the game's sun shadow map array (depthStencils[kSHADOWMAPS]); read only while ShadowUse.x = 1
+Texture3D<float2> NoiseVol   : register(t14);  // 32^3 R8G8_UNORM: R = ClumpNoise (4 cells), G = Noise (8 cells); read when Fluff2.x > 0.5
+Texture2D<float2> VelCols    : register(t15);  // wind velocity (units/s) for churn lift; read when Fluff2.y > 0.5
+Texture2D<float2> FogField   : register(t16);  // simulated fog (x = rho, y = delta) for settled-depth self-shadow; read when Fluff2.z > 0.5
 SamplerState      LinearClamp : register(s0);
 SamplerComparisonState ShadowCmp : register(s1);      // less-equal comparison, linear
+SamplerState      LinearWrap  : register(s2);  // wrapping linear sampler for NoiseVol
 static const float kUpperSteepness = 1.0;      // gentler than the low layer: pooled fog and steam keep more density up high
+
+// 3D volumetric shape constants (after roxorvic's Community Shaders fluid-field/fog-v3, GroundFogCS.hlsl, GPL-3.0, used with permission).
+static const float kFluffSpanXY    = 320.0;
+static const float kFluffSpanZ     = 160.0;
+static const float kFluffRise      = 12.0;
+static const float kFluffBillow    = 0.45;
+static const float kFluffLift      = 0.35;
+static const float kFluffLiftSpd   = 60.0;
+static const float kFluffClumping  = 0.7;
+static const float kFluffWispReach = 1.0;
+static const float kFluffWispDens  = 0.35;
+static const float kFluffReachMax  = 1.0 + kFluffBillow + kFluffLift + kFluffWispReach;
+static const float kStopTransmit   = 0.005;  // the march stops once this little of the scene behind is left (MarchPixel)
+
+// Two-scale 3D tiling noise (clumps 0.6 + fine detail 0.4), drifting with base wind and rising slowly.
+// Fades high-frequency detail toward 0.5 when a march step exceeds the lattice size to avoid far shimmer.
+float FluffNoise(float3 a_world, float a_stepLen)
+{
+	if (!(Fluff2.x > 0.5)) return 0.5;
+	const float3 p = float3(a_world.xy - FarN.xy, a_world.z - Misc.w * kFluffRise) / float3(kFluffSpanXY, kFluffSpanXY, kFluffSpanZ);
+	const float  clumpFade = 1.0 - smoothstep(260.0, 680.0, a_stepLen);
+	const float  detailFade = 1.0 - smoothstep(160.0, 400.0, a_stepLen);
+	const float  c = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, p, 0).r, clumpFade);
+	// AutoBench "detail noise off" (Tune2.w bit 1): what the second volume read costs
+	const float  d = fmod(Tune2.w, 2.0) > 0.5 ? 0.5 : lerp(0.5, NoiseVol.SampleLevel(LinearWrap, p * 2.3 + 0.13, 0).g, detailFade);
+	return c * 0.6 + d * 0.4;
+}
+
+// The air stirred beyond the base wind and its normal gusts (units/s): the plain wind and gusts alone lifted the whole
+// field's top (the absolute speed is 42-63 in ordinary weather against kFluffLiftSpd 60; reviewer 2026-11-21).
+float FluffChurn(float2 a_cuv)
+{
+	if (!(Fluff2.y > 0.5) || Tune2.w > 3.5) return 0.0;   // Tune2.w bit 4: AutoBench "churn read off"
+	return max(length(VelCols.SampleLevel(LinearClamp, a_cuv, 0) - Fluff3.xy) - Fluff3.z, 0.0);
+}
+
+// The fluff column (shared by the march and FogSigmaAt so both see the same fog; reviewer and Codex 2026-11-21):
+// - the body is the plain profile (ProfileDensity, steepness FogP.y) stretched over the billowing top, so it still
+//   integrates to W exactly (the old body lerp(1.5, 0.45) x clumps integrated to about 0.72 W and ignored the
+//   steepness), times FluffClumps, whose mean is 1 (NoiseVolume normalises each channel to a mean of 0.5);
+// - wisps over the top, fading to nothing at FluffWispTop (capped at H x kFluffReachMax, the march box's reach: past it
+//   they were cut off flat).
+float FluffTop(float a_H, float a_ground, float a_noise, float a_puff, float a_churnF)
+{
+	return clamp(a_H * (1.0 + kFluffBillow * a_puff * (a_noise * 2.0 - 1.0) + kFluffLift * a_churnF), 1.0, max(Box.y - a_ground, a_H));
+}
+
+float FluffClumps(float a_up, float a_noise)
+{
+	return 1.0 + kFluffClumping * a_up * (2.0 * a_noise - 1.0);   // 0.3 - 1.7 at the top, mean 1
+}
+
+float FluffWispTop(float a_top, float a_H)
+{
+	return max(min(a_top * (1.0 + kFluffWispReach), a_H * kFluffReachMax), a_top + 1.0);
+}
+
+// Wisp density over the top, relative to the column's mean density W / H.
+float FluffWisp(float a_h, float a_top, float a_wTop, float a_noise, float a_puff, float a_churnF)
+{
+	if (a_h < a_top || a_h >= a_wTop) return 0.0;
+	return kFluffWispDens * (a_puff + a_churnF) * saturate(a_noise * 4.0 - 2.6) * (1.0 - smoothstep(a_top, a_wTop, a_h));
+}
+
+// Undisturbed-to-current fog multiplier (eq / rho >= 1) so self-shadowing over a thinned wake uses settled depth
+// rather than lighting the wake up brighter than surrounding fog (roxorvic fog-v3 4c).
+float SettledRatio(float2 a_cuv)
+{
+	if (!(Fluff2.z > 0.5)) return 1.0;
+	const float2 ff = FogField.SampleLevel(LinearClamp, a_cuv, 0);
+	const float  eq = max(ff.x - ff.y, 0.0);
+	return clamp(eq / max(ff.x, 0.05), 1.0, 8.0);
+}
 
 // Interleaved gradient noise (Jimenez 2014): per-pixel start offset hides the banding of few steps. FogP.z is the
 // frame number mod 64, so the pattern stays exact however long the game runs.
@@ -263,6 +334,270 @@ float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_
 	const float rho = a_W / (a_H / kUnitsPerMetre) * ProfileDensity(a_h, a_H, a_a);
 	return FogP.x * a_k * rho * (a_stepLen / kUnitsPerMetre);
 }
+)" R"(
+// 3D volumetric profile optical depth for a low-layer column (after roxorvic's FogAt; GPL-3.0, used with permission):
+// the body over [0, top] (FluffTop: billowing with the noise, lifted where the air is stirred) is LayerTau's exact
+// integral of the plain profile stretched to the top (a_plainTop, also what the tunnel cut is measured against) times
+// FluffClumps at the step's height; the wisps over the top are returned apart (a_wisp; their own midpoint over the
+// part of the step in their band). Returns the body.
+float FluffLayerTau(float3 a_world, float2 a_cuv, float a_ground, float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k,
+	float a_stepLen, float a_dz, out float a_top, out float a_wisp, out float a_plainTop)
+{
+	a_top = a_H;
+	a_wisp = 0.0;
+	a_plainTop = 0.0;
+	float body = 0.0;
+	if (a_H >= 1.0 && a_W > 0.0 && max(a_ha, a_hb) > 0.0 && min(a_ha, a_hb) < a_H * kFluffReachMax) {
+		const float noise = FluffNoise(a_world, a_stepLen);
+		const float churnF = saturate(FluffChurn(a_cuv) / kFluffLiftSpd);
+		const float puff = saturate(a_H / max(Fluff.z, 1.0));
+		const float top = FluffTop(a_H, a_ground, noise, puff, churnF);
+		a_top = top;
+		a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz);
+		const bool  sloped = abs(a_dz) > 1e-3 * top;
+		const float hB = sloped ? clamp(0.5 * (a_ha + a_hb), 0.0, top) : a_h;
+		body = a_plainTop * FluffClumps(saturate(hB / top), noise);
+		const float wTop = FluffWispTop(top, a_H);
+		const float wLo = max(min(a_ha, a_hb), top);
+		const float wHi = min(max(a_ha, a_hb), wTop);
+		if (sloped ? (wHi > wLo) : (a_h >= top && a_h < wTop)) {
+			const float hW = sloped ? 0.5 * (wLo + wHi) : a_h;
+			const float meanSigma = FogP.x * a_k * (a_W / (a_H / kUnitsPerMetre));
+			const float lenW = sloped ? a_stepLen * ((wHi - wLo) / abs(a_dz)) : a_stepLen;
+			a_wisp = meanSigma * FluffWisp(hW, top, wTop, noise, puff, churnF) * (lenW / kUnitsPerMetre);
+		}
+	}
+	return body;
+}
+
+// Tunnel mode ([Wind] ProjectileTunnel 1; DESIGN-projectile-trails.md design v4): projectile flights as round tubes
+// (Tubes, up to MAX_TUBES rows from WindField::TubeRows) that the march cuts out of the low layer. Each ray is
+// intersected with every tube once, analytically (a cylinder round the flight, its radius taken at the ray's closest
+// approach, the ends flat), and the merged intervals along the ray are kept in gTube. Each march step then removes the
+// low layer's optical depth over the part of the step inside a tube, with the step's own column sample and height
+// span (LayerTau over the sub-interval), so the cut is the step's own share: nothing can be removed that the step did
+// not count (Codex review of design v3), a tube thinner than a step is never skipped, and tubes at different heights
+// over the same spot stay apart. Both layers are cut (the tall one too: pools, steam); SunShadow's sun depths and the
+// brightness weights do not see the tubes.
+#define MAX_TUBES 24
+#define MAX_TUBE_HITS 8
+static float4 gTube[MAX_TUBE_HITS];   // x, y = in, out along the ray; z = the largest radius in it; w = 1 if it starts at the eye
+static int    gTubeN = 0;
+static float3 gTubeO = 0.0;   // this ray's origin and direction (world), for the edge noise
+static float3 gTubeD = 0.0;
+
+// Keeps the interval [a_in, a_out] of a tube of radius up to a_r (sorted by entry, overlaps merged: the largest radius
+// kept, and "starts at the eye" if either does; at most MAX_TUBE_HITS kept: the nearest).
+void TubeAdd(float a_in, float a_out, float a_r)
+{
+	const float atEye = a_in < 0.0 ? 1.0 : 0.0;
+	a_in = max(a_in, 0.0);
+	if (!(a_out > a_in)) return;
+	float4 hit = float4(a_in, a_out, a_r, atEye);
+	int    k = 0;
+	[loop] for (; k < gTubeN; ++k) {
+		if (hit.x <= gTube[k].y && hit.y >= gTube[k].x) {   // overlaps: merge into k, then fold the following ones in
+			gTube[k] = float4(min(hit.x, gTube[k].x), max(hit.y, gTube[k].y), max(hit.z, gTube[k].z), max(hit.w, gTube[k].w));
+			[loop] while (k + 1 < gTubeN && gTube[k + 1].x <= gTube[k].y) {
+				gTube[k].y = max(gTube[k].y, gTube[k + 1].y);
+				gTube[k].z = max(gTube[k].z, gTube[k + 1].z);
+				[loop] for (int m = k + 1; m + 1 < gTubeN; ++m) gTube[m] = gTube[m + 1];
+				--gTubeN;
+			}
+			return;
+		}
+		if (hit.x < gTube[k].x) break;
+	}
+	if (k < MAX_TUBE_HITS) {
+		[loop] for (int m = min(gTubeN, MAX_TUBE_HITS - 1); m > k; --m) gTube[m] = gTube[m - 1];
+		gTube[k] = hit;
+		gTubeN = min(gTubeN + 1, MAX_TUBE_HITS);
+	}
+}
+
+// Each row is a truncated cone: radius r0 at its start to r1 at its end, linear along it (the tube closing from its
+// older end), flat ends. The ray meets it where |the ray's offset from the axis| <= the radius at the axis point it is
+// over: a quadratic in t, solved exactly (one radius per row or per piece dropped or dotted the open part when looking
+// down a closing tube: Codex and reviewer 2026-11-20). With qa < 0 the ray is steeper than the cone's flank and the
+// inside is outside the roots (two pieces); the flat ends clip it to the row.
+void TubeSetup(float3 a_origin, float3 a_dir)
+{
+	gTubeN = 0;
+	gTubeO = a_origin;
+	gTubeD = a_dir;
+	const int n = min((int)Misc.y, MAX_TUBES);
+	[loop] for (int i = 0; i < n; ++i) {
+		const float4 A = Tubes[i * 2];
+		const float4 B = Tubes[i * 2 + 1];
+		const float3 seg = B.xyz - A.xyz;
+		const float  L = length(seg);
+		const float3 w0 = a_origin - A.xyz;
+		if (max(A.w, B.w) < 0.5) continue;
+		if (L < 1.0) {   // a point: a ball
+			const float r = max(A.w, B.w);
+			const float qb = dot(w0, a_dir);
+			const float disc = qb * qb - (dot(w0, w0) - r * r);
+			if (disc > 0.0) TubeAdd(-qb - sqrt(disc), -qb + sqrt(disc), r);
+			continue;
+		}
+		const float3 u = seg / L;
+		const float  b = dot(a_dir, u);
+		const float  e = dot(w0, u);
+		float        lo = 0.0, hi = 0.0;   // t where the axis point is within the row
+		if (abs(b) > 1e-6) {
+			const float t0 = -e / b;
+			const float t1 = (L - e) / b;
+			lo = min(t0, t1);
+			hi = max(t0, t1);
+		} else if (e >= 0.0 && e <= L) {
+			lo = -1e9;
+			hi = 1e9;
+		} else {
+			continue;
+		}
+		const float  k = (B.w - A.w) / L;      // radius change per unit along the axis
+		const float  rMax = max(A.w, B.w);
+		const float  rho0 = A.w + k * e;       // radius over the origin's axis point; at t: rho0 + k b t
+		const float3 p0 = w0 - u * e;          // offset from the axis at t = 0; at t: p0 + v t
+		const float3 v = a_dir - u * b;
+		const float  qa = dot(v, v) - k * k * b * b;
+		const float  qb = dot(p0, v) - k * b * rho0;
+		const float  qc = dot(p0, p0) - rho0 * rho0;
+		if (abs(qa) < 1e-8) {                  // linear: 2 qb t + qc <= 0
+			if (abs(qb) < 1e-8) {
+				if (qc <= 0.0) TubeAdd(lo, hi, rMax);
+			} else if (qb > 0.0) {
+				TubeAdd(lo, min(hi, -qc / (2.0 * qb)), rMax);
+			} else {
+				TubeAdd(max(lo, -qc / (2.0 * qb)), hi, rMax);
+			}
+			continue;
+		}
+		const float disc = qb * qb - qa * qc;
+		if (qa > 0.0) {
+			if (disc > 0.0) TubeAdd(max(lo, (-qb - sqrt(disc)) / qa), min(hi, (-qb + sqrt(disc)) / qa), rMax);
+		} else if (disc <= 0.0) {
+			TubeAdd(lo, hi, rMax);
+		} else {
+			const float tA = (-qb + sqrt(disc)) / qa;   // qa < 0: the smaller root
+			const float tB = (-qb - sqrt(disc)) / qa;
+			TubeAdd(lo, min(hi, tA), rMax);
+			TubeAdd(max(lo, tB), hi, rMax);
+		}
+	}
+}
+
+// Tube edge noise ([Wind] ProjectileTunnelNoise = Misc.z, 0 = off: the clean cut, unchanged). The tunnel's wall is ragged
+// and a few wisps stay inside, as fog torn by something passing (the user's ask after the 2026-11-20 test, after
+// roxorvic's fog-v3, whose whole fog carries a fine flow noise). A 3D value noise of the world point, two octaves
+// (kTubeNoiseSpan and half of it), rising slowly (kTubeNoiseRise). Per part of the interval inside a tube: e = how deep
+// the part is in it along the ray (0 at the wall, 1 in the middle), the cut's share there
+//   s = saturate((e - A (1 - c) kTubeErode) / kTubeEdge) x (1 - A kTubeWisp x saturate(3 n2 - 2)),
+// n, n2 the noise and its finer octave (0 - 1), c = n with its contrast doubled about 0.5 (the two-octave mean is narrow),
+// A the amount: the wall eats in where the noise is low, a sparse wisp is left where n2 is high. The parts are about
+// kTubePartLen long (kTubeMaxParts a sub-interval, evenly): 3 parts a sub-interval only dimmed the tube evenly (offline
+// check 2026-11-20: spread 0.037 over 24 rays). e is measured against the smaller of the half interval and the tube's
+// radius (looking down a tube, merged rows run thousands of units: against half of that the entrance stayed uncut for
+// hundreds of units; reviewer 2026-11-20), and an interval that starts at the eye (the camera inside a tube) has no wall
+// on its near side. A part longer than the lattice can resolve (a whole long step inside a tube, whose part boundaries
+// move with the camera) reads the noise's mean instead, so it does not crawl. Along the ray, not across the tube (the intervals are merged, the tube is not known): looking
+// straight down the axis only the ends are ragged.
+static const float kTubeNoiseSpan = 16.0;   // units: the noise's coarse lattice (a 30-unit tube is about 4 across)
+static const float kTubeNoiseRise = 18.0;   // units a second the pattern rises
+static const float kTubeErode = 0.9;        // how far in (share of the half depth) the wall eats at amount 1
+static const float kTubeEdge = 0.2;         // softness of the ragged wall (share of the half depth)
+static const float kTubeWisp = 0.4;         // most of the cut a wisp keeps at amount 1
+static const float kTubePartLen = 8.0;      // units: the noise is read about this often along the ray inside a tube
+static const int   kTubeMaxParts = 8;       // reads a sub-interval (amount 0: one, as before)
+
+)" R"(
+float TubeHash(int3 c)
+{
+	uint h = asuint(c.x) * 0x8da6b343u ^ asuint(c.y) * 0xd8163841u ^ asuint(c.z) * 0xcb1ab31fu;
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	h *= 0x846ca68bu;
+	h ^= h >> 16;
+	return h / 4294967295.0;
+}
+
+float TubeValueNoise(float3 p)
+{
+	const float3 i = floor(p);
+	const float3 f = p - i;
+	const float3 u = f * f * (3.0 - 2.0 * f);
+	const int3   c = int3(i);
+	const float  x00 = lerp(TubeHash(c), TubeHash(c + int3(1, 0, 0)), u.x);
+	const float  x10 = lerp(TubeHash(c + int3(0, 1, 0)), TubeHash(c + int3(1, 1, 0)), u.x);
+	const float  x01 = lerp(TubeHash(c + int3(0, 0, 1)), TubeHash(c + int3(1, 0, 1)), u.x);
+	const float  x11 = lerp(TubeHash(c + int3(0, 1, 1)), TubeHash(c + int3(1, 1, 1)), u.x);
+	return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z);
+}
+
+// The cut's share (0 - 1) at world point a_p, a_e deep in its tube (0 at the wall, 1 in the middle), amount a_amt > 0,
+// a_detail = how much of the pattern a part this long can show (1 = all, 0 = the mean).
+float TubeEdgeShare(float3 a_p, float a_e, float a_amt, float a_detail)
+{
+	const float3 q = float3(a_p.xy, a_p.z - Misc.w * kTubeNoiseRise) / kTubeNoiseSpan;
+	const float  n2 = lerp(0.5, TubeValueNoise(q * 2.0 + 17.3), a_detail);
+	const float  n = lerp(0.5, (2.0 * TubeValueNoise(q) + n2) / 3.0, a_detail);
+	const float  c = saturate(2.0 * n - 0.5);
+	const float  wall = saturate((a_e - a_amt * (1.0 - c) * kTubeErode) / kTubeEdge);
+	return wall * (1.0 - a_amt * kTubeWisp * saturate(3.0 * n2 - 2.0));
+}
+
+// One layer's optical depth over the part of the step [a_ta, a_tb] inside the tubes; the step's heights go from a_ha to
+// a_hb linearly, the layer's column a_H, a_W, a_k, a_a (the same LayerTau as the step's own tau, over each sub-interval;
+// with the edge noise on, over parts of it about kTubePartLen long, each times its TubeEdgeShare).
+float TubeCut(float a_tau, float a_ta, float a_tb, float a_ha, float a_hb, float a_H, float a_W, float a_k, float a_a, float a_stepLen)
+{
+	float cut = 0.0;
+	const float amt = Misc.z;
+	[branch] if (gTubeN > 0 && a_tau > 0.0 && a_tb > a_ta) {
+	[loop] for (int i = 0; i < gTubeN; ++i) {
+		const float u0 = max(a_ta, gTube[i].x);
+		const float u1 = min(a_tb, gTube[i].y);
+		if (u1 <= u0) continue;
+		[branch] if (!(amt > 0.0)) {
+			const float f0 = (u0 - a_ta) / (a_tb - a_ta);
+			const float f1 = (u1 - a_ta) / (a_tb - a_ta);
+			const float h0 = lerp(a_ha, a_hb, f0);
+			const float h1 = lerp(a_ha, a_hb, f1);
+			cut += LayerTau(h0, h1, 0.5 * (h0 + h1), a_H, a_W, a_k, a_a, a_stepLen * (f1 - f0), (a_hb - a_ha) * (f1 - f0));
+			continue;
+		}
+		const float wallDepth = max(min(0.5 * (gTube[i].y - gTube[i].x), gTube[i].z), 1.0);
+		const int   parts = kTubeMaxParts;   // fixed: a count that grew with the length moved every read at once (bands; reviewer 2026-11-20)
+		const float partLen = (u1 - u0) / parts;
+		const float detail = 1.0 - saturate((partLen - kTubePartLen) / (2.0 * kTubePartLen));
+		[loop] for (int j = 0; j < parts; ++j) {
+			const float v0 = lerp(u0, u1, (float)j / parts);
+			const float v1 = lerp(u0, u1, (float)(j + 1) / parts);
+			const float tm = 0.5 * (v0 + v1);
+			const float fromIn = gTube[i].w > 0.5 ? 1e9 : tm - gTube[i].x;   // starts at the eye: no near wall
+			const float e = saturate(min(fromIn, gTube[i].y - tm) / wallDepth);
+			const float share = TubeEdgeShare(gTubeO + gTubeD * tm, e, amt, detail);
+			if (share <= 0.0) continue;
+			const float f0 = (v0 - a_ta) / (a_tb - a_ta);
+			const float f1 = (v1 - a_ta) / (a_tb - a_ta);
+			const float h0 = lerp(a_ha, a_hb, f0);
+			const float h1 = lerp(a_ha, a_hb, f1);
+			cut += share * LayerTau(h0, h1, 0.5 * (h0 + h1), a_H, a_W, a_k, a_a, a_stepLen * (f1 - f0), (a_hb - a_ha) * (f1 - f0));
+		}
+	}
+	}
+	return min(cut, a_tau);
+}
+
+// Share of the step [a_ta, a_tb] inside the tubes (the wisps over the fluff top, which the profile-based TubeCut does
+// not reach: Codex 2026-11-21).
+float TubeLenShare(float a_ta, float a_tb)
+{
+	float inside = 0.0;
+	[loop] for (int i = 0; i < gTubeN; ++i) inside += max(min(a_tb, gTube[i].y) - max(a_ta, gTube[i].x), 0.0);
+	return saturate(inside / max(a_tb - a_ta, 1e-3));
+}
 
 )" R"(
 // SunShadow (ini [Render] SunShadow = SunShadowP.x; 0 = off and every caller keeps its old expression, bit for bit):
@@ -351,42 +686,181 @@ float SceneSunVisibility(float3 rel, float depth)
 	return s / 8.0;
 }
 
-// LocalLights (ini [Render] LocalLights = LightInfo.x, 0 = off): light the game's nearest point lights (torches, fires)
-// scatter toward the eye from the fog along the pixel's ray. A street lamp in fog (the user's photo, 2026-11-17) shows a
-// small bright core and a round halo fading smoothly outward, centred on the lamp; read at one point along the ray (the
-// fog's mean distance, after roxorvic's LocalLight, skyrim-community-shaders fluid-field/fog-v3, GPL-3.0) it came out as
-// a band shaped like the fog layer. So here each light's falloff f(d) = 1 / (1 + k d^2 / R^2) (R = radius x LightInfo.z)
-// is integrated along the ray from the eye to the scene point, in closed form: with s along the ray, tc the ray's nearest
-// point to the light and h its distance there, f = A / (a^2 + (s - tc)^2), A = R^2 / k, a^2 = A + h^2, so
-//   integral = A / a (atan((s1 - tc) / a) - atan((s0 - tc) / a)),
-// times sqrt(k) / (sqrt 8 R) (at most pi / sqrt 8 = 1.11 for a ray through the light, falling as 1 / h past it), and
-// faded out for rays passing farther than 3 R. k = 64 (kHaloCore; 8 before 2026-11-17): the user asked for a steeper
-// inside, a small bright core as in the photo; a ray passing R / 4 off keeps 45 % of the core's light (82 % with 8),
-// one passing R off 12 % (33 %); the peak stays 1.11. The fog's own amount (the pixel's alpha) still decides how much of it shows: it is added to
-// the field fog's colour, which the blend weights by that alpha. LightInfo.y = strength x the day dimming (CPU).
-float LocalHalo(float3 eye, float3 dir, float dist, float3 light, float R)
-{
-	const float3 d = light - eye;
-	const float  tc = dot(d, dir);
-	const float  h2 = max(dot(d, d) - tc * tc, 0.0);
-	static const float kHaloCore = 64.0;
-	const float  A = R * R / kHaloCore;
-	const float  a = sqrt(A + h2);
-	const float  s1 = min(dist, 1e6);
-	const float  through = A / a * (atan((s1 - tc) / a) - atan(-tc / a)) * sqrt(kHaloCore / 8.0) / R;
-	return through * (1.0 - smoothstep(R, 3.0 * R, sqrt(h2)));
-}
+// LocalLights (ini [Render] LocalLights = LightInfo.x, 0 = off): the game's nearest point lights (torches, fires, spells)
+// lighting the fog round them. Each light's falloff f(d) = 1 / (1 + k d^2 / R^2), R = radius x LightInfo.z, k =
+// kHaloCore: a small bright core and a round halo fading smoothly outward, as a street lamp in fog (the user's photo,
+// 2026-11-17; k 64 since 2026-11-17, a steeper inside than 8), faded out past R to nothing at 3 R. LocalGlowFog below
+// integrates the light it scatters toward the eye from the fog along the pixel's ray.
+static const float kHaloCore = 64.0;
+static const float kSceneShadowKeep = 0.45;   // brightness a fully shadowed spot of fog keeps (sky light), SceneShadow 1
 
-float3 LocalGlow(float3 eye, float3 dir, float dist)
+// The brightness factor scene shadows give fog lying at `rel` (1 when SceneShadow, the map or the sun's reach is off).
+float SceneShadowFactor(float3 rel)
 {
-	float3    sum = float3(0.0, 0.0, 0.0);
-	const int n = min((int)LightInfo.x, 16);
-	[loop] for (int i = 0; i < n; ++i) {
-		sum += LightCol[i].rgb * LocalHalo(eye, dir, dist, LightPos[i].xyz, max(LightPos[i].w * LightInfo.z, 1.0));
+	float f = 1.0;   // one return (an early one drew fxc X4000)
+	[branch] if (ShadowUse.w > 0.0 && ShadowUse.x > 0.5 && SunShadowP.y > 0.0) {
+		const float vis = SceneSunVisibility(rel, ViewDepth(rel));
+		f = lerp(1.0, lerp(kSceneShadowKeep, 1.0, vis), saturate(SunShadowP.y * ShadowUse.w));
 	}
-	return sum * LightInfo.y;
+	return f;
 }
 
+// Extinction of the field fog per metre at world point a_w (both column layers, as LayerTau reads a level step); 0 where
+// the columns do not reach or the ground is unknown.
+float FogSigmaAt(float3 a_w)
+{
+	const float2 cuv = (a_w.xy - Field.xy) / Field.z;
+	if (Field.w < 0.5 || any(cuv < 0.0) || any(cuv > 1.0)) return 0.0;
+	const float4 col = Columns.SampleLevel(LinearClamp, cuv, 0);
+	if (col.w < 0.05) return 0.0;
+	const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
+	const float  ground = col.z / col.w;
+	const float  h = a_w.z - ground;
+	if (h < -1.0) return 0.0;   // under the ground
+	float s = 0.0;
+	if (col.x >= 1.0 && col.y > 0.0) {
+		const float baseSigma = col.w * col.y / (col.x / kUnitsPerMetre);
+		const float plainS = baseSigma * ProfileDensity(h, col.x, FogP.y);
+		[branch] if (Fluff.x > 0.0) {
+			const float maxReach = col.x * kFluffReachMax;
+			float       fluffS = 0.0;
+			if (h < maxReach) {
+				// the same column as FluffLayerTau: the stretched profile x clumps under the top, the wisps over it
+				const float noise = FluffNoise(a_w, 0.0);
+				const float churnF = saturate(FluffChurn(cuv) / kFluffLiftSpd);
+				const float puff = saturate(col.x / max(Fluff.z, 1.0));
+				const float top = FluffTop(col.x, ground, noise, puff, churnF);
+				const float body = h < top ? col.w * col.y / (top / kUnitsPerMetre) * ProfileDensity(h, top, FogP.y) * FluffClumps(saturate(h / top), noise) : 0.0;
+				fluffS = body + baseSigma * FluffWisp(h, top, FluffWispTop(top, col.x), noise, puff, churnF);
+			}
+			s += lerp(plainS, fluffS, Fluff.x);
+		} else {
+			s += plainS;
+		}
+	}
+	const float upH = up.x / col.w;
+	if (upH >= 1.0 && up.y > 0.0) s += up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness);
+	return FogP.x * s;
+}
+
+// The glow's extinction at world point a_w: the plain profile of both layers (two column reads), without the fluff's 3D
+// noise and churn reads (three more per sample): the glow is a smooth halo, and the fluff body keeps the plain profile's
+// mean. AutoBench 2026-11-21: the glow cost 4.5 ms of a 6.4-7.1 ms fog draw, about 24 texture reads per light and pixel.
+float GlowSigmaAt(float3 a_w)
+{
+	const float2 cuv = (a_w.xy - Field.xy) / Field.z;
+	float        s = 0.0;
+	[branch] if (Field.w >= 0.5 && all(cuv >= 0.0) && all(cuv <= 1.0)) {
+		const float4 col = Columns.SampleLevel(LinearClamp, cuv, 0);
+		if (col.w >= 0.05) {
+			const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
+			const float  h = a_w.z - col.z / col.w;
+			[branch] if (Fluff.x > 0.0 && h >= col.x) {
+				s = FogSigmaAt(a_w) / max(FogP.x, 1e-6);   // over the plain top the fluff still has fog (its billows, wisps): the full read
+			} else if (h >= -1.0) {
+				if (col.x >= 1.0 && col.y > 0.0) s += col.w * col.y / (col.x / kUnitsPerMetre) * ProfileDensity(h, col.x, FogP.y);
+				const float upH = up.x / col.w;
+				if (upH >= 1.0 && up.y > 0.0) s += up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness);
+			}
+		}
+	}
+	return FogP.x * s;
+}
+
+// LocalLights in the fog that is there (in game 2026-11-20, the user's video and point: a spell held at the hand turned
+// the whole fog its colour, as each light was weighted by the fog at its own height and its halo spread along the whole
+// ray, wherever the fog on that ray was). Single scattering along the ray: G = integral of sigma(s) T(s) f(s) ds, f the
+// halo's falloff (f = A / (a^2 + (s - tc)^2), A = R^2 / kHaloCore, a^2 = A + h^2, faded past R to 0 at 3 R),
+// sigma the field fog's extinction where the ray is (FogSigmaAt; 0 inside a projectile tunnel, its edge noise's wisps
+// included: a known limit), T the fog in front.
+// With s = tc + a tan(theta), f ds = (A / a) d(theta): kGlowSamples midpoints in equal steps of theta over the part of
+// the ray inside the fog's height band (the march box, Box.x to Box.y) read sigma where the halo's weight is, its core
+// and its tails alike (one read at the nearest point missed a lamp's light on the fog under it and over-counted rays
+// ending in dense fog: Codex review 2026-11-20; over the whole ray the samples crowded the core and missed a thin band
+// near the ray's end: 19 % off a fine sum, offline check 2026-11-20). The band is narrowed per light to the ground and
+// fog top read at the light and at the ray's point nearest it (a hillside's band runs thousands of units; reviewer
+// 2026-11-20). T(s) = (1 - aF)^((s - tA) / span), the pixel's field fog spread evenly over the march's part of the ray
+// (tA to the band's end or the march's reach Box.z; spread over the scene distance a sky pixel's fog hid nothing:
+// reviewer 2026-11-20); uneven fog in front is not recovered. Lights wider than kGlowRefR give their glow over a wider
+// region but no brighter (x kGlowRefR / R): the game's large fill lights would otherwise outshine torches by their radius
+// (reviewer 2026-11-20); kLocalGlowGain was calibrated at R = kGlowRefR. A light over the fog lights the fog top under it; thin fog glows faintly; a ray far from every light gets
+// nothing. Not scattering: the far layer, far pools and height fog. Added as light in CompositeOut.
+// kLocalGlowGain: the old peak for a torch on the ground in the default fog at alpha 0.5 (offline check INFO line).
+static const int   kGlowSamples = 4;
+static const float kLocalGlowGain = 0.37;   // 0.2 gave 0.185 against the old 0.345 (2026-11-20)
+static const float kLocalGlowCap = 16.0;   // most the glow's luminance over the pixel's alpha (a nearly clear pixel cannot become a lamp)
+
+// 1 if the ray's point at a_t lies inside a projectile tunnel (gTube from this ray's TubeSetup), else 0.
+float InTubeAt(float a_t)
+{
+	[loop] for (int i = 0; i < gTubeN; ++i) {
+		if (a_t >= gTube[i].x && a_t <= gTube[i].y) return 1.0;
+	}
+	return 0.0;
+}
+
+static const float kGlowRefR = 300.0;   // units: lights up to this radius glow by their size, wider ones no brighter
+
+float3 LocalGlowFog(float3 eye, float3 dir, float dist, float aF)
+{
+	// one return (early ones drew fxc X4000 in every composite)
+	float3     sum = float3(0.0, 0.0, 0.0);
+	const bool fogOnRay = aF > 1e-3 && Field.w >= 0.5 && LightInfo.y > 0.0;   // no field fog on the ray: no glow
+	const int  n = fogOnRay ? min((int)LightInfo.x, 16) : 0;
+	const float  end = min(dist, 1e6);
+	const float3 origin = PosAdjust.xyz + eye;
+	// the part of the ray inside the fog's height band (the march box)
+	float tA = 0.0, tB = end;
+	if (abs(dir.z) > 1e-6) {
+		const float t0 = (Box.x - origin.z) / dir.z, t1 = (Box.y - origin.z) / dir.z;
+		tA = max(tA, min(t0, t1));
+		tB = min(tB, max(t0, t1));
+	} else if (origin.z < Box.x || origin.z > Box.y) {
+		tB = -1.0;
+	}
+	const int   lights = tB > tA ? n : 0;
+	const float logClear = log(max(1.0 - aF, 1e-4));                 // ln T over the march's part of the ray
+	const float span = max(min(tB, tA + Box.z) - tA, 1.0);
+	bool tubesSet = false;
+	[loop] for (int i = 0; i < lights; ++i) {
+		const float  R = max(LightPos[i].w * LightInfo.z, 1.0);
+		const float3 d = LightPos[i].xyz - eye;
+		const float  tc = dot(d, dir);
+		const float  h2 = max(dot(d, d) - tc * tc, 0.0);
+		if (h2 >= 9.0 * R * R) continue;   // the fade is 0 from 3 R
+		// narrow the band to the ground under the light (CPU, LightCol.w; -1e9 when unknown) up to the fog's highest top over
+		// it (Fluff2.w), R more each way for slopes up to 1:1 within the halo's main reach (Codex 2026-11-21: on a hillside
+		// fog above or below the light's own ground fell out): no texture read per pixel (two per light and pixel before)
+		float tLo = tA, tHi = tB;
+		if (LightCol[i].w > -1e8 && abs(dir.z) > 1e-6) {
+			const float zLo = LightCol[i].w - R - 1.0, zHi = LightCol[i].w + Fluff2.w + R + 1.0;
+			const float u0 = (zLo - origin.z) / dir.z, u1 = (zHi - origin.z) / dir.z;
+			tLo = max(tLo, min(u0, u1));
+			tHi = min(tHi, max(u0, u1));
+			if (!(tHi > tLo)) continue;
+		}
+		[branch] if (!tubesSet) {   // tunnel mode: no fog, no glow inside the tubes (set once, when a light first reaches)
+			tubesSet = true;
+			gTubeN = 0;
+			if (Misc.y > 0.5) TubeSetup(origin, dir);
+		}
+		const float A = R * R / kHaloCore;
+		const float aa = sqrt(A + h2);
+		const float th0 = atan((tLo - tc) / aa);
+		const float th1 = atan((tHi - tc) / aa);
+		const float dth = (th1 - th0) / kGlowSamples;
+		float       acc = 0.0;
+		[loop] for (int j = 0; j < kGlowSamples; ++j) {
+			const float t = tc + aa * tan(th0 + (j + 0.5) * dth);
+			const float sigma = GlowSigmaAt(origin + dir * t) * (1.0 - InTubeAt(t));
+			acc += sigma * exp(logClear * saturate((t - tA) / span));
+		}
+		const float fade = 1.0 - smoothstep(R, 3.0 * R, sqrt(h2));
+		sum += LightCol[i].rgb * (fade * min(1.0, kGlowRefR / R) * (A / aa) * dth * acc / kUnitsPerMetre);
+	}
+	return sum * LightInfo.y * kLocalGlowGain;
+}
+)" R"(
 // Round 5 (grasscover/gates.md sections 9, 9a, 9b; HatchRepro "sink" only, the plugin never defines these): with
 // GROUNDFOG_SINK 1 (row S, "sink") or 2 (row V, "drop") the march below is renamed MarchPixelPlain and MarchPixel becomes
 // the wrapper after it. Row V moves the march's end point: its PixelRay call reads the lowered point while gDropOn is set.
@@ -467,17 +941,31 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 	// Each step reads the column once (at a jittered point) and integrates the height profile exactly over the
 	// step's height span, so a thin layer is caught even when one step is longer than the layer is tall (the box
 	// spans the whole terrain height range). Nearly level steps fall back to the midpoint rule.
-	const float  stepLen = (tExit - tEnter) / steps;
+	const float  flatStep = (tExit - tEnter) / steps;
 	const float  jitter = MarchJitter(noisePos);
 	const float  a = FogP.y;
 	const float3 origin = PosAdjust.xyz + eye;
-	const float  dz = dir.z * stepLen;
+	const bool   fluffOn = Fluff.x > 0.0;
+	const bool   skyShadeOn = Fluff.y > 0.0;
 	float transmit = 1.0;
 	float sumWeight = 0.0;
 	float sumBright = 0.0;
 	float sumDist = 0.0;
+	TubeSetup(origin, dir);   // tunnel mode: this ray's intervals inside the tubes
 	[loop] for (int s = 0; s < steps; ++s) {
-		const float  ta = tEnter + s * stepLen;
+		float ta, tb;
+		if (fluffOn) {
+			// Near-weighted step spacing so 3D clumps & wisps near the player stay well below the noise lattice size.
+			const float u0 = (float)s / steps;
+			const float u1 = (float)(s + 1) / steps;
+			ta = lerp(tEnter, tExit, lerp(u0, u0 * u0, 0.75));
+			tb = lerp(tEnter, tExit, lerp(u1, u1 * u1, 0.75));
+		} else {
+			ta = tEnter + s * flatStep;
+			tb = ta + flatStep;
+		}
+		const float  stepLen = tb - ta;
+		const float  dz = dir.z * stepLen;
 		const float  t = ta + jitter * stepLen;
 		const float3 world = origin + dir * t;
 		const float2 cuv = (world.xy - Field.xy) / Field.z;
@@ -489,24 +977,95 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 		const float hb = ha + dz;
 		const float h = world.z - ground;
 		// Low layer and tall layer marched as two columns over the same ground, their optical depths added.
-		const float tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz);
+		float       lowTop = col.x;
+		float       tauLow;
+		if (fluffOn) {
+			float       wispT, bodyPlain;
+			float       tauB = FluffLayerTau(world, cuv, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, lowTop, wispT, bodyPlain);
+			[branch] if (gTubeN > 0) {
+				// the body cut by its own (stretched) profile, the wisps by the share of the step inside the tubes
+				if (bodyPlain > 1e-6) tauB *= 1.0 - saturate(TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen) / bodyPlain);
+				// the share of the wisps' own part of the step (their height band as a span of t) inside the tubes
+				const float wTopB = FluffWispTop(lowTop, col.x);
+				float       wa = ta, wb = tb;
+				if (abs(hb - ha) > 1e-3) {
+					const float f0 = saturate((lowTop - ha) / (hb - ha)), f1 = saturate((wTopB - ha) / (hb - ha));
+					wa = ta + min(f0, f1) * (tb - ta);
+					wb = ta + max(f0, f1) * (tb - ta);
+				}
+				wispT *= 1.0 - TubeLenShare(wa, max(wb, wa + 1e-3));
+			}
+			const float tauF = tauB + wispT;
+			if (Fluff.x < 1.0) {
+				float tauP = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz);
+				tauP -= TubeCut(tauP, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen);
+				tauLow = lerp(tauP, tauF, Fluff.x);
+			} else {
+				tauLow = tauF;
+			}
+		} else {
+			tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz);
+			tauLow -= TubeCut(tauLow, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen);
+		}
 		const float upH = up.x / col.w;   // H was stored x known, as the ground
-		const float tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz);
+		float       tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz);
+		tauUp -= TubeCut(tauUp, ta, tb, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen);
 		const float tau = tauLow + tauUp;
 		if (tau <= 0.0) continue;
 		// Brightness = height fraction h / H in each layer (0 at the ground, 1 at its top); ColorLow and ColorHigh set the range.
-		const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
+		const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(lowTop, 1.0)) / max(lowTop, 1.0);
 		const float brightUp = clamp(0.5 * (ha + hb), 0.0, max(upH, 1.0)) / max(upH, 1.0);
+		float       baseBright = (tauLow * brightLow + tauUp * brightUp) / tau;
+		float       skyShade = 1.0;
+		[branch] if (skyShadeOn) {
+			// Sky self-shadowing using undisturbed (settled) depth so wakes stay shaded like surrounding fog (roxorvic 4c).
+			const float hRep = SunRepHeight(ha, hb, max(col.x, upH));
+			const float wSettled = col.y * SettledRatio(cuv);
+			float       tauAbove = 0.0;
+			if (col.x >= 1.0 && wSettled > 0.0) tauAbove += FogP.x * col.w * wSettled * ProfileSpan(hRep, col.x, col.x, a);
+			if (upH >= 1.0 && up.y > 0.0) tauAbove += FogP.x * up.y * ProfileSpan(hRep, upH, upH, kUpperSteepness);
+			skyShade = exp(-Fluff.y * tauAbove);
+			baseBright = skyShade;
+		}
 		const float absorbed = transmit * (1.0 - exp(-tau));
 		sumWeight += absorbed;
-		[branch] if (SunShadowP.x > 0.0) sumBright += absorbed * SunFieldBright((tauLow * brightLow + tauUp * brightUp) / tau, cuv, ha, hb, max(col.x, upH));
-		else sumBright += absorbed * (tauLow * brightLow + tauUp * brightUp) / tau;   // brighter toward each layer's top
+		[branch] if (SunShadowP.x > 0.0) {
+			const float sunB = SunFieldBright(baseBright, cuv, ha, hb, max(col.x, upH));
+			sumBright += absorbed * sunB;   // with SkySelfShade, baseBright (the unlit share) is already the sky shade: not again
+			                                  // (it was x lerp(0.6, 1, skyShade) as well: twice; reviewer 2026-11-21)
+		} else {
+			sumBright += absorbed * baseBright;   // brighter toward each layer's top (or sky-shaded depths)
+		}
 		sumDist += absorbed * t;
 		transmit *= exp(-tau);
+		// The rest of the ray is behind fog that already hides all but kStopTransmit of it: stop (2026-11-21; the march
+		// model, at 2 %, put 0-8 % of the steps there in thin fog, up to 38 % in dense fog). AutoBench "early stop off" = Tune2.w bit 2.
+		// The fog value stays a real transmittance (LocalGlowFog takes log(1 - fog), CoverTap and the sink multiply it on:
+		// a remap to 1 squared it there, Codex 2026-11-21): the part not marched is taken to be as dense as the part
+		// marched, the same even spread LocalGlowFog assumes, so the value only moves between 1 - kStopTransmit and 1.
+		if (transmit < kStopTransmit && !(fmod(floor(Tune2.w * 0.5), 2.0) > 0.5)) {
+			// what the part not marched absorbs is counted at the mean brightness so far and at the distance an even fog
+			// of the marched part's density puts it (one mean free path past the stop, held inside the march), so the fog
+			// distance does not jump nearer where a ray stops (the offline check: 7.5 % nearer without this)
+			const float tLeft = pow(transmit, (tExit - tEnter) / max(tb - tEnter, 1e-3));
+			const float rest = transmit - tLeft;
+			const float freePath = (tb - tEnter) / max(-log(max(transmit, 1e-6)), 1.0);
+			sumBright += rest * (sumBright / max(sumWeight, 1e-6));
+			sumDist += rest * min(tb + freePath, tExit);
+			sumWeight += rest;
+			transmit = tLeft;
+			break;
+		}
 	}
 	const float fog = 1.0 - transmit;
-	const float bright = sumWeight > 1e-5 ? sumBright / sumWeight : 0.0;
+	float       bright = sumWeight > 1e-5 ? sumBright / sumWeight : 0.0;
 	const float meanDist = sumWeight > 1e-5 ? sumDist / sumWeight : sceneDist;
+	// Scene shadows ([Render] SceneShadow = ShadowUse.w, 0 = off; A1, 2026-11-21): trees, terrain and actors shading the
+	// fog, read from the game's own sun shadow map once per pixel where the pixel's fog lies (its absorption-weighted
+	// mean distance), not per step (24 x the taps). In full shadow the brightness keeps kSceneShadowKeep (the sky still
+	// lights it: roxorvic's fog-v3 lets a shadow hide only part of the sky light, SHADOW_SKY), by the sun's reach on the
+	// layer (SunShadowP.y: none at night).
+	[branch] if (fog > 1e-3) bright *= SceneShadowFactor(eye + dir * meanDist);
 	return float4(fog, bright, meanDist, sceneDist);
 }
 )" R"(
@@ -599,6 +1158,7 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 	bool  known = true;
 	float ha = h;
 	float gPrev = ground;
+	TubeSetup(origin, dir);   // tunnel mode: this ray's intervals inside the tubes
 	[loop] for (int s = 0; s < kSinkSteps; ++s) {
 		const float  ta = dist + s * stepLen;
 		const float3 wb = origin + dir * (ta + stepLen);
@@ -616,9 +1176,11 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
 			const float  hm = lerp(ha, hb, jitter);
 			const float  dzg = hb - ha;
-			const float  tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg);
+			float        tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg);
+			tauLow -= TubeCut(tauLow, ta, ta + stepLen, ha, hb, col.x, col.y, col.w, a, stepLen);
 			const float  upH = up.x / col.w;
-			const float  tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg);
+			float        tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg);
+			tauUp -= TubeCut(tauUp, ta, ta + stepLen, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen);
 			const float  tau = tauLow + tauUp;
 			if (tau > 0.0) {
 				const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
@@ -805,6 +1367,7 @@ float4 CoverMarch(int2 px, float2 noisePos)
 	float tEnd = dist + len;
 	float ha = h;
 	float gPrev = ground;
+	TubeSetup(origin, dir);   // tunnel mode: this ray's intervals inside the tubes
 	[loop] for (int s = 0; s < kCoverSteps; ++s) {
 		const float  ta = dist + s * stepLen;
 		const float3 wb = origin + dir * (ta + stepLen);
@@ -817,9 +1380,11 @@ float4 CoverMarch(int2 px, float2 noisePos)
 			const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
 			const float  hm = lerp(ha, hb, jitter);
 			const float  dzg = hb - ha;
-			const float  tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg);
+			float        tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg);
+			tauLow -= TubeCut(tauLow, ta, ta + stepLen, ha, hb, col.x, col.y, col.w, a, stepLen);
 			const float  upH = up.x / col.w;
-			const float  tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg);
+			float        tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg);
+			tauUp -= TubeCut(tauUp, ta, ta + stepLen, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen);
 			const float  tau = tauLow + tauUp;
 			if (tau > 0.0) {
 				const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
@@ -837,6 +1402,9 @@ float4 CoverMarch(int2 px, float2 noisePos)
 		}
 		ha = hb;
 	}
+	// scene shadows on the continuation too, at its own absorption-weighted mean distance (Codex 2026-11-21: grass and low
+	// things stayed bright in shade)
+	[branch] if (1.0 - transmit > 1e-3) sumBright *= SceneShadowFactor(eye + dir * (sumDist / (1.0 - transmit)));
 	return float4(transmit, sumBright, sumDist, tEnd);
 }
 
@@ -867,7 +1435,19 @@ float main(VSOut i) : SV_TARGET
 
 	// Shared by the composite pass and the probe: upsample the low-res march for one full-res pixel, and its colour.
 #define GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COVER_CONST R"(
+// CompositeSplit (2026-11-22): 0 = the one composite pass; 1 = its light pass (pixels with matching taps; the rest
+// discarded, left unmarked in the stencil; no MarchPixel or LocalGlowFog compiled in); 2 = its full pass for the rest.
+#ifndef GROUNDFOG_SPLIT_PASS
+#define GROUNDFOG_SPLIT_PASS 0
+#endif
 Texture2D<float4> MarchTex   : register(t2);   // fog, brightness, mean distance, scene distance
+// LocalLightHalfRes (LightInfo.w; 2026-11-22): the lights' glow from kGlowPS, one value per march texel. CompositeM
+// upsamples it with the weights it gives the fog taps and leaves it in gGlowUp for CompositeOut. AutoBench 2026-11-22:
+// the glow cost 2.2 ms of a 4.25 ms fog draw, all of it in the composite, at full resolution.
+Texture2D<float4> GlowTex    : register(t17);
+static float3 gGlowUp = float3(0.0, 0.0, 0.0);
+static bool   gSplitNoMatch = false;   // CompositeSplit's light pass: no tap matched (a discard inside CompositeM drew fxc "internal error: invalid access of unbound variable")
+static float  gGlowOwn = 1.0;     // the share of the pixel's glow CompositeOut computes itself, as before: 1 until CompositeM found matching taps
 
 // Thin low things at a distance lie inside the fog (user 2026-11-14: the fog should cover the far grass's movement;
 // plan r12 step 2, the cover part of design B r09). From LowRes.w units out (ini [Render] ThinFogStart; 0 = off, and
@@ -1144,6 +1724,8 @@ float4 CompositeM(int2 full, float2 noisePos)
 	const int2   base = int2(floor(lowPos));
 	// Thin low things (ThinShare): a share k takes the fog of the taps at the surface behind, weighted as the loop
 	// below weights the taps at this pixel's own distance. Skipped whole while ThinFogStart is 0.
+	const bool glowTex = LightInfo.x > 0.5 && LightInfo.w > 0.5;
+	float3 sumG = 0.0;   // the glow of the taps at this pixel's distance
 	float  k = 0.0;
 	float  dBehind = myDist;
 	float  sumB = 0.0;
@@ -1177,24 +1759,27 @@ float4 CompositeM(int2 full, float2 noisePos)
 	// that reaches 0 at 1.5 texels, so a tap enters and leaves the window at weight 0 as the pixel crosses a texel
 	// border. The old window (from floor, weights 1 / (1 + d^2), never 0) changes by a 0.3-weight tap at every border:
 	// a 4-pixel grid, flickering with the texels' frame-to-frame noise (ledger 2026-11-16, H-kernel).
-	const bool tent = Tune.y > 0.5;
-	const int2 wbase = tent ? int2(floor(lowPos + 0.5)) : base;
+	const bool  tent = Tune.y > 0.5;
+	const int2  wbase = tent ? int2(floor(lowPos + 0.5)) : base;
+	const float edgeTol = Fluff.w > 0.0 ? Fluff.w : 0.15;
 	[unroll] for (int y = -1; y <= 1; ++y) {
 		[unroll] for (int x = -1; x <= 1; ++x) {
 			const int2   c = clamp(wbase + int2(x, y), int2(0, 0), int2(LowRes.xy) - 1);
 			const float4 mm = MarchTex.Load(int3(c, 0));
 			const float  rel = abs(mm.w - myDist) / max(myDist, 1.0);
-			if (!(rel <= 0.15)) continue;
+			if (!(rel <= edgeTol)) continue;
 			const float2 off = float2(c) - lowPos;
 			const float2 tw = saturate(1.0 - abs(float2(wbase + int2(x, y)) - lowPos) / 1.5);
-			const float  w = tent ? (1.0 - rel / 0.15) * (tw.x * tw.y) : (1.0 - rel / 0.15) / (1.0 + dot(off, off));
+			const float  w = tent ? (1.0 - rel / edgeTol) * (tw.x * tw.y) : (1.0 - rel / edgeTol) / (1.0 + dot(off, off));
 			sumFog += mm.x * w;
+			[branch] if (glowTex) sumG += GlowTex.Load(int3(c, 0)).rgb * w;   // by w, not by fog: the glow is light added, not a property of the fog amount
 			sumYZ += mm.yz * (w * mm.x);
 			wsum += w;
 			wfog += w * mm.x;
 			wsq += w * w;
 		}
 	}
+	float  ownGlow = 0.0;
 	float4 m;
 	if (wsum > 1e-5) {
 		m.x = sumFog / wsum;
@@ -1204,22 +1789,32 @@ float4 CompositeM(int2 full, float2 noisePos)
 		// taps that match this pixel's distance amount to fewer than about Tune.x equal ones (N_eff = (sum w)^2 / sum w^2),
 		// one low-res texel's value shows as a 4x4 block and jumps with it from frame to frame. Such pixels take their own
 		// full-resolution ray, faded in over N_eff from Tune.x down to Tune.x - 1 so the switch itself does not flicker.
+#if GROUNDFOG_SPLIT_PASS != 1   // the split runs with OwnRayTaps 0 only
 		if (Tune.x > 0.0 && k < 0.999) {
 			const float nEff = wsum * wsum / max(wsq, 1e-12);
 			const float own = 1.0 - smoothstep(Tune.x - 1.0, Tune.x, nEff);
 			if (own > 0.0) {
 				const float4 o = MarchPixel(full, noisePos, (int)Box.w);
+				ownGlow = own;   // the fog here is partly the pixel's own ray: so is its glow, by the same share (Neon, reviewer 2026-11-22)
 				const float  wu = (1.0 - own) * m.x;   // brightness and fog distance weighted by fog amount, as in the loop
 				const float  wo = own * o.x;
 				m.yz = wu + wo > 1e-6 ? (m.yz * wu + o.yz * wo) / (wu + wo) : m.yz;
 				m.x = lerp(m.x, o.x, own);
 			}
 		}
+#endif
 	} else if (k < 0.999) {
+#if GROUNDFOG_SPLIT_PASS == 1
+		gSplitNoMatch = true;   // CompositeSplit: main discards it, left unmarked in the stencil, so the full pass draws it
+		m = float4(0.0, 0.0, myDist, myDist);
+#else
 		m = MarchPixel(full, noisePos, (int)Box.w);
+#endif
 	} else {
 		m = float4(0.0, 0.0, myDist, myDist);   // all of it comes from behind: its own march would not show
 	}
+	gGlowOwn = wsum > 1e-5 ? ownGlow : 1.0;   // where the fog takes the pixel's own ray (no tap matched, or OwnRayTaps' share), so does the glow
+	gGlowUp = wsum > 1e-5 ? sumG / wsum : float3(0.0, 0.0, 0.0);
 	if (k > 0.0) {
 		const float4 b = float4(sumB / wB, wfB > 1e-6 ? yzB / wfB : float2(0.0, dBehind), dBehind);
 		const float  wo = (1.0 - k) * m.x;   // brightness and fog distance weighted by fog amount, as in the loop
@@ -1228,8 +1823,9 @@ float4 CompositeM(int2 full, float2 noisePos)
 		m.x = lerp(m.x, b.x, k);
 		m.w = lerp(myDist, dBehind, k);   // CompositeOut runs the far layer, far pools and height fog to here
 	}
-	// GrassCover (ColorLow.w; 0 = off, skipped whole)
-#if GROUNDFOG_COVER_MASK
+	// GrassCover (ColorLow.w; 0 = off, skipped whole); the split runs with it off
+#if GROUNDFOG_SPLIT_PASS == 1
+#elif GROUNDFOG_COVER_MASK
 	if (ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverMask(full, myDist, lowPos, base, m);
 #else
 	if (ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverM(full, myDist, lowPos, base, m);
@@ -1237,7 +1833,9 @@ float4 CompositeM(int2 full, float2 noisePos)
 	// ini DebugView (diagnosis only): every pixel marches its own ray at full resolution, no upsampling; 2 = 64 steps,
 	// 3 = RaymarchSteps (Box.w). DebugView 0 minus 3 is the upsampling's share of a difference, 3 minus 2 the step
 	// count's. Taken here at the end: as an early return at the top it drew fxc warning X4000 (review 2026-11-14).
+#if GROUNDFOG_SPLIT_PASS != 1   // the split runs with DebugView 0 only
 	if (FogP.w > 1.5 && FogP.w < 3.5) m = MarchPixel(full, noisePos, FogP.w > 2.5 ? (int)Box.w : 64);
+#endif
 	return m;
 }
 
@@ -1365,7 +1963,7 @@ float FarThinStart()
 {
 	return Field.w > 0.5 ? max(kFarThin0, 0.475 * Field.z) : kFarThin0;
 }
-
+)" R"(
 // Distance along the ray (world origin e, unit dir) at which it leaves the circle of radius R around the field's
 // centre; 0 when it starts outside. a_none = the ray never leaves it (straight up or down inside).
 float FarCircleExit(float3 e, float3 dir, float R, out bool a_none)
@@ -1382,7 +1980,7 @@ float FarCircleExit(float3 e, float3 dir, float R, out bool a_none)
 	const float b = dot(oc, dir.xy);
 	return (-b + sqrt(max(b * b - a * c, 0.0))) / a;
 }
-
+)" R"(
 // Ground and slope share of the land table at world xy (bilinear); false off the table or next to an unknown vertex.
 bool FarGround(float2 xy, out float a_ground, out float a_share)
 {
@@ -1419,6 +2017,59 @@ float FarCentre(float t)
 	return t < 0.05 ? 0.5 - t / 12.0 : 1.0 / t - exp(-t) / (1.0 - exp(-t));
 }
 
+// The far tier's own profile (2026-11-23): the same exponential less its value at the top,
+//   shape(x) = (exp(-a x) - exp(-a)) / N(a)  for 0 <= x < 1, zero outside,  N(a) = (1 - exp(-a)) / a - exp(-a),
+// so the density reaches zero at the top instead of stepping down from exp(-a) of the ground's (22 % at a = 1.5):
+// seen side-on over thousands of units that step drew the layer's top as a line. The column still holds exactly W.
+// The near field keeps the cut profile; its top is broken up by the billows, clumps and wisps (FluffLayerTau), which
+// the far tier does not have. Span between xa and xb per unit W:
+//   ((exp(-a lo) - exp(-a hi)) / a - exp(-a) (hi - lo)) / N(a).
+// a is held to >= kFarMinSteepness: below it N is a difference of nearly equal floats (a -> 0 is the ramp 2 (1 - x)).
+static const float kFarMinSteepness = 0.05;
+
+float FarProfileNorm(float a)   // N(a)
+{
+	return OneMinusExp(a) / a - exp(-a);
+}
+
+float FarProfileSpan(float ha, float hb, float H, float a)
+{
+	a = max(a, kFarMinSteepness);
+	const float xa = saturate(ha / H);
+	const float xb = saturate(hb / H);
+	const float lo = min(xa, xb);
+	const float d = abs(xb - xa);
+	return max(exp(-a * lo) * OneMinusExp(a * d) / a - exp(-a) * d, 0.0) / FarProfileNorm(a);
+}
+
+// As ProfileDensity: the far profile's density at height h relative to the mean W / H.
+float FarProfileDensity(float h, float H, float a)
+{
+	a = max(a, kFarMinSteepness);
+	const float x = max(h / H, 0.0);
+	return x < 1.0 ? (exp(-a * x) - exp(-a)) / FarProfileNorm(a) : 0.0;
+}
+
+// Where along a piece's fog-bearing part its fog lies: the far profile's centre of mass, as a fraction 0..1 of that
+// part, for a piece whose height over the ground runs evenly from xa H to xb H (both within the layer). With
+// k = a (xb - xa) and s the fraction, the density is E exp(-k s) - c (E = exp(-a xa), c = exp(-a)):
+//   mass   = E (1 - exp(-k)) / k - c,
+//   moment = E (1 - exp(-k) (1 + k)) / k^2 - c / 2,   centre = moment / mass  (0.5 for an even density, k = 0).
+// Taken as even (0.5) the fog of a long descending piece sat too near the eye: the profile is densest at its low
+// end, more so since it goes to zero at the top (offline check 2026-11-23: 0.025 alpha at 20000 units).
+float FarProfileCentre(float xa, float xb, float a)
+{
+	a = max(a, kFarMinSteepness);
+	const float k = a * (xb - xa);
+	const float E = exp(-a * xa);
+	const float c = exp(-a);
+	const float ek = exp(-k);
+	const float g0 = abs(k) < 0.05 ? 1.0 - k * (0.5 - k / 6.0) : (1.0 - ek) / k;
+	const float g1 = abs(k) < 0.05 ? 0.5 - k * (1.0 / 3.0 - k / 8.0) : (1.0 - ek * (1.0 + k)) / (k * k);
+	const float mass = E * g0 - c;
+	return mass > 1e-6 ? saturate((E * g1 - 0.5 * c) / mass) : 0.5;
+}
+
 void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, float keep, float under, inout float tau, inout float sumW, inout float sumB, inout float sumT)
 {
 	if (!(tb > ta) || !(keep > 0.0)) return;
@@ -1435,7 +2086,8 @@ void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, floa
 	const float pixel = FarN.w > 0.0 ? FarN.w : kFarPixel;   // the CPU's value from the projection and the render height
 	const float covered = 0.5 * (ta + tb) * pixel * len / max(dh, 1e-4 * len);
 	const float even = smoothstep(kFarPatch / kFarPatchRows0, kFarPatch / kFarPatchRows1, covered);
-	const float H = lerp(FarLayerH(xy), FarP.z * lerp(1.0, kFarPatchMean, saturate(FarP.w)), even) * FarBank(xy);
+	const float fb = FarBank(xy);
+	const float H = lerp(FarLayerH(xy), FarP.z * lerp(1.0, kFarPatchMean, saturate(FarP.w)), even) * fb;
 	if (H < 1.0) return;
 	const float a = FogP.y;
 	const float ca = clamp(ha, 0.0, H);
@@ -1443,11 +2095,12 @@ void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, floa
 	float t;
 	float u1 = 0.0;   // the part of the piece that holds fog, as fractions of its length
 	float u2 = 1.0;
+	float cen = 0.5;  // where in that part the fog lies when it is thin (FarProfileCentre); 0.5 = even
 	// Under the ground the density is the ground's, fading to none at `under` deep: a ramp, so that a piece lying
 	// about level near that depth does not switch between all and nothing (GPT review 2026-11-13).
-	const float rho0 = ProfileDensity(0.0, H, a);
+	const float rho0 = FarProfileDensity(0.0, H, a);
 	if (dh > 1e-3 * H) {
-		const float inLayer = H * ProfileSpan(ca, cb, H, a);                                        // units of height x relative density
+		const float inLayer = H * FarProfileSpan(ca, cb, H, a);                                        // units of height x relative density
 		float below = 0.0;
 		if (under > 0.0) {
 			const float ua = clamp(ha, -under, 0.0);
@@ -1457,13 +2110,14 @@ void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, floa
 		t = FogP.x * (inLayer + below) * (len / dh) / kUnitsPerMetre;
 		u1 = saturate((ha - clamp(ha, -under, H)) / (ha - hb));
 		u2 = saturate((ha - clamp(hb, -under, H)) / (ha - hb));
+		if (below <= 0.0) cen = FarProfileCentre(ca / H, cb / H, a);   // with a part under the ground: left even
 	} else {
 		const float h = 0.5 * (ha + hb);
 		// max(): the continued ground's calls pass a literal 0, which the compiler flagged here (X4008) though never divided by
-		const float rho = h >= 0.0 ? ProfileDensity(h, H, a) : (under > 0.0 ? rho0 * saturate(1.0 + h / max(under, 1e-3)) : 0.0);
+		const float rho = h >= 0.0 ? FarProfileDensity(h, H, a) : (under > 0.0 ? rho0 * saturate(1.0 + h / max(under, 1e-3)) : 0.0);
 		t = FogP.x * rho * (len / kUnitsPerMetre);
 	}
-	t *= keep * FarP.x;
+	t *= keep * FarP.x * lerp(1.0, fb, Fluff3.w);   // the banks' density share (BankDensity), as CSColumn's W
 	// What this piece shows: what it absorbed, by how far along the ray its fog lies (see FarLayerTau: thinner with
 	// distance). Brightness and mean distance take the same weights, so a piece thinned to nothing does not colour
 	// the rest (GPT review 2026-11-13).
@@ -1474,9 +2128,11 @@ void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, floa
 	// share changes within one piece, and read at the middle the far layer came out up to half again too strong just
 	// inside the ring (reviewer 2026-11-13: 0.050 against 0.033). Twice, since the share changes how opaque the piece
 	// is and with that where its centre lies.
-	float tFog = lerp(ta, tb, lerp(u1, u2, FarCentre(t)));
+	// FarCentre is for an even density (0.5 when thin, toward the front when opaque): scaled by where the profile
+	// really puts the fog, 2 cen (1 for an even density).
+	float tFog = lerp(ta, tb, lerp(u1, u2, saturate(FarCentre(t) * 2.0 * cen)));
 	float share = FarWeight(e.xy + dir.xy * tFog);
-	tFog = lerp(ta, tb, lerp(u1, u2, FarCentre(t * share)));
+	tFog = lerp(ta, tb, lerp(u1, u2, saturate(FarCentre(t * share) * 2.0 * cen)));
 	share = FarWeight(e.xy + dir.xy * tFog);
 	t *= share;
 	if (!(t > 0.0)) return;
@@ -1484,7 +2140,7 @@ void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, floa
 	sumW += shown;
 	[branch] if (SunShadowP.x > 0.0) {
 		// the whole layer above (not x the field's share: the field carries the rest of the same fog)
-		const float above = FogP.x * H * ProfileSpan(0.5 * (ca + cb), H, H, a) / kUnitsPerMetre * keep * FarP.x;
+		const float above = FogP.x * H * FarProfileSpan(0.5 * (ca + cb), H, H, a) / kUnitsPerMetre * keep * FarP.x * lerp(1.0, fb, Fluff3.w);
 		sumB += shown * SunBright(0.5 * (ca + cb) / H, SunTauVertical(above));
 	} else {
 		sumB += shown * (0.5 * (ca + cb) / H);
@@ -1805,7 +2461,7 @@ bool SkyPixel(int2 full)
 	const float depthRaw = SceneDepth.Load(int3(full, 0));
 	return DepthP.y < 0.0 ? depthRaw >= 1.0 - 1e-7 : depthRaw <= 1e-7;
 }
-
+)" R"(
 // Relief (ini [Render] ReliefGain = ColorHigh.w, 0 = off): CSColumn's height factor's departure s - 1 on the column grid
 // (WindSim relief, x known). The march's brightness is the height fraction h / H, so a lowered top keeps the brightness of an
 // undisturbed one; measured against the undisturbed top a trough is darker by about G (1 - s), G = 0.06 to 0.09 (design A
@@ -1850,10 +2506,29 @@ float4 CompositeOut(float4 m, int2 full)
 		const float3 pm = PosAdjust.xyz + eye + dir * m.z;
 		cF *= clamp(1.0 + ColorHigh.w * ReliefCols.SampleLevel(LinearClamp, (pm.xy - Field.xy) / Field.z, 0), 0.7, 1.2);
 	}
-	[branch] if (LightInfo.x > 0.5 && aF > 1e-3) cF += LocalGlow(eye, dir, dist);   // LocalLights: halos along the pixel's ray
 	const float3 cG = FogColour(float4(aG, brightG, meanG, dist));
 	const float3 cH = HeightFogColour(tauH, min(distB, HeightP.w));
 	float3 colour = (aF * cF + (1.0 - aF) * aG * cG + (1.0 - aF) * (1.0 - aG) * aH * cH) / a;
+	// LocalLights: the light the fog near each light scatters toward the eye (LocalGlowFog), added as light: the blend
+	// multiplies by a, so G / a adds G (if the main target is a float target: its format is logged with the scene target
+	// index; on a UNORM target a small a would clip it; capped: a nearly clear pixel cannot turn into a lamp).
+	[branch] if (LightInfo.x > 0.5) {
+		// LocalLightHalfRes: the glow kGlowPS made per march texel, upsampled by CompositeM (gGlowUp); else here, per pixel
+		// It is an approximation there: the glow of the texels' rays with the blurred, temporally blended fog amount, not
+		// of this pixel's own. Kept exact (per pixel, here): pixels no tap matched (a thin thing in front: a tap's glow
+		// is integrated to the far surface and would light it; Codex 2026-11-22), the share OwnRayTaps gives the pixel's
+		// own ray, and DebugView 2 / 3 (their m is the pixel's own march). A pixel without field fog gets none, as LocalGlowFog itself decides.
+		float3 G = float3(0.0, 0.0, 0.0);
+		[branch] if (aF > 1e-3) {   // no field fog on the ray: no glow (LocalGlowFog's own first test)
+			const float own = LightInfo.w > 0.5 && !(FogP.w > 1.5 && FogP.w < 3.5) ? gGlowOwn : 1.0;
+			[branch] if (own < 1.0) G = gGlowUp * (1.0 - own);
+#if GROUNDFOG_SPLIT_PASS != 1   // the light pass: own is 0 on every pixel it keeps (OwnRayTaps 0; the glow from the half-res pass, or no lights)
+			[branch] if (own > 0.0) G += LocalGlowFog(eye, dir, distB, aF) * own;   // aF runs to distB (ThinFogStart, GrassCover)
+#endif
+		}
+		const float  lum = dot(G, float3(0.2126, 0.7152, 0.0722));
+		colour += G / a * min(1.0, kLocalGlowCap * a / max(lum, 1e-6));   // capped by luminance: the colour's ratios kept
+	}
 	// Backlit glow (photos 2026-11-08: fog toward a low sun glows far brighter than the land): Henyey-Greenstein
 	// forward peak over the isotropic level, capped at 1.5 (Blender Cycles with g 0.6: multiple scattering flattens
 	// the peak to about 1.6x the plain fog near the sun, 1.3x at 40 degrees), times the sunlight colour. Added once to the mixed colour of
@@ -1895,6 +2570,56 @@ float4 ShadowDebugOut(int2 full)
 	// Tolerance > 0 leaves out neighbours whose scene distance differs by more than that share (fading over it); 0 takes
 	// them all (fog from behind thin plants may then spread onto them). .w keeps the texel's own scene distance, which
 	// CompositeM's depth test reads.
+	// The lights' glow at the march resolution ([Render] LocalLightHalfRes; 2026-11-22). Runs after the temporal blend and the
+	// blur, on the texture the composite reads: per march texel the ray of the pixel the march itself used
+	// (MarchSourcePixel), the fog amount and the scene distance as the composite will see them, LocalGlowFog as the composite
+	// called it per full-resolution pixel before. rgb = the glow, a = 1. A texel without fog gives 0 (LocalGlowFog's own test).
+	// AutoBench's count of the full-resolution pixels CompositeM finds no matching low-res tap for (they march their own
+	// ray and compute their own glow there, the composite's costly path; Neon 2026-11-22 asked for their share before any
+	// change to that path). The test is CompositeM's own: the same 3x3 window (UpsampleKernel), the same edge tolerance,
+	// the same distance rule. Those pixels are kept (1), the rest discarded; an occlusion query counts what is kept, and the
+	// renderer draws it with colour writes off. ThinFogStart's share k is not looked at (off by default).
+	inline constexpr const char* kNoMatchPS = GROUNDFOG_MARCH_CORE R"(
+Texture2D<float4> NoMatchMarch : register(t2);   // the march the composite reads: w = the scene distance it marched to
+float4 main(VSOut i) : SV_TARGET
+{
+	const int2   full = int2(i.pos.xy);
+	const float  myDist = SceneDistance(full);
+	const float2 lowPos = (float2(full) + 0.5) / LowRes.z - 0.5;
+	const bool   tent = Tune.y > 0.5;
+	const int2   wbase = tent ? int2(floor(lowPos + 0.5)) : int2(floor(lowPos));
+	const float  edgeTol = Fluff.w > 0.0 ? Fluff.w : 0.15;
+	// CompositeM's weights and its threshold (a tap at exactly the tolerance, or at the tent's edge, weighs 0; Codex
+	// 2026-11-22: "any tap within the tolerance" missed those)
+	float wsum = 0.0;
+	[unroll] for (int y = -1; y <= 1; ++y) {
+		[unroll] for (int x = -1; x <= 1; ++x) {
+			const int2  c = clamp(wbase + int2(x, y), int2(0, 0), int2(LowRes.xy) - 1);
+			const float rel = abs(NoMatchMarch.Load(int3(c, 0)).w - myDist) / max(myDist, 1.0);
+			if (!(rel <= edgeTol)) continue;
+			const float2 off = float2(c) - lowPos;
+			const float2 tw = saturate(1.0 - abs(float2(wbase + int2(x, y)) - lowPos) / 1.5);
+			wsum += tent ? (1.0 - rel / edgeTol) * (tw.x * tw.y) : (1.0 - rel / edgeTol) / (1.0 + dot(off, off));
+		}
+	}
+	if (wsum > 1e-5) discard;
+	return float4(1.0, 1.0, 1.0, 1.0);
+}
+)";
+
+	inline constexpr const char* kGlowPS = GROUNDFOG_MARCH_CORE R"(
+Texture2D<float4> GlowIn : register(t2);   // fog, brightness, mean distance, scene distance (after the temporal blend and the blur)
+float4 main(VSOut i) : SV_TARGET
+{
+	const float4 m = GlowIn.Load(int3(int2(i.pos.xy), 0));
+	const float3 eye = EyeRel();
+	float3 dir;
+	float  dist;
+	PixelRay(MarchSourcePixel(i.pos.xy), eye, dir, dist);
+	return float4(LocalGlowFog(eye, dir, m.w, saturate(m.x)), 1.0);
+}
+)";
+
 	inline constexpr const char* kBlurPS = R"(
 Texture2D<float4> MarchIn : register(t2);
 float4 main(VSOut i) : SV_TARGET
@@ -2051,15 +2776,37 @@ float4 main(VSOut i) : SV_TARGET
 }
 )";
 
-	inline constexpr const char* kCompositePS = GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE R"(
+#define GROUNDFOG_COMPOSITE_MAIN R"(
+#if GROUNDFOG_SPLIT_PASS == 2
+[earlydepthstencil]   // CompositeSplit's full pass writes no depth or stencil, so its stencil test may run before the shader
+#endif
 float4 main(VSOut i) : SV_TARGET
 {
+#if GROUNDFOG_SPLIT_PASS != 1
 	if (FogP.w > 3.5 && FogP.w < 4.5) return ShadowDebugOut(int2(i.pos.xy));
+#endif
+#if GROUNDFOG_SPLIT_PASS == 1
+	const float4 m = CompositeM(int2(i.pos.xy), i.pos.xy);
+	if (gSplitNoMatch) {
+		discard;
+		return float4(0.0, 0.0, 0.0, 0.0);   // discard alone may keep the lane running through CompositeOut (reviewer, Neon 2026-11-22)
+	}
+	const float4 o = CompositeOut(m, int2(i.pos.xy));
+	// the light pass marks every pixel it keeps: where the one pass discards (alpha 0 or NaN) it writes 0, which the blend
+	// (SRC_ALPHA / INV_SRC_ALPHA, alpha ZERO / ONE) turns into the scene as it was; rgb 0, so no NaN reaches the blend
+	return o.a > 0.0 ? o : float4(0.0, 0.0, 0.0, 0.0);
+#else
 	const float4 o = CompositeOut(CompositeM(int2(i.pos.xy), i.pos.xy), int2(i.pos.xy));
 	if (!(o.a > 0.0)) discard;
 	return o;
+#endif
 }
-)";
+)"
+
+	inline constexpr const char* kCompositePS = GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
+	// CompositeSplit (2026-11-22): the light pass and the full pass (see GROUNDFOG_SPLIT_PASS)
+	inline constexpr const char* kCompositeSplitAPS = "\n#define GROUNDFOG_SPLIT_PASS 1\n" GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
+	inline constexpr const char* kCompositeSplitBPS = "\n#define GROUNDFOG_SPLIT_PASS 2\n" GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
 
 	// Probe (ini Probe=1): one thread group of kProbeCols x kProbeRows threads, one screen point each. Phase 0 runs
 	// after the march and before the composite and records the ray, the scene point, the column there, a full-res

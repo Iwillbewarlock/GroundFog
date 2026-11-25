@@ -2,6 +2,8 @@
 
 #include "GameFog.h"
 
+#include "WeatherFog.h"
+
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,7 +17,9 @@ namespace GameFog
 		bool                                                    g_collected{ false };
 		std::atomic<float>                                      g_applied{ 1.0f };
 		std::atomic<float>                                      g_requested{ 1.0f };
-		std::atomic<bool>                                       g_pending{ false };   // a queued Apply has not run yet
+		std::atomic<bool>                                       g_pending{ false };   // a request RunPending has not applied yet
+		std::atomic<bool>                                       g_warnedThread{ false };
+		std::atomic<bool>                                       g_loggedThread{ false };
 		std::mutex                                              g_scaledLock;
 		std::unordered_set<RE::FormID>                          g_scaled;   // weathers holding our scaled values
 	}
@@ -79,32 +83,43 @@ namespace GameFog
 
 	void RequestApply(float a_scale)
 	{
+		// Applied by RunPending on the main thread. Until 2026-11-23 this queued an SKSE task, which the game may run
+		// off the main thread (measured in another plugin: 409 of 415 task bodies), while the sky reads the records.
 		g_requested = a_scale;
-		if (a_scale == g_applied.load() && !g_pending.load()) {
+		g_pending = true;   // always: comparing with g_applied here could miss a request made while Apply runs (Neon review)
+	}
+
+	void RunPending()
+	{
+		if (!g_pending.load()) {
 			return;
 		}
-		if (g_pending.exchange(true)) {
-			return;   // the queued task reads g_requested when it runs
+		if (g_requested.load() == g_applied.load()) {
+			g_pending = false;   // nothing to write (the usual case: GameFogScale 1 at game start)
+			return;
 		}
-		if (const auto* tasks = SKSE::GetTaskInterface()) {
-			tasks->AddTask([]() {
-				// Apply the newest request; a request that arrives while Apply runs is picked up by the next pass.
-				for (int pass = 0; pass < 4; ++pass) {
-					const float want = g_requested.load();
-					if (want != g_applied.load()) {
-						Apply(want);
-					}
-					if (g_requested.load() == want) {
-						break;
-					}
-				}
-				g_pending = false;
-				if (g_requested.load() != g_applied.load()) {
-					RequestApply(g_requested.load());   // arrived after the last pass
-				}
-			});
-		} else {
-			g_pending = false;
+		// The engine's own main-thread id (RE::Main::threadID), not the thread kDataLoaded arrived on: that message
+		// can come from the game's loading thread (GPT review 2026-11-23).
+		const auto  here = ::GetCurrentThreadId();
+		const auto* game = RE::Main::GetSingleton();
+		const auto  main = game ? game->threadID : 0u;
+		if (main != 0 && here != main) {
+			if (!g_warnedThread.exchange(true)) {
+				logger::warn("game fog: a render hook ran on thread {}, not the game's main thread {}; GameFogScale is not "
+							 "applied from that call (it is applied from the next call on the main thread)", here, main);
+			}
+			return;
+		}
+		g_pending = false;   // a request that arrives while Apply runs sets it again
+		const float want = g_requested.load();
+		if (want != g_applied.load()) {
+			Apply(want);
+			// The weather table divides the records by our scale (WeatherFog::Build, on an SKSE task): a build that read
+			// them while Apply was writing mixed old and new, so it is built again now (reviewer 2026-11-23).
+			WeatherFog::RequestBuild();
+			if (g_applied.load() == want && !g_loggedThread.exchange(true)) {
+				logger::info("game fog: applied on thread {} (the game's main thread is {})", here, main);
+			}
 		}
 	}
 

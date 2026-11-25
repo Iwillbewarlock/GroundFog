@@ -23,7 +23,6 @@ namespace Terrain
 		float         verifyMaxDiff{ 0.0f };  // largest |cached - fresh| among them
 		std::uint32_t worldspaceResets{ 0 };
 		std::uint64_t waterRaised{ 0 };       // queries where the water surface was above the land
-		std::uint64_t kindCounts[8]{};        // queries per PlacementRules::Kind
 		float         waterRaiseMax{ 0.0f };  // largest water - land among them (units)
 	};
 

@@ -1088,7 +1088,7 @@ namespace GrassProbe
 			std::ofstream pre(prePath, std::ios::binary | std::ios::trunc);
 			std::ofstream mask(maskPath, std::ios::binary | std::ios::trunc);
 			if (!pre || !mask) {
-				logger::warn("grassprobe: could not open {} / {} for writing; dump skipped", prePath.string(), maskPath.string());
+				logger::warn("grassprobe: could not open {} / {} for writing; dump skipped", PathText(prePath), PathText(maskPath));
 				return;
 			}
 			const char* kind = deferredKind ? "deferred" : "normal";
@@ -1131,14 +1131,14 @@ namespace GrassProbe
 				mask.write(reinterpret_cast<const char*>(maskRow.data()), static_cast<std::streamsize>(maskRow.size()));
 			}
 			if (!pre || !mask) {
-				logger::warn("grassprobe: writing the dump failed ({} / {})", prePath.string(), maskPath.string());
+				logger::warn("grassprobe: writing the dump failed ({} / {})", PathText(prePath), PathText(maskPath));
 				return;
 			}
 			++g_dumpsWritten;
 			logger::info("grassprobe: dump {:02} frame {} (#{}, {} frame) written: {} and {} ({}x{}; pre = {}, log distance 0 = {} units or bad, 65535 = {} units or far; "
 						 "mask {} no grass write, {} final at the far value, {} grass wrote but covered by E (more than 1 % off), {} grass wrote and E is within 1 %, "
 						 "{} grass visible at E)",
-				nn, g_pending.frame, g_pending.index, kind, prePath.string(), maskPath.string(), a_w, a_h, what, kDumpNear, kDumpFar, M::kMaskNoGrass,
+				nn, g_pending.frame, g_pending.index, kind, PathText(prePath), PathText(maskPath), a_w, a_h, what, kDumpNear, kDumpFar, M::kMaskNoGrass,
 				M::kMaskFinalFar, M::kMaskGrassCovered, M::kMaskGrassNear, M::kMaskGrassVisible);
 		}
 

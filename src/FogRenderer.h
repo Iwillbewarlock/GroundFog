@@ -10,9 +10,8 @@ namespace FogRenderer
 		std::uint64_t skipNoWorld{ 0 };        // no player, interior, no terrain, or the worldspace is off
 		std::uint64_t skipWorldspaceOff{ 0 };  // of those: [Worldspaces] off
 		std::uint64_t skipNotReady{ 0 };
-		std::uint64_t skipNoReadOnlyDepth{ 0 };
-		std::uint64_t duplicates{ 0 };
-		std::uint64_t skipOtherCamera{ 0 };   // a call that carried a non-main camera (menus, UI 3D)         // second call in the same frame, not drawn
+		std::uint64_t duplicates{ 0 };        // second call in the same frame, not drawn
+		std::uint64_t skipOtherCamera{ 0 };   // a call that carried a non-main camera (menus, UI 3D)
 		std::uint64_t probeMismatches{ 0 };    // wider slot probe changed across the pass
 		std::uint64_t stateChecks{ 0 };
 		std::uint64_t stateMismatches{ 0 };
@@ -71,7 +70,7 @@ namespace FogRenderer
 	// The grass probe ([Debug] GrassProbe) asks for one [PROBE] readback at this frame's draw, also with Probe=0, so the
 	// depth the shader reads through its view is logged for the frame the probe copied. Dropped at the frame's end.
 	void RequestProbe();
-	void PrecompileShaders();   // kDataLoaded: compile every shader on a background thread
+	void PrecompileShaders();   // at plugin load (SKSEPluginLoad): compile every shader on a background thread
 
 	const Stats& GetStats();
 	std::string  RegionValue();      // "WeatherReach (skyrim.esm|c5856): +0.30 (far fog +0.40) from built-in (in use +0.30, far fog +0.40)"

@@ -134,6 +134,27 @@ namespace WeatherFog
 		}
 
 		// CS height fog density relative to the ini reference, when CS draws the fog; and whether CS Linear Lighting is on.
+		// Community Shaders builds with pre-exposure (dev, 2026-11: Shaders/**/PreExposure.hlsli) store the scene colour
+		// times an exposure factor while Linear Lighting is on. That factor is in CS's own constant buffer and has no
+		// public read, so the fog's light cannot follow it yet: this only finds such a build, once, and says so.
+		bool CsPreExposes()
+		{
+			static const bool found = [] {
+				std::error_code       ec;
+				const auto            shaders = CsDir().parent_path().parent_path().parent_path() / L"Shaders";
+				constexpr int         kMostFiles = 20000;   // a bound on the walk, far above a CS install (hundreds of files)
+				int                   seen = 0;
+				for (std::filesystem::recursive_directory_iterator it(shaders, std::filesystem::directory_options::skip_permission_denied, ec), end;
+					 !ec && it != end && seen < kMostFiles; it.increment(ec), ++seen) {
+					if (_wcsicmp(it->path().filename().c_str(), L"PreExposure.hlsli") == 0) {
+						return true;
+					}
+				}
+				return false;
+			}();
+			return found;
+		}
+
 		void ReadCommunityShaders()
 		{
 			float csFactor = 1.0f;
@@ -146,7 +167,7 @@ namespace WeatherFog
 			const std::string def = ReadText(CsDefault());
 			const std::string user = ReadText(CsSettings());
 			if (def.empty() && user.empty()) {
-				logger::info("weather fog: CS settings not readable ({}, {}); CS link off", CsDefault().string(), CsSettings().string());
+				logger::info("weather fog: CS settings not readable ({}, {}); CS link off", PathText(CsDefault()), PathText(CsSettings()));
 				g_csFactor = csFactor;
 				g_autoColorSpace = colorSpace;
 				return;
@@ -166,6 +187,11 @@ namespace WeatherFog
 			g_autoColorSpace = colorSpace;
 			logger::info("weather fog: CS Linear Lighting {}, height fog {} (density {:.4f}, vanilla fog {}), CS factor {:.2f}",
 				llOn ? "on" : "off", ehfOn ? "on" : "off", density, noVanilla != 0.0 ? "off" : "on", csFactor);
+			if (static bool said = false; !said && llOn && CsPreExposes()) {
+				said = true;
+				logger::warn("weather fog: this Community Shaders build pre-exposes the scene (PreExposure.hlsli found) and Linear "
+							 "Lighting is on: the fog's brightness is not matched to it yet and may look too bright or too dark");
+			}
 		}
 
 		WeatherRules::Params MakeParams()
@@ -349,7 +375,6 @@ namespace WeatherFog
 			sky->currentWeatherPct * 100.0f, sky->fogFar, DayFogShare(sky), g_csFactor.load(), g_smoothed);
 	}
 
-	Renderer DetectedRenderer() { return g_renderer.load(); }
 	int      AutoColorSpace() { return g_autoColorSpace.load(); }
 	void     OnGameLoad() { g_resetSmooth = true; }
 }

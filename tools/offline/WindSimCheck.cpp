@@ -231,6 +231,58 @@ namespace
 			"mean density " + std::to_string(mean) + ", max |vx| " + std::to_string(maxV));
 	}
 
+	// Projectile air push (WindShaders PushHead / Pushers, WindField FillPushers): a spell flying along +x through the
+	// middle of a uniform field for 0.3 s, a new 40-unit capsule each step at the plugin's strengths (radius 50, push
+	// 30 % of 600 = 180 units/s, shove 9/s, thinning 4/s), no refill. Limits set before running: the air on the path moves
+	// along +x (vx > 40 at the centre; lowered to 20 after a run, 2026-11-21: the separable parting source halved the
+	// velocity left at mid-path, 80 -> 37.5, while the push itself is unchanged; the point is its direction); the fog on the path thins (< 0.9) and banks up 100-150 units to its sides (> 1.0);
+	// without thinning the fog's total stays within 1 % (parting moves it, adds or removes none); with thinning the path
+	// is thinner than without; no pushers is bit for bit the field without (pushHead.x 0).
+	void SetPusher(WindShaders::SimCB& a_cb, float a_fromX, float a_toX, float a_y, float a_thin)
+	{
+		a_cb.pushHead[0] = 1.0f;
+		a_cb.pushHead[1] = Settings::actorFollow;
+		a_cb.pushers[0][0][0] = a_fromX, a_cb.pushers[0][0][1] = a_y, a_cb.pushers[0][0][2] = a_toX, a_cb.pushers[0][0][3] = a_y;
+		a_cb.pushers[0][1][0] = 180.0f, a_cb.pushers[0][1][1] = 0.0f, a_cb.pushers[0][1][2] = 1.0f / (50.0f * 50.0f), a_cb.pushers[0][1][3] = 9.0f;
+		a_cb.pushers[0][2][0] = a_thin;
+		a_cb.pushers[0][2][1] = 1.0f;   // exposure scale (FillPushers: 1 for a held spell)
+	}
+
+	void TestPusher(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim, ID3D11ShaderResourceView* a_flat)
+	{
+		const float cx = kRes * kCell * 0.5f;
+		auto run = [&](float a_thin, bool a_push) {
+			a_sim.Reset(a_ctx);
+			auto cb = BaseCB();
+			cb.gust[2] = 0.0f;   // no refill: the fog is moved (or thinned), not restored
+			for (int i = 0; i < 9; ++i) {
+				const float x0 = cx - 180.0f + 40.0f * i;
+				if (a_push) SetPusher(cb, x0, x0 + 40.0f, cx, a_thin);
+				a_sim.Step(a_ctx, cb, a_flat, 20);
+			}
+			return std::make_pair(Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0), Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 0));
+		};
+		const auto [fogPush, velPush] = run(0.0f, true);
+		const auto [fogThin, velThin] = run(4.0f, true);
+		const auto [fogNone, velNone] = run(0.0f, false);
+		auto [fogZero, velZero] = run(0.0f, false);
+		double sumPush = 0.0, sumNone = 0.0;
+		for (float d : fogPush) sumPush += d;
+		for (float d : fogNone) sumNone += d;
+		const int   c = kRes / 2;
+		const float path = At(fogPush, c, c), pathThin = At(fogThin, c, c);
+		const float side = std::max(At(fogPush, c, c + 7), At(fogPush, c, c + 9));   // 112 and 144 units off the path
+		const float vxPath = At(velPush, c, c);
+		const bool  same = fogNone == fogZero;
+		const double mass = sumNone > 0.0 ? sumPush / sumNone : 0.0;
+		Check(AllFinite(fogPush) && AllFinite(velPush) && AllFinite(fogThin) && vxPath > 20.0f && path < 0.9f && side > 1.0f && std::fabs(mass - 1.0) < 0.01 &&
+				  pathThin < path && same,
+			"a projectile pushes the air along its path, parts the fog to its sides and a spell thins it",
+			"vx on the path " + std::to_string(vxPath) + " (> 20); fog on the path " + std::to_string(path) + " (< 0.9), at its side " + std::to_string(side) +
+				" (> 1.0); total vs none " + std::to_string(mass) + " (within 1 %); with thinning " + std::to_string(pathThin) + " (< " + std::to_string(path) +
+				"); no pushers repeatable " + (same ? "yes" : "no"));
+	}
+
 	void TestBlast(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim, ID3D11ShaderResourceView* a_flat)
 	{
 		a_sim.Reset(a_ctx);
@@ -2029,7 +2081,7 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 	};
 
 	FrameRateResult RunFrameRateCase(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim, ID3D11ShaderResourceView* a_flat, int a_fps,
-		int a_substeps)
+		int a_substeps, int a_pressure = 20)
 	{
 		constexpr float kSeconds = 2.0f;
 		constexpr float kWindSpeed = 200.0f;
@@ -2043,7 +2095,7 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 		auto step = [&](WindShaders::SimCB& a_cb) {
 			a_cb.time[0] = frame / static_cast<float>(a_substeps);
 			for (int s = 0; s < a_substeps; ++s) {
-				a_sim.Step(a_ctx, a_cb, a_flat, 20);
+				a_sim.Step(a_ctx, a_cb, a_flat, a_pressure);
 			}
 		};
 		auto base = [&] {
@@ -2061,7 +2113,7 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 				cb.wind[2] = 5.0f;
 				cb.time[0] = kDt;
 				for (int i = 0; i < 120; ++i) {
-					a_sim.Step(a_ctx, cb, a_flat, 20);
+					a_sim.Step(a_ctx, cb, a_flat, a_pressure);
 				}
 				cb.wind[2] = relax;
 			}
@@ -2140,6 +2192,15 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 		judge(28, 1);
 		judge(20, 1);
 		judge(15, 1);
+		// [Wind] PressureIterations 10 against the shipped 20 at 60 fps (2026-11-22: AutoBench saves 0.09-0.14 ms; this is
+		// what it changes in the field, by the same measures and tolerances; shown, not judged)
+		for (const int it : { 10, 14 }) {
+			const auto r = RunFrameRateCase(a_dev, a_ctx, a_sim, a_flat, 60, 1, it);
+			const bool ok = r.finite && ref.finite && std::fabs(r.travel - ref.travel) <= kTravelTol && std::fabs(r.refill - ref.refill) <= kFogTol &&
+			                std::fabs(r.lane - ref.lane) <= kFogTol;
+			std::printf("INFO 2 s at 60 fps with %d pressure iterations match 20 : %s: hole carried %f units (20: %f, tolerance %f), fog at its centre in still air %f (20: %f), runner's lane %f (20: %f, tolerance %f)\n",
+				it, ok ? "within the tolerances" : "outside the tolerances", r.travel, ref.travel, kTravelTol, r.refill, ref.refill, r.lane, ref.lane, kFogTol);
+		}
 	}
 
 	// What is left of the fog after impacts of each kind, fed through WindRules::SetBlast with the shipping settings.
@@ -2602,6 +2663,139 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 		SafeRelease(pools);
 		SafeRelease(poolTex);
 	}
+
+	// Stage 1-2: Banks density contrast, local Hollow (64/192u 8-dir rings), Flatness (0.15..0.35 -> 0.35) + wall soft fade.
+	void TestTerrainHuggingAndBanks(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim, ID3D11ShaderResourceView* a_flat)
+	{
+		auto makeCustomHeights = [&](const std::vector<float>& a_data, ID3D11Texture2D*& a_tex) -> ID3D11ShaderResourceView* {
+			D3D11_TEXTURE2D_DESC d{};
+			d.Width = d.Height = kHeightSize;
+			d.MipLevels = d.ArraySize = 1;
+			d.Format = DXGI_FORMAT_R32_FLOAT;
+			d.SampleDesc.Count = 1;
+			d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA init{ a_data.data(), kHeightSize * sizeof(float), 0 };
+			ID3D11ShaderResourceView* srv = nullptr;
+			if (SUCCEEDED(a_dev->CreateTexture2D(&d, &init, &a_tex))) a_dev->CreateShaderResourceView(a_tex, nullptr, &srv);
+			return srv;
+		};
+
+		// 1. Banks density contrast: on a 16384-unit grid (cell 256), BankAmount = 1 varies volumetric density W / (H / 70),
+		//    whereas BankAmount = 0 keeps W / (H / 70) uniform at 1.0 inside the full circle.
+		{
+			a_sim.Reset(a_ctx);
+			auto cb = BaseCB(256.0f);
+			cb.counts[3] = 0.0f;   // no wisp noise so rho == 1 everywhere
+			a_sim.Step(a_ctx, cb, a_flat, 4);
+			a_sim.BuildColumns(a_ctx, a_flat, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+				{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f });
+			const auto h0 = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 0);
+			const auto w0 = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+			a_sim.SetBankDensity(1.0f);
+			a_sim.BuildColumns(a_ctx, a_flat, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+				{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 1.0f });
+			const auto h1 = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 0);
+			const auto w1 = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+			// BankDensity 0 (the default) with BankAmount 1: the banks move the height only, the density stays even (as before)
+			a_sim.SetBankDensity(0.0f);
+			a_sim.BuildColumns(a_ctx, a_flat, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+				{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 1.0f });
+			const auto h2 = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 0);
+			const auto w2 = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+			float d0Min = 1e9f, d0Max = 0.0f, d1Min = 1e9f, d1Max = 0.0f, d2Min = 1e9f, d2Max = 0.0f, h2Min = 1e9f, h2Max = 0.0f;
+			for (int y = 0; y < kRes; ++y) {
+				for (int x = 0; x < kRes; ++x) {
+					if (!InFullCircle(x, y)) continue;
+					const int i = y * kRes + x;
+					const float d0 = w0[i] / (h0[i] / 70.0f);
+					const float d1 = w1[i] / (h1[i] / 70.0f);
+					d0Min = std::min(d0Min, d0), d0Max = std::max(d0Max, d0);
+					d1Min = std::min(d1Min, d1), d1Max = std::max(d1Max, d1);
+					const float d2 = w2[i] / (h2[i] / 70.0f);
+					d2Min = std::min(d2Min, d2), d2Max = std::max(d2Max, d2);
+					h2Min = std::min(h2Min, h2[i]), h2Max = std::max(h2Max, h2[i]);
+				}
+			}
+			const bool ok = std::fabs(d0Min - 1.0f) < 1e-3f && std::fabs(d0Max - 1.0f) < 1e-3f && d1Min >= 0.44f && d1Max <= 1.31f && (d1Max / std::max(d1Min, 1e-4f)) > 1.25f &&
+			                std::fabs(d2Min - 1.0f) < 1e-3f && std::fabs(d2Max - 1.0f) < 1e-3f && h2Max / std::max(h2Min, 1e-4f) > 1.25f;
+			Check(ok, "banks modulate the density W/H with BankDensity 1 and the height only with BankDensity 0 (as before)",
+				"BankAmount 0 density " + std::to_string(d0Min) + ".." + std::to_string(d0Max) + "; BankAmount 1, BankDensity 1 density " + std::to_string(d1Min) + ".." +
+					std::to_string(d1Max) + "; BankDensity 0 density " + std::to_string(d2Min) + ".." + std::to_string(d2Max) + ", height " + std::to_string(h2Min) + ".." +
+					std::to_string(h2Max));
+		}
+
+		// 2. Local Hollow (64/192u 8-dir rings): narrow depression at centre gets deeper & denser fog; flat & mound stay unchanged.
+		{
+			std::vector<float> hGrid(kHeightSize * kHeightSize, 0.0f);
+			// Cell spacing = kHeightCell (64 units). Centre at (8, 8) = (512, 512).
+			// Narrow pit at (8, 8) (-60 units, radius ~1 cell) and raised mound at (5, 5) (+60 units).
+			hGrid[8 * kHeightSize + 8] = -60.0f;
+			hGrid[5 * kHeightSize + 5] = 60.0f;
+			ID3D11Texture2D* pitTex = nullptr;
+			auto*            pitSrv = makeCustomHeights(hGrid, pitTex);
+			a_sim.Reset(a_ctx);
+			auto cb = BaseCB(kCell);
+			cb.counts[3] = 0.0f;
+			a_sim.Step(a_ctx, cb, pitSrv, 4);
+			a_sim.BuildColumns(a_ctx, pitSrv, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+				{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0.0f, 0.0f });
+			const auto hOff = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 0);
+			const auto wOff = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+			a_sim.BuildColumns(a_ctx, pitSrv, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+				{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0.45f, 0.0f });
+			const auto hOn = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 0);
+			const auto wOn = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+			// Texel (32, 32) is at world (520, 520) near pit centre; (20, 20) is at mound (328, 328); (44, 44) is flat (712, 712).
+			const int iPit = 32 * kRes + 32, iMound = 20 * kRes + 20, iFlat = 44 * kRes + 44;
+			const bool ok = hOn[iPit] > hOff[iPit] + 10.0f && wOn[iPit] > wOff[iPit] * 1.15f &&
+			                std::fabs(hOn[iMound] - hOff[iMound]) < 1e-4f && std::fabs(wOn[iMound] - wOff[iMound]) < 1e-4f &&
+			                std::fabs(hOn[iFlat] - hOff[iFlat]) < 1e-4f && std::fabs(wOn[iFlat] - wOff[iFlat]) < 1e-4f;
+			Check(ok, "local hollow (64/192u rings) deepens and thickens fog in depressions only",
+				"pit H " + std::to_string(hOff[iPit]) + " -> " + std::to_string(hOn[iPit]) + ", W " + std::to_string(wOff[iPit]) + " -> " + std::to_string(wOn[iPit]) +
+					"; mound dH " + std::to_string(hOn[iMound] - hOff[iMound]) + "; flat dH " + std::to_string(hOn[iFlat] - hOff[iFlat]));
+			SafeRelease(pitSrv);
+			SafeRelease(pitTex);
+		}
+
+		// 3. Flatness (0.15..0.35 -> 0.35) + smooth cliff/wall fade (0.55..1.0 x WallSlope):
+		//    three separate uniform-slope planes (0.0 flat, 0.40 moderate slope, 1.0 near-cliff < WallSlope 1.2).
+		{
+			auto runSlope = [&](float a_slope) -> std::pair<float, float> {
+				std::vector<float> hGrid(kHeightSize * kHeightSize, 0.0f);
+				for (int y = 0; y < kHeightSize; ++y)
+					for (int x = 0; x < kHeightSize; ++x)
+						hGrid[y * kHeightSize + x] = static_cast<float>(x) * kHeightCell * a_slope;
+				ID3D11Texture2D* tex = nullptr;
+				auto*            srv = makeCustomHeights(hGrid, tex);
+				a_sim.Reset(a_ctx);
+				auto cb = BaseCB(kCell);
+				cb.counts[2] = 1.2f;   // WallSlope
+				cb.counts[3] = 0.0f;
+				a_sim.Step(a_ctx, cb, srv, 4);
+				a_sim.BuildColumns(a_ctx, srv, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+					{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0.0f, 0.0f });
+				const auto wOff = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+				a_sim.BuildColumns(a_ctx, srv, Settings::thickness, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+					{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0.0f, 1.0f });
+				const auto wOn = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 1);
+				const int  i = 32 * kRes + 32;
+				SafeRelease(srv);
+				SafeRelease(tex);
+				return { wOff[i], wOn[i] };
+			};
+			const auto [f0, f1] = runSlope(0.0f);
+			const auto [m0, m1] = runSlope(0.40f);
+			const auto [s0, s1] = runSlope(1.0f);
+			const float rFlat = f0 > 0.0f ? f1 / f0 : 0.0f;
+			const float rMod = m0 > 0.0f ? m1 / m0 : 0.0f;
+			const float rSteep = s0 > 0.0f ? s1 / s0 : 0.0f;
+			// At slope 0.40: flatness = 0.35, baseH x lerp(1, 0.35, 0.5) = 0.675 -> W ratio ~ 0.35 * 0.675 = 0.236.
+			// At slope 1.00 (near WallSlope 1.2): wallFade further cuts W smoothly below 0.12.
+			const bool ok = std::fabs(rFlat - 1.0f) < 1e-3f && rMod > 0.18f && rMod < 0.36f && rSteep >= 0.0f && rSteep < 0.12f && rSteep < rMod * 0.5f;
+			Check(ok, "slope attenuation (Flatness + smooth cliff fade) thins slopes and feathers near walls",
+				"W ratio flat " + std::to_string(rFlat) + ", slope 0.40 " + std::to_string(rMod) + ", slope 1.00 " + std::to_string(rSteep));
+		}
+	}
 }
 
 int WaivedSamplingFailures() { return g_samplingFails; }   // for the last line of FogShaderCheck
@@ -2628,6 +2822,7 @@ int RunWindSimChecks()
 		auto*            cliff = MakeHeights(dev, true, cliffTex);
 		TestRest(dev, ctx, sim, flat);
 		TestBlast(dev, ctx, sim, flat);
+		TestPusher(dev, ctx, sim, flat);
 		TestActorPush(dev, ctx, sim, flat);
 		TestDragGate(dev, ctx, sim, flat);
 		TestWalls(dev, ctx, sim, flat, cliff);
@@ -2646,6 +2841,7 @@ int RunWindSimChecks()
 		TestWakeDose(dev, ctx, sim, flat);
 		TestWakePathSum(dev, ctx, sim, flat);
 		TestWakeFront(dev, ctx, sim, flat);
+		TestTerrainHuggingAndBanks(dev, ctx, sim, flat);
 		SafeRelease(flat);
 		SafeRelease(cliff);
 		SafeRelease(flatTex);

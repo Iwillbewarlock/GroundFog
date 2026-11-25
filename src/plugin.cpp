@@ -8,6 +8,7 @@
 #include "WindField.h"
 #include "Settings.h"
 #include "Menu.h"
+#include "ShaderCache.h"
 
 namespace
 {
@@ -18,12 +19,18 @@ namespace
 			return;
 		}
 		*path /= "GroundFog.log";
-		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
-		auto log = std::make_shared<spdlog::logger>("global", std::move(sink));
-		log->set_level(spdlog::level::info);
-		log->flush_on(spdlog::level::info);
-		spdlog::set_default_logger(std::move(log));
-		spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v");
+		// A log folder that cannot be written, or a path outside the system code page, throws here: the plugin then
+		// runs without a log file instead of failing to load (GPT review 2026-11-25).
+		try {
+			auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
+			auto log = std::make_shared<spdlog::logger>("global", std::move(sink));
+			log->set_level(spdlog::level::info);
+			log->flush_on(spdlog::level::info);
+			spdlog::set_default_logger(std::move(log));
+			spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v");
+		} catch (const std::exception& e) {
+			OutputDebugStringA(("GroundFog: no log file: "s + e.what() + "\n").c_str());
+		}
 	}
 
 	bool g_running = false;   // hooks installed at load (Enable was 1)
@@ -42,9 +49,9 @@ namespace
 		switch (a_msg->type) {
 		case SKSE::MessagingInterface::kDataLoaded:
 			WindField::RegisterEvents();
-			if (Settings::gameFogScale != 1.0f) {
-				GameFog::Apply(Settings::gameFogScale);   // 1 = records untouched
-			}
+			// Asked for here, written by the first frame's render hook on the main thread (GameFog::RunPending): this
+			// message can arrive on the game's loading thread. 1 = records untouched.
+			GameFog::RequestApply(Settings::gameFogScale);
 			WeatherFog::Build();
 			SelfTest::ReportLoad();
 			Menu::Register(g_running);
@@ -61,7 +68,7 @@ namespace
 }
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 0, 3, 1, 0 },
+	.Version = REL::Version{ 0, 4, 0, 0 },
 	.Name = "GroundFog"sv,
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)
 
@@ -74,12 +81,27 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		return false;
 	}
 	SKSE::Init(a_skse, false);  // false: keep our own log set up above
-	logger::info("GroundFog 0.3.1 loading on runtime {}", a_skse->RuntimeVersion().string());
+	logger::info("GroundFog 0.4.0 loading on runtime {}", a_skse->RuntimeVersion().string());
 
 	Settings::Load();
 	if (Settings::enable) {
 		// As early as possible: the renderer's first draw comes before kDataLoaded (in game 2026-11-08: 2.6 s on the render
 		// thread with nothing cached yet). D3DCompile needs no device.
+		// the shipped shaders (Data/SKSE/Plugins/GroundFogShaders, made at build time), then the code kept between starts
+		// beside the log (outside MO2's virtual folders, so nothing lands in overwrite)
+		{
+			wchar_t     exe[MAX_PATH]{};
+			const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+			if (n > 0 && n < MAX_PATH) {
+				ShaderCache::SetShippedDir(std::filesystem::path(exe).parent_path() / L"Data" / L"SKSE" / L"Plugins" / L"GroundFogShaders");
+			}
+		}
+		if (auto dir = logger::log_directory()) {
+			*dir /= "GroundFogShaderCache";
+			if (!ShaderCache::SetDiskDir(*dir)) {
+				logger::warn("shader disk cache: {} could not be made; shaders are compiled at every start", dir->string());
+			}
+		}
 		FogRenderer::PrecompileShaders();
 	}
 	Settings::LogAll();

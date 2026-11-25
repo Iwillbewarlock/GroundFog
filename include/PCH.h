@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -27,6 +28,13 @@
 using namespace std::literals;
 
 namespace logger = SKSE::log;
+
+// A path for a log line. path::string() throws for a path outside the system code page (a user or game folder
+// in another script), and a log line's arguments are evaluated even without a log file.
+inline std::string PathText(const std::filesystem::path& a_path)
+{
+	return SKSE::stl::utf16_to_utf8(a_path.wstring()).value_or("?");
+}
 
 // windows.h (minwindef.h) defines near and far as empty macros: a local named "near" then fails to compile in odd
 // ways (hit three times on 2026-11-08). Nothing here uses the 16-bit pointer keywords.

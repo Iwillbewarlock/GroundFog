@@ -153,7 +153,6 @@ namespace Terrain
 				if (ok) {
 					g_heights[index] = h;
 					g_kinds[index] = static_cast<std::uint8_t>(kind);
-					++g_stats.kindCounts[std::min<std::size_t>(static_cast<std::size_t>(kind), 7)];
 					g_dirty = true;
 					g_kindsDirty = true;
 				} else {

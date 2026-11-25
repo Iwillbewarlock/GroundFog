@@ -113,9 +113,12 @@ namespace FogConditions
 		const float season = a_p.season[static_cast<std::size_t>(m)];
 		r.global = std::clamp(r.time * r.wind * season, 0.0f, 4.0f);
 		// Air cold: the survival mod's ambient cold when there is one, else snow weather or the month plus the night.
-		// Night fades in and out over three hours each side, so the steam does not jump at a fixed hour.
+		// Night fades in and out over three hours each side, so the steam does not jump at a fixed hour. The night's
+		// cooling is the ground and the air above it radiating to the sky, so it takes the sky's clarity like the time
+		// curve (2026-11-23): the full NightCold under a clear sky, half of it under cloud. With it the wisps over
+		// rivers and lakes belong to clear, still nights (steam fog: air well colder than the water).
 		const float h = std::fmod(std::fmod(a_s.hour, 24.0f) + 24.0f, 24.0f);
-		const float night = a_p.nightCold * std::max(1.0f - Smoothstep(5.0f, 8.0f, h), Smoothstep(19.0f, 22.0f, h));
+		const float night = a_p.nightCold * clarity * std::max(1.0f - Smoothstep(5.0f, 8.0f, h), Smoothstep(19.0f, 22.0f, h));
 		const std::size_t mi = static_cast<std::size_t>(m);
 		r.air = a_s.survivalCold >= 0.0f ? std::clamp(a_s.survivalCold, 0.0f, 1.0f)
 		                                  : std::clamp(std::max(a_s.snow ? 1.0f : 0.0f, a_p.airCold[mi] + night), 0.0f, 1.0f);

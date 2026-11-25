@@ -1,5 +1,6 @@
 #include "PCH.h"
 
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <map>
@@ -23,6 +24,8 @@ namespace Menu
 
 		bool g_running = true;
 		bool g_anyActive = false;   // a control was being dragged or typed in this frame
+		std::chrono::steady_clock::time_point g_resetArmedUntil{};   // "reset to defaults" waits for its second click until then
+		int                                   g_resetResult{ 0 };    // 0 nothing yet, 1 done, -1 failed
 
 		// One piece of text in each menu language ([General] MenuLanguage: 0 English, 1 Korean). Korean shows only when
 		// SKSE Menu Framework's font has Korean on (its ini [Fonts] EnableKorean, on by default).
@@ -158,6 +161,25 @@ namespace Menu
 				Float({ "Large banks", "큰 안개 덩어리" }, "Render", "BankAmount", Settings::bankAmount, 0.0f, 1.0f, "%.2f",
 					{ "The fog lies thicker in some places and thinner in others over hundreds of metres (0 = off).",
 						"수백 m에 걸쳐 안개가 어떤 곳은 짙게, 어떤 곳은 옅게 깔립니다 (0 = 끔)." });
+				FlagInt({ "Fog hides actors", "안개 속 잠입" }, "Gameplay", "FogSight", Settings::fogSight,
+					{ "Actors seen through fog are seen in less light. Turning it on for the first time needs a restart; after that it follows this box at once.",
+						"안개 너머의 상대를 더 어두운 곳에 있는 것으로 봅니다. 처음 켤 때는 게임을 다시 시작해야 하고, 그 뒤로는 이 칸을 따라 바로 바뀝니다." });
+				Float({ "Fog hiding strength", "안개 잠입 세기" }, "Gameplay", "FogSightStrength", Settings::fogSightStrength, 0.0f, 1.0f, "%.2f",
+					{ "How much of the fog's hiding is used (1 = thick fog counts as full darkness).", "안개가 가려 주는 정도 (1 = 짙은 안개는 완전한 어둠과 같음)" });
+				Float({ "Scene shadows", "장면 그림자" }, "Render", "SceneShadow", Settings::sceneShadow, 0.0f, 1.0f, "%.2f",
+					{ "Trees and terrain cast the sun's shadows on the fog by day (needs Sun shadow; 0 = off).",
+						"낮에 나무와 지형의 햇빛 그림자가 안개에 드리워짐 (햇빛 그늘 필요, 0 = 끔)." });
+				Float({ "Bank density", "덩어리 농도" }, "Render", "BankDensity", Settings::bankDensity, 0.0f, 1.0f, "%.2f",
+					{ "How much thin banks also thin the fog (0 = the height only, as before).", "옅은 덩어리에서 안개 농도도 함께 옅어지는 정도 (0 = 높이만, 예전과 같음)." });
+				Float({ "3D clumps & wisps", "3D 덩어리·실안개" }, "Render", "FluffAmount", Settings::fluffAmount, 0.0f, 1.0f, "%.2f",
+					{ "Breaks the upper fog into 3D clumps, billowing tops, churn lift, and stray wisps (0 = smooth layer).",
+						"안개 윗부분을 3D 덩어리, 울렁이는 상단, 실안개로 나눕니다 (0 = 매끈한 층)." });
+				Float({ "Local hollow hug", "골짜기·강가 고임" }, "Placement", "HollowGain", Settings::placeHollowGain, 0.0f, 2.0f, "%.2f",
+					{ "Deepens fog inside narrow hollows and riverbeds (64 and 192 unit rings; 0 = off).",
+						"강가와 좁은 골짜기 같은 오목한 지형에 안개가 더 두껍게 고입니다 (0 = 끔)." });
+				Float({ "Slope fade", "경사면 감쇠" }, "Placement", "SlopeAttenuation", Settings::placeSlopeAttenuation, 0.0f, 1.0f, "%.2f",
+					{ "Thins fog on slopes and softly feathers it out against steep rocks and cliffs (0 = off).",
+						"경사진 비탈과 바위·절벽 가장자리에서 안개가 부드럽게 옅어집니다 (0 = 끔)." });
 				Float({ "Fires clear fog", "불이 안개를 걷음" }, "Wind", "FireClear", Settings::fireClear, 0.0f, 2.0f, "%.2f",
 					{ "Campfires, braziers, forges and fire spells' burning ground clear the fog round them (0 = off; 0.3 = within a few seconds).",
 						"모닥불, 화로, 대장간 화덕, 불 마법이 남긴 바닥 불이 둘레의 안개를 걷어 냅니다 (0 = 끔, 0.3 = 몇 초 안에)." });
@@ -165,6 +187,26 @@ namespace Menu
 					{ "A torch in someone's hand thins the fog a little round them (0 = off).", "횃불을 든 사람 둘레의 안개가 조금 옅어집니다 (0 = 끔)." });
 				Float({ "Torch reach", "횃불 범위" }, "Wind", "TorchReach", Settings::torchReach, 20.0f, 300.0f, "%.0f",
 					{ "Radius of that thinning (units; 70 = 1 m).", "옅어지는 범위의 반지름 (게임 단위, 70 = 1 m)." });
+				Float({ "Projectile grooves", "투사체 홈" }, "Wind", "ProjectileTrails", Settings::projectileTrails, 0.0f, 1.0f, "%.2f",
+					{ "Arrows and spell projectiles flying through the fog leave a groove that closes again (1 = down to their height, 0 = off).",
+						"안개 속을 지나가는 화살과 마법 투사체가 홈을 남기고, 홈은 다시 메워집니다 (1 = 투사체 높이까지, 0 = 끔)." });
+				Float({ "Arrow groove size", "화살 홈 크기" }, "Wind", "ProjectileArrowRadius", Settings::projectileArrowRadius, 10.0f, 300.0f, "%.0f",
+					{ "Size of an arrow's groove (units; about 1.7 x this wide at half depth).", "화살 홈의 크기 (게임 단위, 절반 깊이에서 폭은 이 값의 약 1.7배)." });
+				Float({ "Spell groove size", "마법 홈 크기" }, "Wind", "ProjectileSpellRadius", Settings::projectileSpellRadius, 10.0f, 300.0f, "%.0f",
+					{ "Size of a spell projectile's groove (fire spells 1.25 x).", "마법 투사체 홈의 크기 (불 마법은 1.25배)." });
+				FlagInt({ "O tunnel (test)", "O자 터널 (시험)" }, "Wind", "ProjectileTunnel", Settings::projectileTunnel,
+					{ "Off: a groove opens from the fog's top down to the projectile (V). On: a round tunnel along the flight with fog over and under it (O).",
+						"끔: 안개 윗면부터 투사체 높이까지 파인 홈(V자). 켬: 날아간 길을 따라 위아래로 안개가 남는 둥근 터널(O자)." });
+				Float({ "Tunnel size (test)", "터널 크기 (시험)" }, "Wind", "ProjectileTunnelRadius", Settings::projectileTunnelRadius, 10.0f, 120.0f, "%.0f",
+					{ "Radius of the tunnel (units; 70 = 1 m).", "터널의 반지름 (게임 단위, 70 = 1 m)." });
+				Float({ "Projectile air push", "투사체 공기 밀기" }, "Wind", "ProjectilePush", Settings::projectilePush, 0.0f, 2.0f, "%.2f",
+					{ "Projectiles push the air along their flight; spells part the fog to their sides (0 = off).",
+						"투사체가 날아가며 공기를 밀고, 마법은 안개를 양옆으로 가릅니다 (0 = 끔)." });
+				Float({ "Tunnel edge noise (test)", "터널 가장자리 결 (시험)" }, "Wind", "ProjectileTunnelNoise", Settings::projectileTunnelNoise, 0.0f, 1.0f, "%.2f",
+					{ "How torn the tunnel's wall is, with a few wisps left inside (0 = a clean cut).",
+						"터널 벽이 얼마나 잘게 찢겨 보이는지와 안쪽에 남는 가는 안개 (0 = 매끈하게 잘림)." });
+				Float({ "Groove time", "홈 유지 시간" }, "Wind", "ProjectileDuration", Settings::projectileDuration, 0.3f, 10.0f, "%.1f",
+					{ "Seconds until an arrow's groove has closed (spells 1.4 x, fire 2 x).", "화살 홈이 다 메워질 때까지의 초 (마법 1.4배, 불 2배)." });
 			}
 			if (Header({ "Quality", "품질" }, "HeaderQuality")) {
 				FloatOnRelease({ "Raymarch scale", "레이마치 해상도" }, "Render", "RaymarchScale", Settings::raymarchScale, 0.25f, 1.0f, "%.2f",
@@ -182,11 +224,17 @@ namespace Menu
 						"안개 텍셀마다 가장 가까운 픽셀과 가장 먼 픽셀을 번갈아 씁니다. 덤불과 나뭇잎 가장자리의 안개가 깔끔해집니다." });
 				FlagInt({ "Golden-ratio noise", "황금비 노이즈" }, "Render", "NoisePattern", Settings::noisePattern,
 					{ "Spread the sample offsets evenly over frames.", "계산하는 위치를 프레임마다 고르게 흩뜨립니다." });
+				FlagInt({ "Two-pass composite", "합성 두 번에 나누기" }, "Render", "CompositeSplit", Settings::compositeSplit,
+					{ "On: pixels the low-resolution fog already covers are drawn first, and only the rest compute their own fog. Same picture, lighter. Off: one pass, as before.",
+						"켬: 낮은 해상도 안개로 채울 수 있는 점을 먼저 그리고, 나머지 점만 따로 계산합니다. 화면은 같고 더 가볍습니다. 끔: 한 번에 그리기(예전 방식)." });
 			}
 			if (Header({ "Light", "빛" }, "HeaderLight")) {
 				Float({ "Sun shadow", "햇빛 가림" }, "Render", "SunShadow", Settings::sunShadow, 0.0f, 4.0f, "%.2f",
 					{ "The fog shades itself from the sun: lit tops, bluer depths (0 = off; 1 = physical).",
 						"안개가 스스로 햇빛을 가립니다. 윗면은 밝고 깊은 곳은 푸르게 (0 = 끔, 1 = 물리 기준)." });
+				Float({ "Sky self-shade", "안개 자체 음영" }, "Render", "SkySelfShade", Settings::skySelfShade, 0.0f, 4.0f, "%.2f",
+					{ "Deep fog shades itself from sky light above using settled depth so wakes do not glow (0 = off).",
+						"위쪽 안개량만큼 깊은 안개에 자체 음영을 넣어 입체감을 살리고 흔적이 밝게 튀지 않게 합니다 (0 = 끔)." });
 				Float({ "Shade brightness", "그늘 밝기" }, "Render", "ShadeBrightness", Settings::shadeBrightness, 0.0f, 1.0f, "%.2f",
 					{ "Brightness of fully shaded fog.", "햇빛이 완전히 가려진 안개의 밝기." });
 				Float({ "Glow strength", "햇빛 번짐 세기" }, "Render", "GlowStrength", Settings::glowStrength, 0.0f, 2.0f, "%.2f",
@@ -194,11 +242,17 @@ namespace Menu
 				Float({ "Glow spread", "햇빛 번짐 집중도" }, "Render", "GlowAnisotropy", Settings::glowAnisotropy, 0.0f, 0.95f, "%.2f",
 					{ "How tightly the glow gathers around the sun (higher is tighter).", "햇빛 번짐이 해 둘레에 얼마나 모이는지 (높을수록 좁게)." });
 				Int({ "Local lights", "주변 광원 수" }, "Render", "LocalLights", Settings::localLights, 0, 16,
-					{ "Torches and fires that light the fog (0 = off).", "안개를 비추는 횃불과 불의 수 (0 = 끔)." });
+					{ "Torches, fires and spells that light the fog round them (0 = off).", "주변 안개를 비추는 횃불·불·마법 빛의 수 (0 = 끔)." });
 				Float({ "Local light strength", "광원 세기" }, "Render", "LocalLightStrength", Settings::localLightStrength, 0.0f, 4.0f, "%.2f",
 					{ "Brightness of the glow around lights (weaker by day).", "광원 둘레 빛의 밝기 (낮에는 약해짐)." });
 				Float({ "Local light reach", "광원 범위" }, "Render", "LocalLightReach", Settings::localLightReach, 0.25f, 3.0f, "%.2f",
 					{ "How far the glow spreads, times each light's radius.", "빛이 퍼지는 거리 (각 광원 반경의 배수)." });
+				FlagInt({ "Light glow at half resolution", "광원 빛 절반 해상도" }, "Render", "LocalLightHalfRes", Settings::localLightHalfRes,
+					{ "On: the lights' glow is computed at the fog's own (lower) resolution, much cheaper. Off: per screen pixel, as before.",
+						"켬: 광원 빛을 안개와 같은 낮은 해상도로 계산해 훨씬 가볍습니다. 끔: 화면 점마다 계산(예전 방식)." });
+				Flag({ "Spell lights", "마법 빛" }, "Render", "LocalLightSpells", Settings::localLightSpells,
+					{ "On: spells and staffs held ready light the fog round them. Off: only torches and fires do.",
+						"켬: 손에 든 마법과 지팡이의 빛도 주변 안개를 비춤. 끔: 횃불과 불만 비춤." });
 			}
 			if (Header({ "Debug", "디버그" }, "HeaderDebug")) {
 				Choice({ "Language", "언어" }, "General", "MenuLanguage", Settings::menuLanguage, { "English\0한국어\0\0", "English\0한국어\0\0" });
@@ -210,6 +264,33 @@ namespace Menu
 						"햇빛 그림자 맵 화면(디버그 화면 4) 진단용. 0 = Community Shaders 방식." });
 				Flag({ "Profiler", "성능 기록" }, "General", "EnableProfiler", Settings::profiler,
 					{ "Log GPU and CPU times every 10 s.", "10초마다 GPU와 CPU 시간을 로그에 남깁니다." });
+			}
+			UI::Separator();
+			{
+				// two clicks within 5 s: the first only arms it (a slip on the button would throw every setting away)
+				const auto now = std::chrono::steady_clock::now();
+				const bool armed = now < g_resetArmedUntil;
+				if (UI::Button(Label(armed ? Tr{ "Click again to reset everything", "한 번 더 누르면 모두 되돌립니다" }
+										   : Tr{ "Reset all settings to defaults", "모든 설정을 기본값으로 되돌리기" },
+								   "ResetDefaults")
+							   .c_str())) {
+					if (armed) {
+						g_resetResult = Settings::ResetToDefaults() ? 1 : -1;
+						g_resetArmedUntil = {};
+					} else {
+						g_resetArmedUntil = now + std::chrono::seconds(5);
+						g_resetResult = 0;
+					}
+				}
+				Hint({ "Puts the shipped GroundFog.ini back (the menu language stays). The ini as it was is kept as GroundFog.ini.bak. "
+					   "Settings read at game start take effect after a restart.",
+					"모드와 함께 배포된 GroundFog.ini로 되돌립니다(메뉴 언어는 유지). 지금 설정은 GroundFog.ini.bak으로 남습니다. "
+					"게임 시작 때 읽는 설정은 다시 시작해야 반영됩니다." });
+				if (g_resetResult == 1) {
+					UI::TextWrapped("%s", T({ "Reset. The old settings are in GroundFog.ini.bak.", "되돌렸습니다. 이전 설정은 GroundFog.ini.bak에 있습니다." }));
+				} else if (g_resetResult == -1) {
+					UI::TextWrapped("%s", T({ "Could not reset: see GroundFog.log.", "되돌리지 못했습니다. GroundFog.log를 확인하세요." }));
+				}
 			}
 			// While a control is held, the ini is not re-read: a reload set off by the last save would put the old value
 			// back into the one being edited (and could be what its release saves; Codex review 2026-11-17). The hold

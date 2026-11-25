@@ -4,6 +4,7 @@
 
 #include "FogRenderer.h"
 #include "Hooks.h"
+#include "FogSight.h"
 #include "Settings.h"
 #include "Terrain.h"
 #include "WindField.h"
@@ -72,6 +73,7 @@ namespace SelfTest
 		g_reported = true;
 
 		logger::info("[SELFTEST] ---- report after {} calls outdoors ----", worldCalls);
+		logger::info("[SELFTEST] INFO fog sight probe : {}", FogSight::Status());
 
 		const bool effectsChosen = Settings::drawStage == Settings::DrawStage::kBeforeEffects;
 		const auto& site = effectsChosen ? Hooks::Effects() : Hooks::Water();
@@ -87,8 +89,8 @@ namespace SelfTest
 		} else {
 			Info("main target", "the player-view hook binds the main target itself");
 		}
-		Info("skips", std::format("otherCamera={} notMain={} noReadOnlyDepth={} notReady={} sameFrame={} indoors/noWorld={}",
-						  fs.skipOtherCamera, fs.skipNotMainTarget, fs.skipNoReadOnlyDepth, fs.skipNotReady, fs.duplicates, fs.skipNoWorld));
+		Info("skips", std::format("otherCamera={} notMain={} notReady={} sameFrame={} indoors/noWorld={}",
+						  fs.skipOtherCamera, fs.skipNotMainTarget, fs.skipNotReady, fs.duplicates, fs.skipNoWorld));
 		Info("weather region", FogRenderer::RegionValue());
 		Info("worldspace rule", std::format("{} ({} calls skipped in worldspaces set to off)", FogRenderer::WorldspaceRule(), fs.skipWorldspaceOff));
 
@@ -137,6 +139,8 @@ namespace SelfTest
 			std::format("created={} steps={} shifts={} resets={} {}", ws.created, ws.steps, ws.shifts, ws.resets, ws.error));
 		Info("wind inputs", std::format("Sky windSpeed {:.3f}..{:.3f}, windAngle {:.3f}..{:.3f} (units not documented), last actors {}, last blasts {}, impacts queued {}",
 								ws.windSpeedMin, ws.windSpeedMax, ws.windAngleMin, ws.windAngleMax, ws.lastActors, ws.lastBlasts, ws.impacts));
+		Info("projectile grooves", std::format("ProjectileTrails {:.2f}: {} projectile sightings, rows now {} (most {}), {} dropped early, {} arrow hits (0 is normal when nothing was shot)",
+								   Settings::projectileTrails, ws.projectilesSeen, ws.streakRows, ws.streakRowsMax, ws.streakEvicted, ws.arrowHits));
 
 		Info("hook order", std::format("RenderEffects calls={} RenderWaterEffects calls={} first events '{}'",
 							   order.effectsCalls, order.waterCalls, order.firstEvents));

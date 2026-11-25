@@ -10,6 +10,8 @@ CMakeUserPresets.json
 _ref/
 *.ini.bak
 build-*.log
+__pycache__/
+*.pyc
 
 # release binaries and captures (rebuilt / shared outside the repo)
 dist/**/*.dll

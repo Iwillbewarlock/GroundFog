@@ -20,6 +20,23 @@ namespace Settings
 	inline int       debugView{ 0 };
 	inline int       menuLanguage{ 0 };   // [General] MenuLanguage: the settings page's language, 0 English, 1 Korean
 	inline int       shadowMatrixMode{ 0 };   // [General] ShadowMatrixMode (diagnosis of DebugView 4, 0 - 3; 0 = Community Shaders' convention)
+	// [Render] SceneShadow (2026-11-21, A1): the game's sun shadows (trees, terrain, actors) shade the fog by day; 0 = off,
+	// 1 = a fully shadowed spot keeps 45 % of its brightness. Needs SunShadow on (the sun's reach on the layer).
+	inline float     sceneShadow{ 1.0f };
+	// [Debug] AutoBench (2026-11-21): 1 = every 5 minutes (first 2 minutes after the fog is first drawn) the plugin turns
+	// each costly feature off for about a second in turn and logs the fog draw's and the wind step's GPU time with and
+	// without it ("[Bench]" lines). The fog visibly changes for that second. 0 = off.
+	inline int       autoBench{ 0 };
+	// Fog sight, phase A ([Debug] FogSightProbe, read at game start; DESIGN-fog-sight.md): 1 = hook the engine's detection
+	// calculation without changing it and log the pairs that include the player with the fog between them ("[FogSight]"
+	// lines), and write the hooked code beside the log. 0 = nothing hooked, no cost.
+	inline int       fogSightProbe{ 0 };
+	// Fog sight ([Gameplay] FogSight, off by default; the hook is installed at game start when this or the probe is 1, and
+	// from then on both this and the strength follow the ini in play): an actor
+	// seen through the fog is seen in less light, by the fog on the line between the two, so sneaking through fog works as
+	// sneaking in the dark does. Hearing, movement and the line of sight stay the game's own.
+	inline int       fogSight{ 0 };
+	inline float     fogSightStrength{ 1.0f };   // 0 - 1: how much of the fog's hiding is used
 	// Camera matrix: 0 = cameraData.viewProjMat, 1 = viewMat x projMat (DTD's way), 2 = viewProjMatrixUnjittered.
 	inline int       matrixMode{ 1 };
 	// 1 = draw only when the call carries the main camera (near the player, same projection as the player view).
@@ -77,9 +94,33 @@ namespace Settings
 	inline float     localLightStrength{ 0.5f };
 	// [Render] LocalLightReach: how far the glow spreads, as a multiple of each light's radius (0.25 - 3; 1 = as tuned)
 	inline float     localLightReach{ 1.0f };
+	// [Render] LocalLightSpells (2026-11-20): 1 = the lights of spells and staffs held ready (each actor's casting light) glow
+	// in the fog like any light (LocalGlowFog weighs them by the fog round them); 0 = only torches, fires and placed lights.
+	inline bool      localLightSpells{ true };
+	// 1 = the lights' glow is computed in its own pass at the march's resolution and upsampled with the fog (2026-11-22:
+	// it cost 2.2 ms of a 4.25 ms fog draw at full resolution); 0 = per screen pixel in the composite, as before.
+	inline int       localLightHalfRes{ 1 };
 	// [Render] BankAmount (2026-11-17): 0 = off; up to 1 = the fog lies thicker and thinner over thousands of units
 	// (0.45 to 1.3 x the layer), drifting slowly (after roxorvic's fog Banks).
 	inline float     bankAmount{ 1.0f };
+	// [Render] BankDensity (2026-11-21): how much the banks also scale the fog's density W (0 = the height only, as before;
+	// 1 = W x bank, thin banks open up: stage 1). Off by default, so an ini without it keeps the old look.
+	inline float     bankDensity{ 0.0f };
+	// [Render] FluffAmount (2026-11-20, after roxorvic's fog-v3 FogAt): 0 = legacy smooth column profile; up to 1 =
+	// 3D billowing top, upper clumps (0.7 * up), churn lift, and stray upper wisps (0.35).
+	inline float     fluffAmount{ 1.0f };
+	// [Render] SkySelfShade (2026-11-20, after roxorvic's fog-v3 SELF_SHADING = 1.65): 0 = off; above 0 = deep fog shades
+	// itself from sky light above using the undisturbed (settled) depth so wakes do not glow brighter than surrounding fog.
+	inline float     skySelfShade{ 1.65f };
+	// [Render] EdgeTolerance (2026-11-20): relative depth tolerance for CompositeM's 3x3 upsample (0 = legacy 0.15; lower
+	// cuts fog bleeding over rock and actor silhouettes). 0.06 leaves about twice the pixels with no matching tap (0.85 %
+	// against 0.40 % at 0.15); with CompositeSplit on that costs about 0.09 ms (run n 2026-11-22; 0.2-0.3 ms without the
+	// split). Kept at 0.06 (user decision 2026-11-22).
+	inline float     edgeTolerance{ 0.06f };
+	// [Render] CompositeSplit (2026-11-22): 1 = the composite in two passes when the result is the same as one: a light pass
+	// for pixels with matching taps (marks them in a stencil buffer of our own) and the full pass only for the rest. 0 = one
+	// pass as before.
+	inline int       compositeSplit{ 1 };
 
 	// Render: wind-driven ground fog drawn by a screen raymarch through the fog columns around the player
 	inline float worldSize{ 12288.0f };  // fog field side, units (about 176 m); with simResolution 384 and heightResolution 193: 32-unit wind texels, 64-unit height cells
@@ -147,6 +188,12 @@ namespace Settings
 	inline float placeValleyStrength{ 0.35f };
 	inline float placeValleyScale{ 150.0f };
 	inline float placeValleyRadius{ 2048.0f };
+	// [Placement] HollowGain (2026-11-20, after roxorvic's fog-v3 Settled): local hollowness over 64 and 192 unit rings
+	// deepens and thickens fog in riverbeds and narrow gullies (0 = off).
+	inline float placeHollowGain{ 0.45f };
+	// [Placement] SlopeAttenuation (2026-11-20, after roxorvic's fog-v3 Flatness): 0 = off; 1 = attenuate fog on slopes
+	// (0.15..0.35 -> 0.35) and softly feather out toward steep rock/cliff walls.
+	inline float placeSlopeAttenuation{ 1.0f };
 	inline float placeLand{ 0.7f };
 	inline float placeSteamHeight{ 150.0f };   // units of steam column per unit of steam (0 = old: steam only thickens the layer)
 	inline float placeSteamDensity{ 2.0f };   // photos: hot-spring plumes turn opaque within 1-3 m
@@ -180,6 +227,10 @@ namespace Settings
 	inline bool  enableWalls{ true };
 	inline int   simResolution{ 384 };      // 32-unit texels over WorldSize 12288
 	inline int   pressureIterations{ 20 };
+	// [Wind] StepEvery (2026-11-22): 1 = the field steps every frame; 2 = every other frame it is left as it is (no step,
+	// no columns built) and the next frame steps once over both frames' time: the 30 fps case of the offline check
+	// "2 s at 30 fps match 60 fps". About half the wind cost; the fog's own motion updates 30 times a second.
+	inline int   windStepEvery{ 1 };
 	inline float windScale{ 105.0f };        // Sky::windSpeed -> units/s. 300 moved the fog at 2-2.6 m/s in game (windSpeed 0.4-0.6, 2026-11-08); real fog drifts about 0.3-1 m/s (video estimates)
 	// windRelax 0.5 and velocityDissipation 0.2: half of each (a wake that lasts twice as long) was measured and not
 	// taken, the swirls vorticity confinement feeds then burst (WindSimCheck.cpp TestLongRunStable).
@@ -211,6 +262,25 @@ namespace Settings
 	inline float fireClear{ 0.0f };          // [Wind] FireClear (2026-11-17): 0 = off; campfires, braziers and forges clear the fog round them at this rate (0.3 = a few seconds)
 	inline float torchClear{ 0.01f };         // [Wind] TorchClear (2026-11-17): 0 = off; a held torch thins the fog round its holder at this rate
 	inline float torchReach{ 60.0f };        // [Wind] TorchReach: the radius (units) of that thinning
+	// [Wind] Projectile grooves (2026-11-19, DESIGN-projectile-trails.md design v2): arrows and spell projectiles flying
+	// through the fog leave a groove along their flight, down toward their height above the ground, that closes after
+	// ProjectileDuration seconds (spells 1.4 x, fire 2 x). Drawn into the columns (CSColumn), not simulated.
+	inline float projectileTrails{ 1.0f };        // groove depth: 1 = down to the projectile's height, 0 = off
+	inline float projectileArrowRadius{ 60.0f };  // units: an arrow's or bolt's groove (Gaussian radius; half-width 1.67 x). 60: the alpha over it drops 25 % at 40 degrees (RaymarchCheck; 40 gave 17 %)
+	inline float projectileSpellRadius{ 80.0f };  // units: a spell projectile's groove (fire 1.25 x)
+	inline float projectileDuration{ 2.5f };      // s until an arrow's groove has closed
+	inline float projectileFireThin{ 0.5f };      // a fire projectile also thins the fog under its path by up to this share
+	// Test option (2026-11-20): 0 = the groove from the top (V, as built), 1 = round tubes through the fog along the flights,
+	// fog left over and under them (O; the march cuts them, RaymarchShaders TubeSetup / TubeCut; design v4).
+	// ProjectileTunnelRadius = the tube's radius (fire 1.25 x); it closes over the groove's time.
+	inline int   projectileTunnel{ 0 };
+	inline float projectileTunnelRadius{ 30.0f };
+	// [Wind] ProjectilePush (2026-11-21, after roxorvic's fog-v3): projectiles push the air along their flight (a share of
+	// their speed), spells part it to their sides and thin the fog on their path; 0 = off, 1 = his strengths, up to 2.
+	inline float projectilePush{ 1.0f };
+	// ProjectileTunnelNoise (2026-11-20, after the O tunnel passed in game): the tunnel's wall torn by a fine noise and a few
+	// wisps left inside (RaymarchShaders TubeEdgeShare). 0 = the clean cut; 1 = the most.
+	inline float projectileTunnelNoise{ 0.6f };
 	inline float fireEvaporate{ 3.0f };      // the part of blastDepth a fire hit boils off instead of pushing aside (at most all of it)
 	// [Wind] SurfaceResponse k: where the field thins or piles up the fog relative to its pattern (q = rho / rho_eq) the layer's
 	// top sinks or rises with it: column height x q^k held to 0.15..1.6, the column's mass kept (WindShaders.h CSColumn;
@@ -242,6 +312,9 @@ namespace Settings
 	// keeping every other line and comment, or adds the key at the end of the section (or a new section). The hot reload
 	// then reads it. Returns false (logged) when the file cannot be read or written.
 	bool WriteValue(const char* a_section, const char* a_key, const std::string& a_value);
+	// Puts the shipped ini back (the copy built into the DLL), keeping the menu language; the ini as it was is saved
+	// beside it as GroundFog.ini.bak first. The hot reload then takes the values. False (and nothing changed) on failure.
+	bool ResetToDefaults();
 
 	// The settings page holds the hot reload for the next half second, every frame one of its controls is held; a held
 	// reload runs at the first check after that (also when the page closed with a control held).

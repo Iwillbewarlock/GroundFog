@@ -18,6 +18,7 @@ namespace WindShaders
 {
 	inline constexpr int   kMaxDrags = 32;
 	inline constexpr int   kMaxBlasts = 12;
+	inline constexpr int   kMaxPushers = 16;   // projectile segments pushing the air (WindField FillStreaks)
 	inline constexpr int   kGroup = 8;
 	// Upper bound of the fog amount (numerical safety against pile-up at inflow rings). The renderer's largest
 	// optical thickness is derived from the same number (FogRenderer.cpp wMax). Must match kMaxFog in the shader.
@@ -32,12 +33,17 @@ namespace WindShaders
 	// Banks (ini [Render] BankAmount, 0 = off): the layer thicker and thinner over thousands of units, after roxorvic's
 	// Community Shaders fog (skyrim-community-shaders fluid-field/fog-v3, GroundFogCS.hlsl Banks: 8000-unit noise, 0.45 to
 	// 1.3 x; GPL-3.0, used with permission). kBankHigh bounds the march box.
-	inline constexpr float kBankLowCpp = 0.45f;
 	inline constexpr float kBankHighCpp = 1.3f;
-	inline float LowLayerTop(float a_thickness, float a_surfaceResponse, float a_bankAmount = 0.0f)
+	inline constexpr float kHollowCapCpp = 0.6f;     // most HollowGain can add to baseH (share of Thickness)
+	inline constexpr float kFluffReachCpp = 2.8f;    // 1 + BILLOW (0.45) + LIFT (0.35) + WISP_REACH (1.0)
+	inline float LowLayerTop(float a_thickness, float a_surfaceResponse, float a_bankAmount = 0.0f, float a_fluffAmount = 0.0f, float a_hollowGain = 0.0f)
 	{
 		const float bank = a_bankAmount > 0.0f ? 1.0f + a_bankAmount * (kBankHighCpp - 1.0f) : 1.0f;
-		return a_thickness * (a_surfaceResponse > 0.0f ? kSurfaceMaxCpp : 1.0f) * bank;
+		const float hollow = a_hollowGain > 0.0f ? 1.0f + kHollowCapCpp : 1.0f;
+		// the fluff's whole reach whenever it is on: the march blends the densities by FluffAmount, not the heights, so
+		// a partial amount still has wisps up to the full reach (Codex 2026-11-21: cut flat at 0.1)
+		const float fluff = a_fluffAmount > 0.0f ? kFluffReachCpp : 1.0f;
+		return a_thickness * (a_surfaceResponse > 0.0f ? kSurfaceMaxCpp : 1.0f) * bank * hollow * fluff;
 	}
 
 	// Must match cbuffer SimCB.
@@ -55,13 +61,31 @@ namespace WindShaders
 		float dragParams[4];           // x = share of the push a walker already gets (0..1), y = follow rate (1/s, at the body's centre), z = WakeEvaporate / steps this frame (0 = no wake), w = speed where the running push starts (units/s)
 		float blasts[kMaxBlasts][4];   // xy = position, z = 1 / radius^2, w = divergence source rate now (1/s)
 		float blastKicks[kMaxBlasts][4]; // xy = acceleration along the hit direction now (units/s^2), z = evaporation rate now (1/s, a fire hit), w unused
+		// Projectile air push (2026-11-21, after roxorvic's fog-v3 AirSources.cpp projectiles: GPL-3.0, used with permission):
+		// each projectile's move this frame as a capsule. [0] = from x, y, to x, y (world); [1] = push velocity x, y (units/s),
+		// 1 / radius^2, sideways shove (peak divergence, 1/s); [2] = x evaporation (1/s, a spell's heat or chill), y = exposure scale
+		// of the velocity coupling (the frame's capsule held over the whole frame, scaled to the time the projectile really spends
+		// at a spot), zw unused.
+		float pushHead[4];             // x = pushers in use, y = follow rate (1/s: how fast the air in a capsule takes its push velocity), zw unused
+		float pushers[kMaxPushers][3][4];
 	};
-	// The same rows in the same order as the shader's cbuffer SimCB below: 1536 bytes.
-	static_assert(sizeof(SimCB) == 16 * (7 + 2 * kMaxDrags + 1 + 2 * kMaxBlasts));
+	// The same rows in the same order as the shader's cbuffer SimCB below.
+	static_assert(sizeof(SimCB) == 16 * (7 + 2 * kMaxDrags + 1 + 2 * kMaxBlasts + 1 + 3 * kMaxPushers));
+
+	// Projectile grooves for CSColumn (b3; StreakTracker.h, DESIGN-projectile-trails.md design v2). Must match cbuffer
+	// StreakCB and MAX_STREAKS (= Streaks::kMaxRows).
+	inline constexpr int kMaxStreaks = 24;
+	struct alignas(16) StreakCB
+	{
+		float head[4];                 // x = rows in use, y = groove depth (0..1: 1 = down to the projectile's height), z = 1: tunnel mode (the march cuts tubes; here only the heat), w unused
+		float rows[kMaxStreaks][3][4]; // [0] = start x, y, z, field time passed; [1] = end x, y, z, time; [2] = 1 / radius^2, 1 / duration, heat (0..1), unused
+	};
+	static_assert(sizeof(StreakCB) == 16 * (1 + 3 * kMaxStreaks));
 
 	inline constexpr const char* kSource = R"(
 #define MAX_DRAGS 32
 #define MAX_BLASTS 12
+#define MAX_PUSHERS 16
 
 static const float kMaxFog = 2.0;   // WindShaders::kMaxFogCpp
 // Column height response (CSColumn): s = q^LookP.z held to kSurfaceMin..kSurfaceMax (WindShaders::kSurfaceMinCpp,
@@ -87,7 +111,43 @@ cbuffer SimCB : register(b0)
 	float4 DragParams;
 	float4 Blasts[MAX_BLASTS];
 	float4 BlastKicks[MAX_BLASTS];
+	float4 PushHead;                   // x = pushers in use, y = follow rate (1/s)
+	float4 Pushers[MAX_PUSHERS * 3];   // per pusher: [0] from xy, to xy; [1] push velocity xy, 1 / radius^2, shove (1/s); [2] x = evaporation (1/s)
 };
+
+)" R"(
+// Squared distance from a_world to pusher a_i's segment (a capsule: the ends round).
+float PusherDist2(float2 a_world, int a_i)
+{
+	const float2 a = Pushers[a_i * 3].xy;
+	const float2 ab = Pushers[a_i * 3].zw - a;
+	const float  l2 = dot(ab, ab);
+	const float  t = l2 > 1e-6 ? saturate(dot(a_world - a, ab) / l2) : 0.0;
+	const float2 off = a_world - (a + ab * t);
+	return dot(off, off);
+}
+
+)" R"(
+// The parting source of pusher a_i at a_world (1/s): across the path (1 - 2 q) e^-q, q = (distance from the path's line)^2 / r^2,
+// times along it 1 inside the segment and e^-(distance past an end)^2 / r^2 beyond it. Separable, so its integral over the
+// plane is (integral across, 0) x (integral along): the parting moves fog and adds none (round caps added 2 % at their ends:
+// offline check 2026-11-21).
+float PusherSource(float2 a_world, int a_i)
+{
+	const float2 a = Pushers[a_i * 3].xy;
+	const float2 ab = Pushers[a_i * 3].zw - a;
+	const float  l2 = dot(ab, ab);
+	if (!(l2 > 1.0)) return 0.0;
+	const float  inv = Pushers[a_i * 3 + 1].z;
+	if (!(Pushers[a_i * 3 + 1].w != 0.0)) return 0.0;
+	const float  t = dot(a_world - a, ab) / l2;
+	const float2 off = a_world - (a + ab * t);
+	const float  q = dot(off, off) * inv;
+	const float  past = max(max(-t, t - 1.0), 0.0) * sqrt(l2);
+	const float  qp = past * past * inv;
+	if (q > 9.0 || qp > 9.0) return 0.0;   // past 3 radii: nothing
+	return Pushers[a_i * 3 + 1].w * (1.0 - 2.0 * q) * exp(-q - qp);
+}
 
 cbuffer PlaceCB : register(b2)
 {
@@ -101,7 +161,8 @@ cbuffer PlaceCB : register(b2)
 	                 // placement multiplier (RegionRules: the player's weather region); z = column height response
 	                 // (SurfaceResponse, 0 = off: the height from the shape alone); w = BankAmount (0 = off)
 	float4 CoarseG;  // coarse pool texture (InCoarse) grid: origin x, y, cell, size (cell 0 = none)
-	float4 CoarseP;  // x = ground tolerance (units): coarse pools fade where the fine ground leaves the coarse one by this
+	float4 CoarseP;  // x = ground tolerance (units), y = depth limit (2 x PoolMaxDepth), z = HollowGain (0 = off; 64/192u 8-dir rings), w = SlopeAttenuation (0 = off; Flatness 0.15..0.35 + wall fade)
+	float4 FluffP;   // x = BankDensity (0 = the banks scale the height only, as before; 1 = the density W too), yzw unused
 };
 
 cbuffer IterCB : register(b1)
@@ -109,7 +170,14 @@ cbuffer IterCB : register(b1)
 	float4 Iter;   // CSShift: fill value (w = 1 copies the edge); CSColumn: x = base thickness, y = time, zw = wind travel
 };
 
-SamplerState Linear : register(s0);
+#define MAX_STREAKS 24
+// Projectile grooves (CSColumn only; WindShaders::StreakCB, StreakTracker.h): straight segments a projectile flew
+// along, each end with the field time it was passed.
+cbuffer StreakCB : register(b3)
+{
+	float4 StreakHead;                 // x = rows in use, y = groove depth (0..1), z = 1: tunnel test mode
+	float4 Streak[MAX_STREAKS * 3];    // per row: start (xyz, t), end (xyz, t), (1 / radius^2, 1 / duration, heat, -)
+};
 
 Texture2D<float2> InVel      : register(t0);
 Texture2D<float2> InFog      : register(t1);   // x = fog amount rho, y = delta = rho - rho_eq (CSAdvectFog)
@@ -193,7 +261,7 @@ static const float kShapeLevel = 0.62;   // noise value that maps to mid-height:
 // 900), drifting slowly, scaling the layer between kBankLow and kBankHigh x, blended in by the amount. RaymarchShaders.h
 // FarBank is the same function: keep them identical (the far tier continues the near layer).
 static const float kBankSpan = 8000.0;
-static const float kBankLow = 0.45;    // WindShaders::kBankLowCpp
+static const float kBankLow = 0.45;
 static const float kBankHigh = 1.3;    // WindShaders::kBankHighCpp
 
 float BankFactor(float2 q, float time, float amount)
@@ -285,7 +353,7 @@ void CSForce(uint3 id : SV_DispatchThreadID)
 
 	float2 v = InVel[p];
 	const float2 world = ToWorld(float2(p));
-
+)" R"(
 	// Base wind plus divergence-free gusts: curl of the stream function, by central differences.
 	const float e = Grid.z;
 	const float2 gustV = float2(GustPsi(world + float2(0, e)) - GustPsi(world - float2(0, e)),
@@ -310,6 +378,14 @@ void CSForce(uint3 id : SV_DispatchThreadID)
 		const float2 d = world - Drags[i].xy;
 		const float  w = exp(-dot(d, d) * DragSize[i].x);
 		v = lerp(v, Drags[i].zw, 1.0 - exp(-w * DragParams.y * dt));
+	}
+
+	// Projectile air push: the air in each capsule takes its push velocity at PushHead.y per second (a share of the
+	// projectile's speed, capped on the CPU), as the actors' drag does (1 - exp(-rate dt): any step length).
+	for (int j = 0; j < (int)PushHead.x; ++j) {
+		const float q = PusherDist2(world, j) * Pushers[j * 3 + 1].z;
+		if (q > 9.0) continue;   // past 3 radii: e^-9, nothing
+		v = lerp(v, Pushers[j * 3 + 1].xy, 1.0 - exp(-exp(-q) * PushHead.y * Pushers[j * 3 + 2].y * dt));
 	}
 
 	// Impacts carry momentum: an acceleration along the hit direction, spread as a Gaussian at the impact
@@ -413,6 +489,10 @@ float Source(float2 world)
 		const float gate = DragParams.x * smoothstep(0.18 * run, 0.36 * run, speed) + (1.0 - DragParams.x) * smoothstep(run, 1.5 * run, speed);
 		s += DragSize[i].y * speed * gate * Ricker(world - Drags[i].xy, DragSize[i].x);
 	}
+	// Projectile capsules part the air to their sides (roxorvic: a parting trail): across the path the source is
+	// (1 - 2 q) e^-q, q = d^2 / r^2, whose integral across the line is 0 (sqrt(pi) r - 2 sqrt(pi) r / 2), so the fog
+	// opens along the path and banks up at its sides without any being added or removed.
+	for (int j = 0; j < (int)PushHead.x; ++j) s += PusherSource(world, j);
 	return s;
 }
 
@@ -424,6 +504,11 @@ float Evaporation(float2 world)
 	for (int k = 0; k < (int)Counts.y; ++k) {
 		const float2 d = world - Blasts[k].xy;
 		s += BlastKicks[k].z * exp(-dot(d, d) * Blasts[k].z);
+	}
+	for (int j = 0; j < (int)PushHead.x; ++j) {   // a spell's heat or chill thins the fog on its path (roxorvic SPELL_CUT)
+		if (!(Pushers[j * 3 + 2].x > 0.0)) continue;
+		const float q = PusherDist2(world, j) * Pushers[j * 3 + 1].z;
+		if (q < 9.0) s += Pushers[j * 3 + 2].x * exp(-q);
 	}
 	return s;
 }
@@ -627,6 +712,67 @@ void CSAdvectFog(uint3 id : SV_DispatchThreadID)
 }
 
 )" R"(
+// Bilinear ground height from InHeight at world xy; false off the height grid or next to an unknown cell.
+bool SampleHeight(float2 a_world, out float a_h)
+{
+	a_h = 0.0;
+	if (!(HeightGrid.w > 0.5) || !(HeightGrid.z > 0.0) || !(Shift.w >= 2.0)) return false;
+	const float  size = Shift.w;
+	const float2 g = (a_world - HeightGrid.xy) / HeightGrid.z;
+	if (any(g < 0.0) || any(g > size - 1.0)) return false;
+	const int2   c = clamp(int2(floor(g)), 0, (int)size - 2);
+	const float2 f = saturate(g - float2(c));
+	const float  h00 = InHeight[c];
+	const float  h10 = InHeight[c + int2(1, 0)];
+	const float  h01 = InHeight[c + int2(0, 1)];
+	const float  h11 = InHeight[c + int2(1, 1)];
+	if (!(h00 > kKnownLimit && h10 > kKnownLimit && h01 > kKnownLimit && h11 > kKnownLimit)) return false;
+	a_h = lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+	return true;
+}
+
+// Local hollowness (after roxorvic's fog-v3 FogInputsCS Settled, GPL-3.0, used with permission): how far this spot sits
+// below the mean terrain height on two rings (64 and 192 units, 8 directions each).
+float LocalHollow(float2 a_world, float a_ground)
+{
+	static const float2 kDirs[8] = {
+		float2(1.0, 0.0), float2(0.70710678, 0.70710678), float2(0.0, 1.0), float2(-0.70710678, 0.70710678),
+		float2(-1.0, 0.0), float2(-0.70710678, -0.70710678), float2(0.0, -1.0), float2(0.70710678, -0.70710678)
+	};
+	static const float kRings[2] = { 64.0, 192.0 };
+	float sum = 0.0;
+	float count = 0.0;
+	[unroll] for (int r = 0; r < 2; ++r) {
+		[unroll] for (int k = 0; k < 8; ++k) {
+			float nh;
+			if (SampleHeight(a_world + kDirs[k] * kRings[r], nh)) {
+				sum += nh;
+				count += 1.0;
+			}
+		}
+	}
+	return count > 0.0 ? max(sum / count - a_ground, 0.0) : 0.0;
+}
+
+// Local flatness (after roxorvic's fog-v3 FogInputsCS Flatness, GPL-3.0, used with permission): 1 on flat ground,
+// kSlopeSource (0.35) on slopes over ~20 deg (smoothstep 0.15..0.35), plus a soft fade toward steep cliff walls.
+static const float kSlopeSource = 0.35;
+float2 LocalSlopeFade(float2 a_world, float a_ground)
+{
+	const float e = max(HeightGrid.z, 1.0);
+	float hxp, hxm, hyp, hym;
+	const bool kp = SampleHeight(a_world + float2(e, 0.0), hxp);
+	const bool km = SampleHeight(a_world - float2(e, 0.0), hxm);
+	const bool kn = SampleHeight(a_world + float2(0.0, e), hyp);
+	const bool ks = SampleHeight(a_world - float2(0.0, e), hym);
+	const float gx = (kp && km) ? (hxp - hxm) / (2.0 * e) : (kp ? (hxp - a_ground) / e : (km ? (a_ground - hxm) / e : 0.0));
+	const float gy = (kn && ks) ? (hyp - hym) / (2.0 * e) : (kn ? (hyp - a_ground) / e : (ks ? (a_ground - hym) / e : 0.0));
+	const float slope = length(float2(gx, gy));
+	const float flat = lerp(1.0, kSlopeSource, smoothstep(0.15, 0.35, slope));
+	const float wallFade = Counts.z > 0.0 ? 1.0 - smoothstep(0.55 * Counts.z, Counts.z, slope) : 1.0;
+	return float2(flat, wallFade);
+}
+)" R"(
 // ---- fog columns for the raymarch (yomotsu ground-fog 2 idea: a 2D field inflated in height).
 // Per texel: x = column height H (units above ground), y = optical thickness W (metres of fog at unit
 // density, seen from straight above), z = ground height (world z), w = 1 where the ground is known.
@@ -661,7 +807,22 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 	// 8% edge showed as a straight wall about 29 m ahead in the Blender look render (2026-11-07).
 	const float  r = length(ToUv(float2(p)) - 0.5) * 2.0;
 	const float  edge = 1.0 - smoothstep(0.55, 0.95, r);
-	const float  baseH = Iter.x * shape * BankFactor(world - Iter.zw, Iter.y, LookP.w);
+	const float  bank = BankFactor(world - Iter.zw, Iter.y, LookP.w);
+	float        baseH = Iter.x * shape * bank;
+	float        hollowDense = 1.0;
+	if (CoarseP.z > 0.0 && known > 0.5) {
+		const float hollow = LocalHollow(world, ground);
+		const float hollowAdd = min(hollow * CoarseP.z, Iter.x * 0.6 * bank);
+		baseH += hollowAdd;
+		hollowDense = 1.0 + min(hollow * CoarseP.z / max(Iter.x, 1.0), 0.8);
+	}
+	float slopeRad = 1.0;
+	if (CoarseP.w > 0.0 && known > 0.5) {
+		const float2 sf = LocalSlopeFade(world, ground);   // x = flatness (0.35..1), y = wallFade (0..1)
+		const float  amt = saturate(CoarseP.w);
+		slopeRad = lerp(1.0, sf.x * sf.y, amt);
+		baseH *= lerp(1.0, sf.x, amt * 0.5);
+	}
 	// Height response (LookP.z = SurfaceResponse k; judge's plan r11 step 1a, design A r07): where the air has thinned or
 	// piled up the fog relative to its pattern, q = rho / rho_eq (rho_eq = x - y exactly, CSAdvectFog), the column is
 	// that much lower or higher, s = q^k: a runner leaves a trough with banks, a hit a bowl. Radiation fog is a thin cold
@@ -710,9 +871,10 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 		steam = max((p.y + p.z * PlaceP.y) * PlaceP.z, 0.0);
 		poolDepth = max(p.w, 0.0);
 	}
-	// The fine structure (banks and gaps) is part of rho (EqFog), so it moves with the air. It scales W, not the
-	// profile, so the march keeps its exact profile integral (GPT design review 2026-11-08).
-	const float  W = (baseH / 70.0) * rho * edge * (radiation + (SteamP.y > 0.0 ? 0.0 : steam));
+	// The fine structure (banks and gaps) is part of rho (EqFog), so it moves with the air. Banks scale baseH, and with
+	// BankDensity (FluffP.x, 0 = off: as before) the density too (W x bank), so thin regions open up instead of keeping
+	// an even ground opacity; hollowDense and slopeRad hug narrow hollows and fade out slopes and cliffs (1.0 when off).
+	const float  W = (baseH / 70.0) * lerp(1.0, bank, FluffP.x) * rho * edge * (radiation * hollowDense * slopeRad + (SteamP.y > 0.0 ? 0.0 : steam));
 	// The tall layer is its own column (OutUpper), marched next to the low one: one H per column either stretched
 	// the low layer or, scaled back to its ground density, invented optical depth (GPT design review 2026-11-08).
 	// Its parts add their W and take the taller H. Pooled fog: PlacementRules bakes the depth to a level lid into
@@ -755,10 +917,76 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 		// height: a runner does not sink a 4 m lid by 4 m. Never raised, so the box keeps its top; upperW stays.
 		upperH = max(upperH, poolDepth - min(poolDepth, Iter.x) * 0.6 * (1.0 - min(s, 1.0)));
 	}
+	// Projectile grooves (StreakCB; DESIGN-projectile-trails.md design v2), after the pools so nothing lifts them again:
+	// along a projectile's flight the column top comes down toward the projectile's height above the ground, fading
+	// out over the row's duration (field time, so it holds while paused). Each row's target is taken from the original
+	// column and the lowest wins, so overlapping rows never dig deeper than one. The ground density is kept, W x H' / H:
+	// renormalising the profile into the lower top would make the bottom denser (x 1.64 at half height) and break a
+	// pool's visibility cap (Codex review of v2). A column is never raised. A fire row also thins what is left under
+	// its path by up to its heat share. Above the fog (height over the top) a row does nothing.
+	float lowH = H;
+	float lowW = W;
+	if (StreakHead.x > 0.5 && known > 0.5 && StreakHead.z > 0.5) {
+		// Tunnel mode ([Wind] ProjectileTunnel 1; DESIGN-projectile-trails.md design v4): the columns stay as they are; the
+		// march cuts round tubes along the flights itself (RaymarchShaders TubeSetup / TubeCut). Here only a fire row's
+		// heat thins the column under its path, as in the V mode.
+		float heat = 0.0;
+		const int rows = min((int)StreakHead.x, MAX_STREAKS);
+		for (int i = 0; i < rows; ++i) {
+			const float4 a = Streak[i * 3];
+			const float4 b = Streak[i * 3 + 1];
+			const float4 c = Streak[i * 3 + 2];
+			if (c.z <= 0.0) continue;
+			const float2 seg = b.xy - a.xy;
+			const float  len2 = dot(seg, seg);
+			const float  along = len2 > 1e-4 ? saturate(dot(world - a.xy, seg) / len2) : (a.z <= b.z ? 0.0 : 1.0);
+			const float2 d = world - (a.xy + seg * along);
+			const float  wR = exp(-dot(d, d) * c.x);
+			if (wR < 0.01) continue;
+			const float age = max(Iter.y - lerp(a.w, b.w, along), 0.0);
+			const float w = wR * (1.0 - smoothstep(0.35, 1.0, age * c.y)) * saturate(StreakHead.y);
+			const float zLo = (len2 > 1e-4 ? lerp(a.z, b.z, along) : min(a.z, b.z)) - ground;
+			const float zHi = (len2 > 1e-4 ? lerp(a.z, b.z, along) : max(a.z, b.z)) - ground;
+			if (w > 0.0 && zHi > 0.0 && zLo < max(H, upperH)) heat = max(heat, w * c.z);
+		}
+		lowW = W * (1.0 - heat);
+		upperW *= 1.0 - heat;
+	} else if (StreakHead.x > 0.5 && known > 0.5) {
+		float     cutLow = H;
+		float     cutUp = upperH;
+		float     heat = 0.0;
+		const int rows = min((int)StreakHead.x, MAX_STREAKS);
+		for (int i = 0; i < rows; ++i) {
+			const float4 a = Streak[i * 3];
+			const float4 b = Streak[i * 3 + 1];
+			const float4 c = Streak[i * 3 + 2];
+			const float2 seg = b.xy - a.xy;
+			const float  len2 = dot(seg, seg);
+			// A straight-down (or up) flight has no length across the ground: take its lower end, where it went deepest
+			// into the fog (Codex and reviewer 2026-11-19: the start alone missed a drop from above the fog).
+			const float  along = len2 > 1e-4 ? saturate(dot(world - a.xy, seg) / len2) : (a.z <= b.z ? 0.0 : 1.0);
+			const float2 d = world - (a.xy + seg * along);
+			const float  wR = exp(-dot(d, d) * c.x);
+			if (wR < 0.01) continue;
+			const float age = max(Iter.y - lerp(a.w, b.w, along), 0.0);
+			const float w = wR * (1.0 - smoothstep(0.35, 1.0, age * c.y)) * saturate(StreakHead.y);
+			if (w <= 0.0) continue;
+			const float hzRaw = lerp(a.z, b.z, along) - ground;
+			if (hzRaw <= 0.0) continue;   // under this texel's ground (beside a flight along a slope): the column is not in its way
+			const float hz = hzRaw;
+			if (hz < H) cutLow = min(cutLow, lerp(H, max(hz, min(H, 1.001)), w));
+			if (hz < upperH) cutUp = min(cutUp, lerp(upperH, max(hz, min(upperH, 1.001)), w));
+			if (hz < max(H, upperH)) heat = max(heat, w * c.z);
+		}
+		lowW = W * (H > 0.0 ? cutLow / H : 1.0) * (1.0 - heat);
+		lowH = cutLow;
+		upperW *= (upperH > 0.0 ? cutUp / upperH : 1.0) * (1.0 - heat);
+		upperH = cutUp;
+	}
 	// z = ground * known, so linear filtering next to unknown cells fades the fog instead of dragging the ground
 	// toward 0 (reviewer 2026-11-07); the march divides by w.
 	const float  k = known * (InWall[p] > 0.5 ? 0.0 : 1.0);
-	OutAny[p] = float4(H, W, ground * k, k);
+	OutAny[p] = float4(lowH, lowW, ground * k, k);
 	// H and W both x known, like the ground: filtering next to a wall texel then averages only the known heights
 	// (the march divides H by the filtered known), so a wall's height cannot lift a pool's top (GPT review 2026-11-08).
 	OutUpper[p] = float2(upperH * k, upperW * k);

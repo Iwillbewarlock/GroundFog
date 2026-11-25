@@ -1,10 +1,12 @@
 #include "PCH.h"
 
 #include "Hooks.h"
+#include "FogSight.h"
 
 #include "CallScan.h"
 
 #include <Windows.h>
+#include "GameFog.h"
 #include "FogRenderer.h"
 #include "GrassProbe.h"
 #include "SelfTest.h"
@@ -71,6 +73,7 @@ namespace Hooks
 				++g_order.effectsCalls;
 				NoteEvent(static_cast<char>('0' + I));
 				GrassProbe::AtEffects(a_accumulator, static_cast<int>(I));
+				GameFog::RunPending();   // also here: the water-effects hook may be missing (another plugin took the call)
 				if (Settings::drawStage == Settings::DrawStage::kBeforeEffects) {
 					const auto drawsBefore = FogRenderer::GetStats().draws;
 					FogRenderer::Draw(g_effects.name, true, static_cast<int>(I));
@@ -91,6 +94,7 @@ namespace Hooks
 				++g_order.effectsCalls;
 				NoteEvent('E');
 				GrassProbe::AtEffects(a_accumulator, 0);
+				GameFog::RunPending();   // as RenderEffectsSite
 				if (Settings::drawStage == Settings::DrawStage::kBeforeEffects) {
 					const auto drawsBefore = FogRenderer::GetStats().draws;
 					FogRenderer::Draw(g_effects.name, true, 0);
@@ -110,6 +114,7 @@ namespace Hooks
 			{
 				func();
 				FogRenderer::NextFrame();  // the player view runs once per frame
+				GameFog::RunPending();     // a changed GameFogScale: written to the weather records here, on the main thread
 				GrassProbe::EndFrame();    // does nothing unless [Debug] GrassProbe installed it
 				++g_order.waterCalls;
 				NoteEvent('W');
@@ -217,6 +222,7 @@ namespace Hooks
 			InstallEffectsAnywhere(renderEffects);
 		}
 		InstallAt<RenderWaterEffectsCall>(g_water, { playerView }, waterEffects);
+		FogSight::Install();   // [Gameplay] FogSight / [Debug] FogSightProbe: up to 4 more call sites (56 bytes of the 256)
 		if (!g_water.written) {
 			// Frames are counted in that call (FogRenderer::NextFrame): without it every draw after the first looks
 			// like a second draw of the same frame and is skipped.

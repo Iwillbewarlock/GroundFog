@@ -118,13 +118,9 @@ namespace WindRules
 		return std::clamp(a_bodyWidth / kPersonLane, 1.0f, kWidestBody);
 	}
 
-	// How much more fog a wide body removes from its path than a person. 1: with sqrt(BodyScale) a body 4 lanes wide
+	// A wide body removes no more fog from its path than a person (no factor here): with sqrt(BodyScale) a body 4 lanes wide
 	// thinned the fog round itself to 0.12 (a person: 0.46), which reads as the fog opening wide for it; real fog does
 	// not (user 2026-11-13). The game's bounds were not seen in game yet either (review 2026-11-14).
-	inline float DepthScale(float /*a_bodyWidth*/)
-	{
-		return 1.0f;
-	}
 
 	// HLSL smoothstep: 0 below a_lo, 1 above a_hi, 3t^2 - 2t^3 between.
 	inline float SmoothStep(float a_lo, float a_hi, float a_x)
@@ -168,8 +164,8 @@ namespace WindRules
 		a_cb.drags[a_slot][2] = a_body.vx;
 		a_cb.drags[a_slot][3] = a_body.vy;
 		a_cb.dragSize[a_slot][0] = 1.0f / (radius * radius);
-		// The amount removed is a person's whatever the width (DepthScale): a wide body's lane is wider, not deeper.
-		a_cb.dragSize[a_slot][1] = a_actorPush * DepthScale(a_body.width) / (0.5f * kSqrtPi * radius);
+		// The amount removed is a person's whatever the width (see above SetDrag): a wide body's lane is wider, not deeper.
+		a_cb.dragSize[a_slot][1] = a_actorPush / (0.5f * kSqrtPi * radius);
 		a_cb.dragSize[a_slot][2] = std::max(a_step, 0.0f);
 		a_cb.dragSize[a_slot][3] = std::max(a_run, 0.0f);
 	}

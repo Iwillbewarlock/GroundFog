@@ -39,6 +39,17 @@ if not exist "%BUILD%\CMakeCache.txt" (
 
 cmake --build "%BUILD%" || exit /b 1
 
+rem the shipped shader files (kept where they are still right, so only changed shaders are compiled again)
+if exist "%BUILD%\ShaderPack.exe" (
+    "%BUILD%\ShaderPack.exe" "%ROOT%dist\SKSE\Plugins\GroundFogShaders" > "%BUILD%\shader-pack.log" 2>&1
+    if errorlevel 1 (
+        echo ERROR: the shipped shaders could not be made:
+        type "%BUILD%\shader-pack.log"
+        goto :fail
+    )
+    type "%BUILD%\shader-pack.log"
+)
+
 if exist "%BUILD%\FogShaderCheck.exe" (
     "%BUILD%\FogShaderCheck.exe" > "%BUILD%\shader-check.log" 2>&1
     if errorlevel 1 (

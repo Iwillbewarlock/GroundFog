@@ -15,6 +15,12 @@ namespace WindField
 		std::uint64_t impacts{ 0 };    // projectile hits, explosions, shouts queued
 		std::uint32_t lastActors{ 0 };
 		std::uint32_t lastBlasts{ 0 };
+		std::uint64_t projectilesSeen{ 0 };   // flying arrows and spell projectiles inside the field, summed over frames
+		std::uint64_t arrowHits{ 0 };         // arrow and bolt hits queued as small holes
+		std::uint32_t streakRows{ 0 };        // projectile grooves held this frame (StreakTracker.h)
+		std::uint32_t streakRowsMax{ 0 };
+		std::uint32_t streakEvicted{ 0 };     // grooves dropped early because the rows were full
+		std::uint32_t pushers{ 0 };        // projectile air-push capsules this frame (FillPushers)
 		float         windSpeedMin{ 1e9f };
 		float         windSpeedMax{ -1e9f };
 		float         windAngleMin{ 1e9f };
@@ -30,6 +36,8 @@ namespace WindField
 	void RegisterEvents();
 
 	// One step. a_heights is the terrain height texture (walls come from it). Returns false if not ready.
+	// True when this frame's Update left the field as it was ([Wind] StepEvery 2): the columns need no rebuilding.
+	bool SkippedThisFrame();
 	bool Update(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights);
 
 	void Reset();
@@ -42,7 +50,16 @@ namespace WindField
 		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f });
 	ID3D11ShaderResourceView* ColumnSrv();
 	ID3D11ShaderResourceView* UpperSrv();   // the tall layer (steam, pooled fog) next to ColumnSrv
-	ID3D11ShaderResourceView* ReliefSrv();  // the column height factor - 1 (relief shading) next to ColumnSrv
+	ID3D11Texture2D*          ColumnTexture();   // the two maps' textures, for FogSight's CPU copy (nullptr until ready)
+	ID3D11Texture2D*          UpperTexture();
+	ID3D11ShaderResourceView* ReliefSrv();   // the column height factor - 1 (relief shading) next to ColumnSrv
+	ID3D11ShaderResourceView* VelSrv();     // simulated air velocity (units/s) for churn lift / flow advection
+	void ChurnBase(float& a_x, float& a_y, float& a_allowance);   // base wind and gust allowance (units/s) the churn is measured beyond
+	ID3D11ShaderResourceView* FogSrv();     // simulated fog field (x = rho, y = delta) for settled-depth self-shading
+	// Tunnel mode ([Wind] ProjectileTunnel 1): the grooves as round tubes for the march (RaymarchShaders TubeSetup): per row
+	// a_out[i][0] = start x, y, z (world), radius there; a_out[i][1] = end x, y, z, radius there (the tube closes with age).
+	// Returns the rows written, 0 when the mode is off. Render thread.
+	int TubeRows(float (*a_out)[2][4], int a_max);
 
 	// Where the field lies in the world, and whether it has been stepped.
 	bool                      Ready();

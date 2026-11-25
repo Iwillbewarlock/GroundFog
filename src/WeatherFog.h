@@ -27,7 +27,6 @@ namespace WeatherFog
 	// For logs: "SkyrimFog -> 2.50 (word fog), 100%".
 	std::string Describe();
 
-	Renderer DetectedRenderer();
 
 	// 1 when fog colours should be converted to linear (CS Linear Lighting on), 0 otherwise.
 	int AutoColorSpace();

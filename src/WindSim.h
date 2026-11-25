@@ -37,6 +37,7 @@ public:
 		int a_pressureIterations);
 
 	[[nodiscard]] ID3D11ShaderResourceView* VelSrv() const { return _vel[_velCur].srv; }
+	[[nodiscard]] ID3D11ShaderResourceView* FogSrv() const { return _fog[_fogCur].srv; }
 	[[nodiscard]] ID3D11Texture2D*          FogTexture() const { return _fog[_fogCur].tex; }   // RG32F: x = rho, y = delta
 	[[nodiscard]] ID3D11ShaderResourceView* ColumnSrv() const { return _column.srv; }
 	[[nodiscard]] ID3D11Texture2D*          ColumnTexture() const { return _column.tex; }
@@ -59,6 +60,10 @@ public:
 		ID3D11ShaderResourceView* a_coarse = nullptr,                        // coarse pools (ground, depth), RG32F
 		std::array<float, 4> a_coarseGrid = { 0.0f, 0.0f, 0.0f, 0.0f },    // CoarseG: origin x, y, cell, size
 		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f }); // CoarseP: ground tolerance, depth limit
+	// BankDensity (PlaceCB FluffP.x) for the next BuildColumns: 0 = the banks scale the height only (as before), 1 = W too.
+	void SetBankDensity(float a_value) { _bankDensity = a_value; }
+	// Projectile grooves CSColumn applies from the next BuildColumns on (StreakTracker.h); count 0 = none.
+	void SetStreaks(ID3D11DeviceContext* a_ctx, const WindShaders::StreakCB& a_rows);
 	[[nodiscard]] ID3D11Texture2D*          VelTexture() const { return _vel[_velCur].tex; }
 	[[nodiscard]] ID3D11Texture2D*          WallTexture() const { return _wall.tex; }
 
@@ -95,7 +100,7 @@ private:
 	ID3D11Buffer*       _cb{ nullptr };
 	ID3D11Buffer*       _iter{ nullptr };
 	ID3D11Buffer*       _place{ nullptr };   // PlaceCB
-	ID3D11SamplerState* _linear{ nullptr };
+	ID3D11Buffer*       _streak{ nullptr };  // StreakCB (b3, CSColumn)
 	Target              _vel[2]{};
 	Target              _fog[2]{};
 	Target              _pressure[2]{};
@@ -112,4 +117,5 @@ private:
 	int                 _fogSampling{ 0 };
 	bool                _ready{ false };
 	WindShaders::SimCB  _lastCb{};
+	float               _bankDensity{ 0.0f };
 };

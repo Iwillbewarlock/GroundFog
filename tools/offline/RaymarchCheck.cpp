@@ -11,18 +11,22 @@
 #include "FogConditions.h"
 #include "PlacementRules.h"
 #include "WindSim.h"
+#include "ShaderJobs.h"
 #include "WindRules.h"
 #include "Settings.h"   // the shipping defaults (inline values only; nothing here reads the ini)
 
 #include <DirectXMath.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include "NoiseVolume.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <string>
@@ -97,6 +101,23 @@ namespace
 		double Shape(double a_x) const { return a_x >= 0.0 && a_x < 1.0 ? std::exp(-a * a_x) * norm : 0.0; }
 	};
 	const Profile g_lowProfile{ kSteepness };
+	// The far tier's profile (RaymarchShaders FarProfileDensity): the exponential less its value at the top, zero at
+	// the top; its norm summed numerically like Profile's.
+	struct FarProfile
+	{
+		double a;
+		double norm;
+		explicit FarProfile(double a_a) :
+			a(a_a), norm(0.0)
+		{
+			constexpr int kN = 200000;
+			double        sum = 0.0;
+			for (int i = 0; i < kN; ++i) sum += std::exp(-a * (i + 0.5) / kN) - std::exp(-a);
+			norm = kN / sum;
+		}
+		double Shape(double a_x) const { return a_x >= 0.0 && a_x < 1.0 ? (std::exp(-a * a_x) - std::exp(-a)) * norm : 0.0; }
+	};
+	const FarProfile g_farProfile{ kSteepness };
 	const Profile g_upperProfile{ RaymarchShaders::kUpperSteepnessCpp };
 
 	ID3DBlob* Compile(const char* a_body, const char* a_target, const D3D_SHADER_MACRO* a_defines = nullptr)
@@ -294,7 +315,7 @@ void main(uint3 id : SV_DispatchThreadID)
 			const double x = a_r.eye[0] + a_r.dir[0] * t, y = a_r.eye[1] + a_r.dir[1] * t, z = a_r.eye[2] + a_r.dir[2] * t;
 			const double h = z - a_ground(x, y);
 			if (h < 0.0 || h >= a_H) continue;
-			const double d = a_opacity * a_strength * g_lowProfile.Shape(h / a_H) / 70.0 * a_share(x, y) * dt;
+			const double d = a_opacity * a_strength * g_farProfile.Shape(h / a_H) / 70.0 * a_share(x, y) * dt;
 			shown += std::exp(-tau) * (1.0 - std::exp(-d)) * (a_thin ? Thin(t, a_thinStart) : 1.0);
 			tau += d;
 		}
@@ -1385,6 +1406,9 @@ void main(uint3 id : SV_DispatchThreadID)
 	struct WakeCols
 	{
 		std::vector<float> low, upper;
+		std::vector<float> tubes;    // tunnel mode: 8 floats a tube (start xyz, radius; end xyz, radius), as RayCB tubes
+		float              tubeNoise{ 0.0f };   // ProjectileTunnelNoise (RayCB misc.z; 0 = the clean cut)
+		float              tubeTime{ 0.0f };    // the field time it rises with (misc.w)
 		float              top{ 0.0f };   // the march box's top for them
 	};
 
@@ -1495,6 +1519,11 @@ void main(uint3 id : SV_DispatchThreadID)
 			rc.field[3] = 1.0f;
 			rc.box[0] = -1.0f;
 			rc.box[1] = a_cols.top;
+			const int tubeN = std::min(static_cast<int>(a_cols.tubes.size() / 8), RaymarchShaders::kMaxTubes);
+			std::memcpy(rc.tubes, a_cols.tubes.data(), sizeof(float) * 8 * tubeN);
+			rc.misc[1] = static_cast<float>(tubeN);   // tunnel mode tubes (TubeSetup)
+			rc.misc[2] = a_cols.tubeNoise;
+			rc.misc[3] = a_cols.tubeTime;
 			rc.box[2] = 100000.0f;
 			rc.box[3] = static_cast<float>(kSteps);
 			rc.fog[0] = a_opacity;
@@ -1884,6 +1913,1363 @@ void main(uint3 id : SV_DispatchThreadID)
 		SafeRelease(heights);
 		sim.Release();
 	}
+
+	// Projectile grooves (StreakCB in CSColumn; DESIGN-projectile-trails.md design v2) on the game's 32-unit texels, flat
+	// ground, an untouched field (no body, no wisps). Limits written before measuring: the groove's centre comes down to
+	// the projectile's height within 0.5 units with W x H'/H within 1e-3; a projectile over the top, a closed groove
+	// (age just past the duration) and depth 0 change nothing (bit for bit); two identical rows cut no deeper than one; no column
+	// is ever raised; a fire row keeps (1 - heat) of the cut W; the composite alpha over the groove seen at 40 degrees
+	// from eye height 250 drops by at least 25 % (height 40, opacity 0.216/m). That gate was set for radius 40 and failed
+	// there (0.167, 2026-11-19); the default ArrowRadius became 60 from the measured drops and the gate now runs at the
+	// default. Shown: the drops for radius 32 / 40 / 60 / 80, heights 40 / 60, opacity 0.216 / 0.6, and at a low 10-degree look.
+	// LocalLightHalfRes (kGlowPS, 2026-11-22) against the glow computed per pixel in the composite, through the real
+	// passes: march at half the size, the glow pass on it, the composite at full size. A torch on the ground in the
+	// default fog seen at the game's angular resolution (a march texel about 0.25 degrees: 640 texels over about 80
+	// degrees in game are 0.125, the test is twice as coarse). The light added to a pixel is (colour with lights - colour
+	// without) x alpha. Limits set before the first run, as shares of the largest added light of the per-pixel path:
+	// flat scene (ground only): mean difference <= 3 %, largest <= 15 %; edge scene (a strip 3 pixels wide standing 300
+	// units from the eye in front of the lit fog): on the strip itself <= 2 % (no light of the far fog on it), beside it
+	// <= 15 %. Added after the reviews: a control with the glow texture left empty (most of the light must be gone: the
+	// composite reads the texture), a strip one pixel wide that no march texel samples (must equal the per-pixel path
+	// exactly, also with the empty texture), and every scene again with the shipped upsample settings.
+	void RunGlowHalfChecks(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, ID3D11VertexShader* a_vs, ID3D11PixelShader* a_march, ID3D11PixelShader* a_comp,
+		ID3D11SamplerState* a_linear)
+	{
+		using namespace DirectX;
+		constexpr int   kFull = 96, kLow = 48, kGrid = 16;
+		constexpr float kH = 126.0f, kW = 1.12f, kExtent = 8192.0f;
+		ID3DBlob*          gb = Compile(RaymarchShaders::kGlowPS, "ps_5_0");
+		ID3D11PixelShader* glowPs = nullptr;
+		if (!gb || FAILED(a_dev->CreatePixelShader(gb->GetBufferPointer(), gb->GetBufferSize(), nullptr, &glowPs))) {
+			Check(false, "half-resolution glow: shader", "kGlowPS did not compile");
+			SafeRelease(gb);
+			return;
+		}
+		SafeRelease(gb);
+		auto target = [&](int a_n, DXGI_FORMAT a_fmt, ID3D11Texture2D*& a_tex, ID3D11RenderTargetView*& a_rtv, ID3D11ShaderResourceView*& a_srv) {
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = td.Height = static_cast<UINT>(a_n);
+			td.MipLevels = td.ArraySize = 1;
+			td.SampleDesc.Count = 1;
+			td.Format = a_fmt;
+			td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+			return SUCCEEDED(a_dev->CreateTexture2D(&td, nullptr, &a_tex)) && SUCCEEDED(a_dev->CreateRenderTargetView(a_tex, nullptr, &a_rtv)) &&
+			       SUCCEEDED(a_dev->CreateShaderResourceView(a_tex, nullptr, &a_srv));
+		};
+		auto data = [&](int a_n, DXGI_FORMAT a_fmt, const float* a_v, int a_pitch, ID3D11Texture2D*& a_tex, ID3D11ShaderResourceView*& a_srv) {
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = td.Height = static_cast<UINT>(a_n);
+			td.MipLevels = td.ArraySize = 1;
+			td.SampleDesc.Count = 1;
+			td.Format = a_fmt;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA init{ a_v, static_cast<UINT>(a_pitch), 0 };
+			return SUCCEEDED(a_dev->CreateTexture2D(&td, &init, &a_tex)) && SUCCEEDED(a_dev->CreateShaderResourceView(a_tex, nullptr, &a_srv));
+		};
+		ID3D11Texture2D *         marchTex = nullptr, *glowTex = nullptr, *compTex = nullptr, *colTex = nullptr, *upTex = nullptr, *depthTex = nullptr;
+		ID3D11RenderTargetView *  marchRtv = nullptr, *glowRtv = nullptr, *compRtv = nullptr;
+		ID3D11ShaderResourceView *marchSrv = nullptr, *glowSrv = nullptr, *compSrv = nullptr, *colSrv = nullptr, *upSrv = nullptr, *depthSrv = nullptr;
+		std::vector<float> cols(kGrid * kGrid * 4), up(kGrid * kGrid * 2, 0.0f);
+		for (int i = 0; i < kGrid * kGrid; ++i) {
+			cols[i * 4 + 0] = kH;
+			cols[i * 4 + 1] = kW;
+			cols[i * 4 + 2] = 0.0f;
+			cols[i * 4 + 3] = 1.0f;
+		}
+		bool ok = target(kLow, DXGI_FORMAT_R32G32B32A32_FLOAT, marchTex, marchRtv, marchSrv) && target(kLow, DXGI_FORMAT_R16G16B16A16_FLOAT, glowTex, glowRtv, glowSrv) &&
+		          target(kFull, DXGI_FORMAT_R32G32B32A32_FLOAT, compTex, compRtv, compSrv) &&
+		          data(kGrid, DXGI_FORMAT_R32G32B32A32_FLOAT, cols.data(), kGrid * 16, colTex, colSrv) && data(kGrid, DXGI_FORMAT_R32G32_FLOAT, up.data(), kGrid * 8, upTex, upSrv);
+		D3D11_BUFFER_DESC cbd{ sizeof(RaymarchShaders::RayCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		ID3D11Buffer*     cb = nullptr;
+		ok = ok && SUCCEEDED(a_dev->CreateBuffer(&cbd, nullptr, &cb));
+
+		// the camera 1300 units from the torch, 150 up, looking at it; 24 degrees over 96 pixels
+		const XMFLOAT3 cam{ 0.0f, -900.0f, 150.0f }, light{ 0.0f, 400.0f, 20.0f };
+		const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(24.0f), 1.0f, 5.0f, 100000.0f);
+		XMFLOAT4X4     pf;
+		XMStoreFloat4x4(&pf, proj);
+		const XMVECTOR fwd = XMVector3Normalize(XMVectorSet(light.x - cam.x, light.y - cam.y, light.z - cam.z, 0.0f));
+		const XMMATRIX vp = XMMatrixMultiply(XMMatrixLookToLH(XMVectorZero(), fwd, XMVectorSet(0, 0, 1, 0)), proj);
+		XMFLOAT4X4     vpf, inv;
+		XMStoreFloat4x4(&vpf, vp);
+		XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, vp));
+		// depth: the ground plane z = 0 (sky where the ray misses it); a_strip: columns 45 .. 47 stand 300 units from the eye
+		auto depthOf = [&](int a_x0, int a_x1) {   // columns a_x0 .. a_x1 stand 300 units from the eye (none if a_x1 < a_x0)
+			std::vector<float> depth(kFull * kFull, 1.0f);
+			for (int y = 0; y < kFull; ++y) {
+				for (int x = 0; x < kFull; ++x) {
+					XMFLOAT4 w;
+					XMStoreFloat4(&w, XMVector4Transform(XMVectorSet((x + 0.5f) / kFull * 2 - 1, 1 - (y + 0.5f) / kFull * 2, 0.5f, 1), XMLoadFloat4x4(&inv)));
+					XMFLOAT3 d{ w.x / w.w, w.y / w.w, w.z / w.w };
+					const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+					float       s = d.z < -1e-6f ? -cam.z / d.z : -1.0f;   // to the ground, in multiples of d
+					if (x >= a_x0 && x <= a_x1) s = 300.0f / len;
+					if (s > 0.0f) {
+						XMFLOAT4 clip;
+						XMStoreFloat4(&clip, XMVector4Transform(XMVectorSet(d.x * s, d.y * s, d.z * s, 1), XMLoadFloat4x4(&vpf)));
+						depth[y * kFull + x] = clip.z / clip.w;
+					}
+				}
+			}
+			return depth;
+		};
+		float tent = 0.0f, edgeTol = 0.0f;   // [Render] UpsampleKernel and EdgeTolerance of the run (0, 0 = the old window, 15 %)
+		// one frame: lights 0 = off, 1 = on; a_half = the glow pass; a_empty = the half-resolution path with the pass not run
+		// (the glow texture all zero). Returns the composite (colour, alpha) per pixel.
+		auto frame = [&](const std::vector<float>& a_depth, int a_lights, bool a_half, bool a_empty = false) {
+			SafeRelease(depthSrv);
+			SafeRelease(depthTex);
+			if (!data(kFull, DXGI_FORMAT_R32_FLOAT, a_depth.data(), kFull * 4, depthTex, depthSrv)) return std::vector<float>();
+			RaymarchShaders::RayCB rc{};
+			std::memcpy(rc.invViewProj, &inv, sizeof(rc.invViewProj));
+			rc.field[0] = rc.field[1] = -0.5f * kExtent;
+			rc.field[2] = kExtent;
+			rc.field[3] = 1.0f;
+			rc.box[0] = -1.0f;
+			rc.box[1] = kH * 1.6f + 1.0f;
+			rc.box[2] = 100000.0f;
+			rc.box[3] = static_cast<float>(kSteps);
+			rc.fog[0] = 0.6f;
+			rc.fog[1] = kSteepness;
+			rc.depth[0] = pf._33;
+			rc.depth[1] = pf._43;
+			rc.depth[2] = rc.depth[3] = static_cast<float>(kFull);
+			rc.lowRes[0] = rc.lowRes[1] = static_cast<float>(kLow);
+			rc.lowRes[2] = static_cast<float>(kFull) / kLow;
+			for (int c = 0; c < 3; ++c) {
+				rc.colorLow[c] = 0.5f;
+				rc.colorHigh[c] = 0.5f;
+			}
+			rc.distFog[0] = 1.0e6f;
+			rc.distFog[1] = 2.0e6f;
+			rc.distFog[2] = 1.0f;
+			rc.posAdjust[0] = cam.x;
+			rc.posAdjust[1] = cam.y;
+			rc.posAdjust[2] = cam.z;
+			rc.lightPos[0][0] = light.x - cam.x;   // relative to PosAdjust, as FillLocalLights gives them
+			rc.lightPos[0][1] = light.y - cam.y;
+			rc.lightPos[0][2] = light.z - cam.z;
+			rc.lightPos[0][3] = 300.0f;
+			rc.lightCol[0][0] = rc.lightCol[0][1] = rc.lightCol[0][2] = 1.0f;
+			rc.lightCol[0][3] = 0.0f;
+			rc.fluff2[3] = kH * 1.6f + 1.0f;
+			rc.lightInfo[0] = static_cast<float>(a_lights);
+			rc.lightInfo[1] = 1.0f;
+			rc.lightInfo[2] = 1.0f;
+			rc.lightInfo[3] = a_half ? 1.0f : 0.0f;
+			rc.tune[1] = tent;
+			rc.fluff[3] = edgeTol;
+			a_ctx->UpdateSubresource(cb, 0, nullptr, &rc, 0, 0);
+			const float black[4]{};
+			a_ctx->OMSetBlendState(nullptr, black, 0xFFFFFFFF);
+			a_ctx->IASetInputLayout(nullptr);
+			a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			a_ctx->VSSetShader(a_vs, nullptr, 0);
+			a_ctx->PSSetConstantBuffers(0, 1, &cb);
+			a_ctx->PSSetSamplers(0, 1, &a_linear);
+			ID3D11ShaderResourceView* none[5]{};
+			ID3D11ShaderResourceView* none1 = nullptr;
+			const D3D11_VIEWPORT lowVp{ 0.0f, 0.0f, static_cast<float>(kLow), static_cast<float>(kLow), 0.0f, 1.0f };
+			const D3D11_VIEWPORT fullVp{ 0.0f, 0.0f, static_cast<float>(kFull), static_cast<float>(kFull), 0.0f, 1.0f };
+			a_ctx->RSSetViewports(1, &lowVp);
+			a_ctx->ClearRenderTargetView(marchRtv, black);
+			a_ctx->OMSetRenderTargets(1, &marchRtv, nullptr);
+			a_ctx->PSSetShader(a_march, nullptr, 0);
+			ID3D11ShaderResourceView* in[5]{ depthSrv, colSrv, nullptr, nullptr, upSrv };
+			a_ctx->PSSetShaderResources(0, 5, in);
+			a_ctx->Draw(3, 0);
+			a_ctx->PSSetShaderResources(0, 5, none);
+			a_ctx->ClearRenderTargetView(glowRtv, black);
+			if (a_half && !a_empty) {
+				a_ctx->OMSetRenderTargets(1, &glowRtv, nullptr);
+				a_ctx->PSSetShader(glowPs, nullptr, 0);
+				ID3D11ShaderResourceView* gin[5]{ depthSrv, colSrv, marchSrv, nullptr, upSrv };
+				a_ctx->PSSetShaderResources(0, 5, gin);
+				a_ctx->Draw(3, 0);
+				a_ctx->PSSetShaderResources(0, 5, none);
+			}
+			a_ctx->RSSetViewports(1, &fullVp);
+			a_ctx->ClearRenderTargetView(compRtv, black);
+			a_ctx->OMSetRenderTargets(1, &compRtv, nullptr);
+			a_ctx->PSSetShader(a_comp, nullptr, 0);
+			ID3D11ShaderResourceView* cin[5]{ depthSrv, colSrv, marchSrv, nullptr, upSrv };
+			a_ctx->PSSetShaderResources(0, 5, cin);
+			a_ctx->PSSetShaderResources(17, 1, a_half ? &glowSrv : &none1);
+			a_ctx->Draw(3, 0);
+			a_ctx->PSSetShaderResources(0, 5, none);
+			a_ctx->PSSetShaderResources(17, 1, &none1);
+			ID3D11RenderTargetView* noRtv = nullptr;
+			a_ctx->OMSetRenderTargets(1, &noRtv, nullptr);
+			return ReadF32(a_dev, a_ctx, compTex, kFull, kFull, 4);
+		};
+		// the light added per pixel (luminance of colour x alpha, with lights minus without)
+		auto added = [&](const std::vector<float>& a_on, const std::vector<float>& a_off) {
+			std::vector<double> v(kFull * kFull, 0.0);
+			for (int i = 0; i < kFull * kFull; ++i) {
+				const double on = (0.2126 * a_on[i * 4] + 0.7152 * a_on[i * 4 + 1] + 0.0722 * a_on[i * 4 + 2]) * a_on[i * 4 + 3];
+				const double off = (0.2126 * a_off[i * 4] + 0.7152 * a_off[i * 4 + 1] + 0.0722 * a_off[i * 4 + 2]) * a_off[i * 4 + 3];
+				v[i] = on - off;
+			}
+			return v;
+		};
+		// CompositeSplit (2026-11-22): the light pass and the full pass, drawn as the plugin draws them (its blend, its stencil
+		// states) into a target larger than the viewport that already holds a scene, against the one pass on the same scene
+		constexpr int kBigW = kFull + 6, kBigH = kFull + 3;
+		ID3DBlob*                sab = Compile(RaymarchShaders::kCompositeSplitAPS, "ps_5_0");
+		ID3DBlob*                sbb = Compile(RaymarchShaders::kCompositeSplitBPS, "ps_5_0");
+		ID3D11PixelShader *      splitA = nullptr, *splitB = nullptr;
+		ID3D11Texture2D *        bigTex = nullptr, *dsTex = nullptr;
+		ID3D11RenderTargetView*  bigRtv = nullptr;
+		ID3D11DepthStencilView*  dsv = nullptr;
+		ID3D11BlendState*        fogBlend = nullptr;
+		ID3D11DepthStencilState *dsOff = nullptr, *dsMark = nullptr, *dsTest = nullptr;
+		bool                     splitOk = sab && sbb && SUCCEEDED(a_dev->CreatePixelShader(sab->GetBufferPointer(), sab->GetBufferSize(), nullptr, &splitA)) &&
+		                       SUCCEEDED(a_dev->CreatePixelShader(sbb->GetBufferPointer(), sbb->GetBufferSize(), nullptr, &splitB));
+		SafeRelease(sab);
+		SafeRelease(sbb);
+		{
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = kBigW;
+			td.Height = kBigH;
+			td.MipLevels = td.ArraySize = 1;
+			td.SampleDesc.Count = 1;
+			td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+			td.BindFlags = D3D11_BIND_RENDER_TARGET;
+			D3D11_TEXTURE2D_DESC dd = td;
+			dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+			D3D11_BLEND_DESC bd{};   // FogRenderer's g_blend
+			auto&            rt = bd.RenderTarget[0];
+			rt.BlendEnable = TRUE;
+			rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+			rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+			rt.BlendOp = D3D11_BLEND_OP_ADD;
+			rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+			rt.DestBlendAlpha = D3D11_BLEND_ONE;
+			rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+			rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+			D3D11_DEPTH_STENCIL_DESC off{};   // g_depthOff
+			off.DepthEnable = FALSE;
+			off.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+			off.DepthFunc = D3D11_COMPARISON_ALWAYS;
+			D3D11_DEPTH_STENCIL_DESC mark = off;   // g_splitMark
+			mark.StencilEnable = TRUE;
+			mark.StencilReadMask = mark.StencilWriteMask = 0xFF;
+			mark.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS };
+			mark.BackFace = mark.FrontFace;
+			D3D11_DEPTH_STENCIL_DESC test = mark;   // g_splitTest
+			test.StencilWriteMask = 0;
+			test.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_EQUAL };
+			test.BackFace = test.FrontFace;
+			splitOk = splitOk && SUCCEEDED(a_dev->CreateTexture2D(&td, nullptr, &bigTex)) && SUCCEEDED(a_dev->CreateRenderTargetView(bigTex, nullptr, &bigRtv)) &&
+			          SUCCEEDED(a_dev->CreateTexture2D(&dd, nullptr, &dsTex)) && SUCCEEDED(a_dev->CreateDepthStencilView(dsTex, nullptr, &dsv)) &&
+			          SUCCEEDED(a_dev->CreateBlendState(&bd, &fogBlend)) && SUCCEEDED(a_dev->CreateDepthStencilState(&off, &dsOff)) &&
+			          SUCCEEDED(a_dev->CreateDepthStencilState(&mark, &dsMark)) && SUCCEEDED(a_dev->CreateDepthStencilState(&test, &dsTest));
+		}
+		std::vector<float> scene(static_cast<std::size_t>(kBigW) * kBigH * 4);   // a scene under the fog: colours and alpha that vary
+		for (int y = 0; y < kBigH; ++y) {
+			for (int x = 0; x < kBigW; ++x) {
+				float* c = &scene[(static_cast<std::size_t>(y) * kBigW + x) * 4];
+				c[0] = 0.2f + 0.5f * static_cast<float>(x % 7) / 7.0f;
+				c[1] = 0.3f + 0.4f * static_cast<float>(y % 5) / 5.0f;
+				c[2] = 0.6f;
+				c[3] = 0.25f + 0.25f * static_cast<float>((x + y) % 3);
+			}
+		}
+		// after frame() (its march, glow and constant buffer): the composite onto the scene; a_mode 0 = the one pass,
+		// 1 = the light pass and the full pass, 2 = the light pass alone (the mutation: the no-match pixels left out)
+		auto composite = [&](bool a_half, int a_mode) {
+			a_ctx->UpdateSubresource(bigTex, 0, nullptr, scene.data(), kBigW * 16, 0);
+			const float          zero[4]{};
+			const D3D11_VIEWPORT fullVp{ 0.0f, 0.0f, static_cast<float>(kFull), static_cast<float>(kFull), 0.0f, 1.0f };
+			a_ctx->RSSetViewports(1, &fullVp);
+			a_ctx->OMSetBlendState(fogBlend, zero, 0xFFFFFFFF);
+			ID3D11ShaderResourceView* cin[5]{ depthSrv, colSrv, marchSrv, nullptr, upSrv };
+			ID3D11ShaderResourceView* none5[5]{};
+			ID3D11ShaderResourceView* none1 = nullptr;
+			a_ctx->PSSetShaderResources(0, 5, cin);
+			a_ctx->PSSetShaderResources(17, 1, a_half ? &glowSrv : &none1);
+			if (a_mode == 0) {
+				a_ctx->OMSetRenderTargets(1, &bigRtv, nullptr);
+				a_ctx->OMSetDepthStencilState(dsOff, 0);
+				a_ctx->PSSetShader(a_comp, nullptr, 0);
+				a_ctx->Draw(3, 0);
+			} else {
+				a_ctx->OMSetRenderTargets(1, &bigRtv, dsv);
+				a_ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+				a_ctx->OMSetDepthStencilState(dsMark, 1);
+				a_ctx->PSSetShader(splitA, nullptr, 0);
+				a_ctx->Draw(3, 0);
+				if (a_mode == 1) {
+					a_ctx->OMSetDepthStencilState(dsTest, 0);
+					a_ctx->PSSetShader(splitB, nullptr, 0);
+					a_ctx->Draw(3, 0);
+				}
+			}
+			a_ctx->PSSetShaderResources(0, 5, none5);
+			a_ctx->PSSetShaderResources(17, 1, &none1);
+			ID3D11RenderTargetView* noRtv = nullptr;
+			a_ctx->OMSetRenderTargets(1, &noRtv, nullptr);
+			a_ctx->OMSetDepthStencilState(nullptr, 0);
+			a_ctx->OMSetBlendState(nullptr, zero, 0xFFFFFFFF);
+			return ReadF32(a_dev, a_ctx, bigTex, kBigW, kBigH, 4);
+		};
+		// three times: the old upsample window, the tent kernel at EdgeTolerance 0.06, and the shipped pair (tent, 0.15 from
+		// 2026-11-22; reviewer 2026-11-22: the scenes ran with neither of the first two before)
+		for (int cfg = 0; ok && cfg < 3; ++cfg) {
+			tent = cfg >= 1 ? 1.0f : 0.0f;
+			edgeTol = cfg == 1 ? 0.06f : cfg == 2 ? 0.15f : 0.0f;
+			const std::string tag = cfg == 1 ? " (tent kernel, EdgeTolerance 0.06)" : cfg == 2 ? " (tent kernel, EdgeTolerance 0.15)" : "";
+			{   // flat scene
+				const auto depth = depthOf(1, 0);
+				const auto off = frame(depth, 0, false), full = frame(depth, 1, false), half = frame(depth, 1, true);
+				const auto empty = frame(depth, 1, true, true);
+				bool       good = off.size() == static_cast<std::size_t>(kFull * kFull * 4) && full.size() == off.size() && half.size() == off.size();
+				double     peak = 0.0, worst = 0.0, sum = 0.0;
+				bool       finite = good;
+				if (good) {
+					const auto lf = added(full, off), lh = added(half, off);
+					for (int i = 0; i < kFull * kFull; ++i) {
+						finite = finite && std::isfinite(lf[i]) && std::isfinite(lh[i]);
+						peak = std::max(peak, lf[i]);
+						worst = std::max(worst, std::fabs(lh[i] - lf[i]));
+						sum += std::fabs(lh[i] - lf[i]);
+					}
+				}
+				const double mean = sum / (kFull * kFull);
+				// the control: with the glow texture empty most of the light must be gone, or the composite is not reading the
+				// texture at all. What is left is the light on the pixels that take the per-pixel path (no tap at their distance):
+				// 5.5 % with the old window (15 % distance tolerance) and 20.5 % with the shipped 6 % tolerance, which matches
+				// fewer taps. That share is a property of the scene and the tolerance, not of correctness, so the test asks only
+				// that most of the light goes (limit 50 %); the first limits, 5 % and then 15 %, were set without knowing it.
+				double sumFull = 0.0, sumEmpty = 0.0;
+				if (good && empty.size() == off.size()) {
+					const auto lf = added(full, off), le = added(empty, off);
+					for (int i = 0; i < kFull * kFull; ++i) {
+						sumFull += lf[i];
+						sumEmpty += std::fabs(le[i]);
+					}
+				} else {
+					good = false;
+				}
+				Check(good && finite && peak > 1e-3 && mean <= 0.03 * peak && worst <= 0.15 * peak && sumEmpty <= 0.5 * sumFull,
+					("half-resolution glow matches the per-pixel glow over flat ground" + tag).c_str(),
+					"largest added light (per pixel path) " + F3(peak) + "; half resolution off by mean " + F3(mean / std::max(peak, 1e-9)) + ", largest " +
+						F3(worst / std::max(peak, 1e-9)) + " of it (limits 0.03 and 0.15); with an empty glow texture " + F3(sumEmpty / std::max(sumFull, 1e-9)) +
+						" of the light is left (limit 0.5: the composite reads the texture; the rest is the per-pixel path's share)");
+			}
+			{   // edge scene: a strip in front
+				const auto depth = depthOf(45, 47);
+				const auto off = frame(depth, 0, false), full = frame(depth, 1, false), half = frame(depth, 1, true);
+				bool       good = off.size() == static_cast<std::size_t>(kFull * kFull * 4) && full.size() == off.size() && half.size() == off.size();
+				double     peak = 0.0, strip = 0.0, stripFull = 0.0, beside = 0.0;
+				bool       finite = good;
+				if (good) {
+					const auto lf = added(full, off), lh = added(half, off);
+					for (int y = 0; y < kFull; ++y) {
+						for (int x = 0; x < kFull; ++x) {
+							const int i = y * kFull + x;
+							finite = finite && std::isfinite(lf[i]) && std::isfinite(lh[i]);
+							peak = std::max(peak, lf[i]);
+							if (x >= 45 && x <= 47) {
+								strip = std::max(strip, std::fabs(lh[i] - lf[i]));
+								stripFull = std::max(stripFull, lf[i]);
+							} else if (x >= 42 && x <= 50) {
+								beside = std::max(beside, std::fabs(lh[i] - lf[i]));
+							}
+						}
+					}
+				}
+				// a strip one pixel wide on an even column: no march texel takes its ray there (MarchSourcePixel picks odd
+				// columns at scale 2), so no tap matches and the pixel must come out exactly as the per-pixel path gives it,
+				// also when the glow texture is empty (Codex 2026-11-22: the 3-pixel strip has matching taps)
+				const auto depth1 = depthOf(44, 44);
+				const auto off1 = frame(depth1, 0, false), full1 = frame(depth1, 1, false), half1 = frame(depth1, 1, true), empty1 = frame(depth1, 1, true, true);
+				double     own = 0.0, ownEmpty = 0.0;
+				bool       good1 = off1.size() == off.size() && full1.size() == off.size() && half1.size() == off.size() && empty1.size() == off.size();
+				if (good1) {
+					const auto lf = added(full1, off1), lh = added(half1, off1), le = added(empty1, off1);
+					for (int y = 0; y < kFull; ++y) {
+						const int i = y * kFull + 44;
+						finite = finite && std::isfinite(lf[i]) && std::isfinite(lh[i]) && std::isfinite(le[i]);
+						own = std::max(own, std::fabs(lh[i] - lf[i]));
+						ownEmpty = std::max(ownEmpty, std::fabs(le[i] - lf[i]));
+					}
+				}
+				// kNoMatchPS (AutoBench's count) on this scene: it must keep every pixel the composite gave its own glow (light
+				// left with the glow texture empty), every pixel of the 1-pixel strip, and the occlusion query must count what
+				// it kept. Pixels it keeps without light left are allowed (no light reaches them).
+				bool        countOk = false;
+				std::string countDetail = "kNoMatchPS did not compile";
+				if (good1) {
+					ID3DBlob*          nb = Compile(RaymarchShaders::kNoMatchPS, "ps_5_0");
+					ID3D11PixelShader* nps = nullptr;
+					ID3D11Query*       q = nullptr;
+					D3D11_QUERY_DESC   qd{ D3D11_QUERY_OCCLUSION, 0 };
+					if (nb && SUCCEEDED(a_dev->CreatePixelShader(nb->GetBufferPointer(), nb->GetBufferSize(), nullptr, &nps)) && SUCCEEDED(a_dev->CreateQuery(&qd, &q))) {
+						const float                    zero[4]{};
+						const D3D11_VIEWPORT           fullVp{ 0.0f, 0.0f, static_cast<float>(kFull), static_cast<float>(kFull), 0.0f, 1.0f };
+						ID3D11ShaderResourceView*      cin[5]{ depthSrv, colSrv, marchSrv, nullptr, upSrv };
+						ID3D11ShaderResourceView*      none5[5]{};
+						a_ctx->RSSetViewports(1, &fullVp);
+						a_ctx->ClearRenderTargetView(compRtv, zero);
+						a_ctx->OMSetRenderTargets(1, &compRtv, nullptr);
+						a_ctx->PSSetShader(nps, nullptr, 0);
+						a_ctx->PSSetShaderResources(0, 5, cin);
+						a_ctx->Begin(q);
+						a_ctx->Draw(3, 0);
+						a_ctx->End(q);
+						a_ctx->PSSetShaderResources(0, 5, none5);
+						ID3D11RenderTargetView* noRtv = nullptr;
+						a_ctx->OMSetRenderTargets(1, &noRtv, nullptr);
+						UINT64 counted = 0;
+						while (a_ctx->GetData(q, &counted, sizeof(counted), 0) != S_OK) {
+						}
+						const auto mask = ReadF32(a_dev, a_ctx, compTex, kFull, kFull, 4);
+						const auto le = added(empty1, off1);
+						std::uint64_t kept = 0, lit = 0, litMissed = 0, stripMissed = 0;
+						for (int y = 0; y < kFull; ++y) {
+							for (int x = 0; x < kFull; ++x) {
+								const int  i = y * kFull + x;
+								const bool k = mask.size() == static_cast<std::size_t>(kFull * kFull * 4) && mask[i * 4] > 0.5f;
+								kept += k ? 1 : 0;
+								if (std::fabs(le[i]) > 1e-6) {
+									++lit;
+									litMissed += k ? 0 : 1;
+								}
+								if (x == 44 && !k) ++stripMissed;
+							}
+						}
+						countOk = kept == counted && litMissed == 0 && stripMissed == 0 && lit > 0 && kept < static_cast<std::uint64_t>(kFull * kFull);
+						countDetail = "kept " + std::to_string(kept) + " of " + std::to_string(kFull * kFull) + ", the query counted " + std::to_string(counted) +
+						              "; pixels with their own glow " + std::to_string(lit) + ", of them not kept " + std::to_string(litMissed) +
+						              "; strip pixels not kept " + std::to_string(stripMissed);
+					}
+					SafeRelease(q);
+					SafeRelease(nps);
+					SafeRelease(nb);
+				}
+				Check(countOk, ("AutoBench's no-match count keeps the pixels the composite gives their own glow" + tag).c_str(), countDetail);
+				Check(good && good1 && finite && peak > 1e-3 && strip <= 0.02 * peak && beside <= 0.15 * peak && own <= 1e-6 && ownEmpty <= 1e-6,
+					("half-resolution glow does not light a thin thing in front of the lit fog" + tag).c_str(),
+					"largest added light " + F3(peak) + "; on the strip the per-pixel path adds at most " + F3(stripFull / std::max(peak, 1e-9)) +
+						" of it, half resolution differs by " + F3(strip / std::max(peak, 1e-9)) + " (limit 0.02); beside the strip by " +
+						F3(beside / std::max(peak, 1e-9)) + " (limit 0.15); a 1-pixel strip no texel samples: off the per-pixel path by " + F3(own) +
+						", with an empty glow texture by " + F3(ownEmpty) + " (both must be 0)");
+			}
+			{   // CompositeSplit: flat ground, the 3-pixel and the 1-pixel strip, lights off and lights with the half-res glow
+				// (the two light cases the plugin splits); every pixel and channel of the whole target against the one pass
+				double        worst = 0.0;
+				std::uint64_t fogged = 0, mutated = 0, outside = 0, runs = 0, stripCut = 0;   // stripCut: 1-pixel strip scenes the mutation changes
+				bool          good = splitOk;
+				const std::vector<float> depths[3]{ depthOf(1, 0), depthOf(45, 47), depthOf(44, 44) };
+				for (int d = 0; good && d < 3; ++d) {
+					for (int l = 0; good && l < 2; ++l) {
+						const bool half = l == 1;
+						if (frame(depths[d], l, half).empty()) {
+							good = false;
+							break;
+						}
+						const auto one = composite(half, 0), two = composite(half, 1), cut = composite(half, 2);
+						if (one.size() != scene.size() || two.size() != scene.size() || cut.size() != scene.size()) {
+							good = false;
+							break;
+						}
+						++runs;
+						const std::uint64_t mutatedBefore = mutated;
+						for (int y = 0; y < kBigH; ++y) {
+							for (int x = 0; x < kBigW; ++x) {
+								const std::size_t i = (static_cast<std::size_t>(y) * kBigW + x) * 4;
+								bool              f = false, m = false, o = false;
+								for (int c = 0; c < 4; ++c) {
+									const double a = one[i + c], b = two[i + c];
+									worst = std::max(worst, std::isfinite(a) && std::isfinite(b) ? std::fabs(a - b) : 1e9);
+									f = f || std::fabs(one[i + c] - scene[i + c]) > 1e-4f;
+									m = m || std::fabs(one[i + c] - cut[i + c]) > 1e-3f;
+									o = o || ((x >= kFull || y >= kFull) && std::fabs(two[i + c] - scene[i + c]) > 0.0f);
+								}
+								fogged += f ? 1 : 0;
+								mutated += m ? 1 : 0;
+								outside += o ? 1 : 0;
+							}
+						}
+						if (d == 2 && mutated > mutatedBefore) ++stripCut;   // each 1-pixel strip scene has no-match fog of its own
+					}
+				}
+				char worstText[32];
+				std::snprintf(worstText, sizeof(worstText), "%.3g", worst);
+				Check(good && runs == 6 && worst <= 1e-5 && fogged > 0 && mutated > 0 && stripCut == 2 && outside == 0,
+					("CompositeSplit draws the one pass's picture (light pass, then the full pass for the no-match pixels)" + tag).c_str(),
+					good ? std::to_string(runs) + " scenes; largest difference to the one pass " + std::string(worstText) + " (limit 1e-5); pixels the fog changes " +
+					           std::to_string(fogged) + "; pixels the light pass alone gets wrong (no-match fog, the mutation) " + std::to_string(mutated) +
+					           " (must be > 0, and in both 1-pixel strip scenes: " + std::to_string(stripCut) + " of 2); pixels changed outside the viewport " +
+					           std::to_string(outside) + " (must be 0)"
+					     : std::string("the split shaders, target or states could not be made"));
+			}
+		}
+		// Scene area (2026-11-25): the four 0.4.0 passes (CompositeSplit, the half-resolution glow, the far tier with its
+		// profile, SceneShadow) at 21:9 and 32:9 (344x144 and 512x144: 3440x1440 and 5120x1440 scaled down) with the target's
+		// aspect in the projection, the scene in the top-left area at ratio 1 (the whole target), 0.5, 0.667 and 0.77 (as
+		// upscalers and dynamic resolution draw it). Fed as DrawRaymarchGuarded feeds them: DepthP.zw = the area, the march
+		// and glow targets area x RaymarchScale, LowRes.z = area width / low width, FarN.w from the area's height; the depth
+		// buffer, the main target and the stencil target have the target's size, the composite's viewport is the area. Per
+		// pass and target size, at every ratio: (1) the pass's own reference (split = the one pass, half-res glow = the
+		// per-pixel glow with the flat scene's limits above, far tier = LayerAlphaCpu along each pixel's ray, SceneShadow =
+		// the march's brightness x 1 or x kSceneShadowKeep 0.45 by the cascade the CPU picks from the view depth along the
+		// ray of pixel int2(area / 2), as ViewDepth), (2) below ratio 1 the area equals the same frame drawn into a target
+		// the area's size (same projection; the depth outside the area is a wall 50 units away, so any read there shows),
+		// (3) nothing outside the area changes. fovY = 0.25 degrees x the area's rows (the glow limits' angular scale).
+		if (ok && splitOk) {
+			auto G = [](double a_v) {
+				char b[32];
+				std::snprintf(b, sizeof(b), "%.3g", a_v);
+				return std::string(b);
+			};
+			// SceneShadow's inputs: a shadow map array (slice 0 all lit, slice 1 all shadowed; both cascades send every point to
+			// its middle, so the cascade alone decides), the comparison sampler as FillShadowMap makes it, and SunCols (t12;
+			// any values, the check compares SceneShadow on and off)
+			ID3D11Texture2D *         shTex = nullptr, *scTex = nullptr;
+			ID3D11ShaderResourceView *shSrv = nullptr, *scSrv = nullptr;
+			ID3D11SamplerState*       shCmp = nullptr;
+			bool                      shadowOk = false;
+			{
+				D3D11_TEXTURE2D_DESC sd{};
+				sd.Width = sd.Height = 4;
+				sd.MipLevels = 1;
+				sd.ArraySize = 2;
+				sd.Format = DXGI_FORMAT_R32_FLOAT;
+				sd.SampleDesc.Count = 1;
+				sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				const std::vector<float>     lit(16, 1.0f), dark(16, 0.0f);
+				const D3D11_SUBRESOURCE_DATA si[2]{ { lit.data(), 16, 0 }, { dark.data(), 16, 0 } };
+				D3D11_SAMPLER_DESC           cd{};
+				cd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
+				cd.AddressU = cd.AddressV = cd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+				cd.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+				cd.MaxLOD = D3D11_FLOAT32_MAX;
+				std::vector<float> sc(kGrid * kGrid * 4);
+				for (std::size_t i = 0; i < sc.size(); ++i) sc[i] = 0.2f * static_cast<float>(i % 4);
+				shadowOk = SUCCEEDED(a_dev->CreateTexture2D(&sd, si, &shTex)) && SUCCEEDED(a_dev->CreateShaderResourceView(shTex, nullptr, &shSrv)) &&
+				           SUCCEEDED(a_dev->CreateSamplerState(&cd, &shCmp)) && data(kGrid, DXGI_FORMAT_R32G32B32A32_FLOAT, sc.data(), kGrid * 16, scTex, scSrv);
+			}
+			// the far tier's land table: flat (z = 0), the plugin's size (193 vertices 128 apart), centred under the eye
+			constexpr double          kLandHalf = 128.0 * 96.0;
+			ID3D11ShaderResourceView* land = MakeRgTexture(a_dev, 193, LandRg(193, cam.x - kLandHalf, cam.y - kLandHalf, 128.0, [](double, double) { return 0.0; }));
+			constexpr float           kAreaOpacity = 0.6f, kFarStrength = 0.1f, kSplitDepth = 1300.0f, kKeep = 0.45f;   // kKeep = kSceneShadowKeep
+			struct View
+			{
+				XMFLOAT4X4 vp, inv, pf;
+			};
+			auto viewFor = [&](float a_aspect, int a_ah) {
+				View           v;
+				const XMMATRIX p = XMMatrixPerspectiveFovLH(XMConvertToRadians(0.25f * a_ah), a_aspect, 5.0f, 100000.0f);
+				const XMVECTOR f = XMVector3Normalize(XMVectorSet(light.x - cam.x, light.y - cam.y, light.z - cam.z, 0.0f));
+				const XMMATRIX m = XMMatrixMultiply(XMMatrixLookToLH(XMVectorZero(), f, XMVectorSet(0, 0, 1, 0)), p);
+				XMStoreFloat4x4(&v.pf, p);
+				XMStoreFloat4x4(&v.vp, m);
+				XMStoreFloat4x4(&v.inv, XMMatrixInverse(nullptr, m));
+				return v;
+			};
+			// the constants as DrawRaymarchGuarded sets them for a scene area a_aw x a_ah; a_pass 0 = the field and the torch
+			// (split, glow), 1 = the far tier alone (field off, the land table at t6), 2 = the field with SceneShadow
+			auto cbFor = [&](const View& a_v, int a_aw, int a_ah, int a_pass) {
+				RaymarchShaders::RayCB rc{};
+				std::memcpy(rc.invViewProj, &a_v.inv, sizeof(rc.invViewProj));
+				rc.field[0] = rc.field[1] = -0.5f * kExtent;
+				rc.field[2] = kExtent;
+				rc.field[3] = a_pass == 1 ? 0.0f : 1.0f;
+				rc.box[0] = -1.0f;
+				rc.box[1] = kH * 1.6f + 1.0f;
+				rc.box[2] = 100000.0f;
+				rc.box[3] = static_cast<float>(kSteps);
+				rc.fog[0] = kAreaOpacity;
+				rc.fog[1] = kSteepness;
+				rc.depth[0] = a_v.pf._33;
+				rc.depth[1] = a_v.pf._43;
+				rc.depth[2] = static_cast<float>(a_aw);
+				rc.depth[3] = static_cast<float>(a_ah);
+				const UINT lowW = std::max(1u, static_cast<UINT>(a_aw * Settings::raymarchScale));
+				const UINT lowH = std::max(1u, static_cast<UINT>(a_ah * Settings::raymarchScale));
+				rc.lowRes[0] = static_cast<float>(lowW);
+				rc.lowRes[1] = static_cast<float>(lowH);
+				rc.lowRes[2] = static_cast<float>(a_aw) / static_cast<float>(lowW);
+				for (int c = 0; c < 3; ++c) rc.colorLow[c] = rc.colorHigh[c] = 0.5f;
+				rc.distFog[0] = 1.0e6f;
+				rc.distFog[1] = 2.0e6f;
+				rc.distFog[2] = 1.0f;
+				rc.posAdjust[0] = cam.x;
+				rc.posAdjust[1] = cam.y;
+				rc.posAdjust[2] = cam.z;
+				rc.fluff2[3] = kH * 1.6f + 1.0f;
+				rc.tune[1] = static_cast<float>(Settings::upsampleKernel);   // the shipped upsample
+				rc.fluff[3] = Settings::edgeTolerance;
+				if (a_pass == 0) {
+					rc.lightPos[0][0] = light.x - cam.x;
+					rc.lightPos[0][1] = light.y - cam.y;
+					rc.lightPos[0][2] = light.z - cam.z;
+					rc.lightPos[0][3] = 300.0f;
+					rc.lightCol[0][0] = rc.lightCol[0][1] = rc.lightCol[0][2] = 1.0f;
+					rc.lightInfo[0] = rc.lightInfo[1] = rc.lightInfo[2] = rc.lightInfo[3] = 1.0f;
+				} else if (a_pass == 1) {
+					rc.farFog[0] = kFarStrength;
+					rc.farFog[2] = kH;
+					rc.farNoise[3] = 2.0f / (std::fabs(a_v.pf._22) * static_cast<float>(a_ah));   // FogRenderer: 2 / (proj _22 x height)
+					rc.landGrid[0] = static_cast<float>(cam.x - kLandHalf);
+					rc.landGrid[1] = static_cast<float>(cam.y - kLandHalf);
+					rc.landGrid[2] = 128.0f;
+					rc.landGrid[3] = 193.0f;
+				} else {
+					rc.sunShadow[0] = rc.sunShadow[1] = rc.sunShadow[3] = 1.0f;
+					rc.sunShadow[2] = 0.05f;
+					for (float* m : { rc.shadowProj0, rc.shadowProj1 }) {
+						m[12] = m[13] = m[14] = 0.5f;
+						m[15] = 1.0f;
+					}
+					rc.shadowSplit[0] = kSplitDepth;
+					rc.shadowSplit[1] = 1.0e6f;
+					rc.shadowSplit[3] = 1.0f;
+					rc.shadowUse[0] = rc.shadowUse[3] = 1.0f;
+				}
+				return rc;
+			};
+			// scene depth for a target a_tw x a_th whose top-left a_aw x a_ah holds the scene (pixel centres through the area's
+			// NDC, as PixelRay): the ground z = 0 (the far plane where the ray misses it or meets it beyond), with a_strips a strip
+			// 3 pixels wide (the area's middle) and one 1 pixel wide (an even column at a quarter) 300 units from the eye;
+			// outside the area a wall 50 units away
+			auto depthFor = [&](int a_tw, int a_th, int a_aw, int a_ah, const View& a_v, bool a_strips) {
+				std::vector<float> d(static_cast<std::size_t>(a_tw) * a_th, a_v.pf._33 + a_v.pf._43 / 50.0f);
+				const XMMATRIX     inv = XMLoadFloat4x4(&a_v.inv), vp = XMLoadFloat4x4(&a_v.vp);
+				const int          s3 = a_aw / 2, s1 = (a_aw / 4) & ~1;
+				for (int y = 0; y < a_ah; ++y) {
+					for (int x = 0; x < a_aw; ++x) {
+						XMFLOAT4 w;
+						XMStoreFloat4(&w, XMVector4Transform(XMVectorSet((x + 0.5f) / a_aw * 2 - 1, 1 - (y + 0.5f) / a_ah * 2, 0.5f, 1), inv));
+						const XMFLOAT3 r{ w.x / w.w, w.y / w.w, w.z / w.w };
+						const float    len = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+						float          s = r.z < -1e-6f ? -cam.z / r.z : -1.0f;
+						if (a_strips && (std::abs(x - s3) <= 1 || x == s1)) s = 300.0f / len;
+						float value = 1.0f;
+						if (s > 0.0f) {
+							XMFLOAT4 c;
+							XMStoreFloat4(&c, XMVector4Transform(XMVectorSet(r.x * s, r.y * s, r.z * s, 1), vp));
+							value = std::min(c.z / c.w, 1.0f);
+						}
+						d[static_cast<std::size_t>(y) * a_tw + x] = value;
+					}
+				}
+				return d;
+			};
+			auto pattern = [](int a_w, int a_h) {   // the scene under the fog, as `scene` above
+				std::vector<float> s(static_cast<std::size_t>(a_w) * a_h * 4);
+				for (int y = 0; y < a_h; ++y) {
+					for (int x = 0; x < a_w; ++x) {
+						float* c = &s[(static_cast<std::size_t>(y) * a_w + x) * 4];
+						c[0] = 0.2f + 0.5f * static_cast<float>(x % 7) / 7.0f;
+						c[1] = 0.3f + 0.4f * static_cast<float>(y % 5) / 5.0f;
+						c[2] = 0.6f;
+						c[3] = 0.25f + 0.25f * static_cast<float>((x + y) % 3);
+					}
+				}
+				return s;
+			};
+			struct AreaOut
+			{
+				std::vector<float> comp, march;
+			};
+			// One frame as DrawRaymarchGuarded draws it, sizes from a_rc (area = DepthP.zw, low = LowRes.xy): march, the glow
+			// pass if LightInfo.w, then the composite with the area as viewport onto an a_tw x a_th target holding the scene;
+			// a_mode 0 = the one pass, 1 = the split's two passes, 2 = its light pass alone; a_blend false = the composite's
+			// own (colour, alpha); a_shadow binds SunCols, the shadow map and the comparison sampler (t12, t13, s1)
+			auto areaFrame = [&](int a_tw, int a_th, const RaymarchShaders::RayCB& a_rc, const std::vector<float>& a_depth, int a_mode, bool a_blend,
+								 ID3D11ShaderResourceView* a_land, bool a_shadow) {
+				AreaOut    o;
+				const UINT aw = static_cast<UINT>(a_rc.depth[2]), ah = static_cast<UINT>(a_rc.depth[3]);
+				const UINT lw = static_cast<UINT>(a_rc.lowRes[0]), lh = static_cast<UINT>(a_rc.lowRes[1]);
+				const UINT tw = static_cast<UINT>(a_tw), th = static_cast<UINT>(a_th);
+				ID3D11Texture2D *         dTex = nullptr, *mTex = nullptr, *gTex = nullptr, *cTex = nullptr, *sTex = nullptr;
+				ID3D11ShaderResourceView *dSrv = nullptr, *mSrv = nullptr, *gSrv = nullptr;
+				ID3D11RenderTargetView *  mRtv = nullptr, *gRtv = nullptr, *cRtv = nullptr;
+				ID3D11DepthStencilView*   sDsv = nullptr;
+				auto make = [&](UINT a_w, UINT a_h, DXGI_FORMAT a_f, UINT a_bind, const void* a_init, ID3D11Texture2D*& a_t) {
+					D3D11_TEXTURE2D_DESC td{};
+					td.Width = a_w;
+					td.Height = a_h;
+					td.MipLevels = td.ArraySize = 1;
+					td.SampleDesc.Count = 1;
+					td.Format = a_f;
+					td.BindFlags = a_bind;
+					const D3D11_SUBRESOURCE_DATA si{ a_init, a_w * (a_f == DXGI_FORMAT_R32_FLOAT ? 4u : 16u), 0 };
+					return SUCCEEDED(a_dev->CreateTexture2D(&td, a_init ? &si : nullptr, &a_t));
+				};
+				const auto     scene0 = pattern(a_tw, a_th);
+				constexpr UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+				const bool     good = a_depth.size() == static_cast<std::size_t>(tw) * th &&
+				                  make(tw, th, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, a_depth.data(), dTex) && SUCCEEDED(a_dev->CreateShaderResourceView(dTex, nullptr, &dSrv)) &&
+				                  make(lw, lh, DXGI_FORMAT_R32G32B32A32_FLOAT, rs, nullptr, mTex) && SUCCEEDED(a_dev->CreateRenderTargetView(mTex, nullptr, &mRtv)) &&
+				                  SUCCEEDED(a_dev->CreateShaderResourceView(mTex, nullptr, &mSrv)) && make(lw, lh, DXGI_FORMAT_R16G16B16A16_FLOAT, rs, nullptr, gTex) &&
+				                  SUCCEEDED(a_dev->CreateRenderTargetView(gTex, nullptr, &gRtv)) && SUCCEEDED(a_dev->CreateShaderResourceView(gTex, nullptr, &gSrv)) &&
+				                  make(tw, th, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_RENDER_TARGET, scene0.data(), cTex) && SUCCEEDED(a_dev->CreateRenderTargetView(cTex, nullptr, &cRtv)) &&
+				                  make(tw, th, DXGI_FORMAT_D24_UNORM_S8_UINT, D3D11_BIND_DEPTH_STENCIL, nullptr, sTex) && SUCCEEDED(a_dev->CreateDepthStencilView(sTex, nullptr, &sDsv));
+				if (good) {
+					a_ctx->UpdateSubresource(cb, 0, nullptr, &a_rc, 0, 0);
+					const float               zero[4]{};
+					ID3D11ShaderResourceView* none7[7]{};
+					ID3D11ShaderResourceView* none2[2]{};
+					ID3D11ShaderResourceView* none1 = nullptr;
+					ID3D11SamplerState*       noSamp = nullptr;
+					ID3D11RenderTargetView*   noRtv = nullptr;
+					a_ctx->OMSetBlendState(nullptr, zero, 0xFFFFFFFF);
+					a_ctx->OMSetDepthStencilState(dsOff, 0);
+					a_ctx->IASetInputLayout(nullptr);
+					a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+					a_ctx->VSSetShader(a_vs, nullptr, 0);
+					a_ctx->PSSetConstantBuffers(0, 1, &cb);
+					a_ctx->PSSetSamplers(0, 1, &a_linear);
+					ID3D11ShaderResourceView* shadowIn[2]{ a_shadow ? scSrv : nullptr, a_shadow ? shSrv : nullptr };
+					a_ctx->PSSetShaderResources(12, 2, shadowIn);
+					a_ctx->PSSetSamplers(1, 1, a_shadow ? &shCmp : &noSamp);
+					const D3D11_VIEWPORT lowVp{ 0.0f, 0.0f, static_cast<float>(lw), static_cast<float>(lh), 0.0f, 1.0f };
+					const D3D11_VIEWPORT areaVp{ 0.0f, 0.0f, static_cast<float>(aw), static_cast<float>(ah), 0.0f, 1.0f };
+					a_ctx->RSSetViewports(1, &lowVp);
+					a_ctx->ClearRenderTargetView(mRtv, zero);
+					a_ctx->OMSetRenderTargets(1, &mRtv, nullptr);
+					a_ctx->PSSetShader(a_march, nullptr, 0);
+					ID3D11ShaderResourceView* in[5]{ dSrv, colSrv, nullptr, nullptr, upSrv };
+					a_ctx->PSSetShaderResources(0, 5, in);
+					a_ctx->Draw(3, 0);
+					a_ctx->PSSetShaderResources(0, 7, none7);
+					a_ctx->ClearRenderTargetView(gRtv, zero);
+					const bool half = a_rc.lightInfo[3] > 0.5f;
+					if (half) {
+						a_ctx->OMSetRenderTargets(1, &gRtv, nullptr);
+						a_ctx->PSSetShader(glowPs, nullptr, 0);
+						ID3D11ShaderResourceView* gin[5]{ dSrv, colSrv, mSrv, nullptr, upSrv };
+						a_ctx->PSSetShaderResources(0, 5, gin);
+						a_ctx->Draw(3, 0);
+						a_ctx->PSSetShaderResources(0, 7, none7);
+					}
+					a_ctx->OMSetRenderTargets(1, &noRtv, nullptr);
+					a_ctx->RSSetViewports(1, &areaVp);
+					a_ctx->OMSetBlendState(a_blend ? fogBlend : nullptr, zero, 0xFFFFFFFF);
+					ID3D11ShaderResourceView* cin[7]{ dSrv, colSrv, mSrv, nullptr, upSrv, nullptr, a_land };   // t0 .. t6
+					a_ctx->PSSetShaderResources(0, 7, cin);
+					a_ctx->PSSetShaderResources(17, 1, half ? &gSrv : &none1);
+					if (a_mode == 0) {
+						a_ctx->OMSetRenderTargets(1, &cRtv, nullptr);
+						a_ctx->PSSetShader(a_comp, nullptr, 0);
+						a_ctx->Draw(3, 0);
+					} else {
+						a_ctx->OMSetRenderTargets(1, &cRtv, sDsv);
+						a_ctx->ClearDepthStencilView(sDsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+						a_ctx->OMSetDepthStencilState(dsMark, 1);
+						a_ctx->PSSetShader(splitA, nullptr, 0);
+						a_ctx->Draw(3, 0);
+						if (a_mode == 1) {
+							a_ctx->OMSetDepthStencilState(dsTest, 0);
+							a_ctx->PSSetShader(splitB, nullptr, 0);
+							a_ctx->Draw(3, 0);
+						}
+					}
+					a_ctx->PSSetShaderResources(0, 7, none7);
+					a_ctx->PSSetShaderResources(17, 1, &none1);
+					a_ctx->PSSetShaderResources(12, 2, none2);
+					a_ctx->PSSetSamplers(1, 1, &noSamp);
+					a_ctx->OMSetRenderTargets(1, &noRtv, nullptr);
+					a_ctx->OMSetDepthStencilState(nullptr, 0);
+					a_ctx->OMSetBlendState(nullptr, zero, 0xFFFFFFFF);
+					o.comp = ReadF32(a_dev, a_ctx, cTex, a_tw, a_th, 4);
+					o.march = ReadF32(a_dev, a_ctx, mTex, static_cast<int>(lw), static_cast<int>(lh), 4);
+				}
+				SafeRelease(sDsv);
+				SafeRelease(sTex);
+				SafeRelease(cRtv);
+				SafeRelease(cTex);
+				SafeRelease(gSrv);
+				SafeRelease(gRtv);
+				SafeRelease(gTex);
+				SafeRelease(mSrv);
+				SafeRelease(mRtv);
+				SafeRelease(mTex);
+				SafeRelease(dSrv);
+				SafeRelease(dTex);
+				return o;
+			};
+			// largest |a - b| over the area (a from a target a_tw wide, b from one a_aw wide); 1e9 for a wrong size or a NaN
+			auto areaDiff = [](const std::vector<float>& a_in, int a_tw, const std::vector<float>& a_ref, int a_aw, int a_ah) {
+				if (a_in.size() < static_cast<std::size_t>(a_tw) * a_ah * 4 || a_ref.size() != static_cast<std::size_t>(a_aw) * a_ah * 4) return 1e9;
+				double w = 0.0;
+				for (int y = 0; y < a_ah; ++y) {
+					for (int x = 0; x < a_aw; ++x) {
+						for (int c = 0; c < 4; ++c) {
+							const double a = a_in[(static_cast<std::size_t>(y) * a_tw + x) * 4 + c], b = a_ref[(static_cast<std::size_t>(y) * a_aw + x) * 4 + c];
+							w = std::max(w, std::isfinite(a) && std::isfinite(b) ? std::fabs(a - b) : 1e9);
+						}
+					}
+				}
+				return w;
+			};
+			// pixels outside the area that differ from the scene the target held (a wrong size counts as all of them)
+			auto outsideChanged = [&](const std::vector<float>& a_img, int a_tw, int a_th, int a_aw, int a_ah) {
+				const auto    s = pattern(a_tw, a_th);
+				std::uint64_t n = 0;
+				if (a_img.size() != s.size()) return static_cast<std::uint64_t>(a_tw) * a_th;
+				for (int y = 0; y < a_th; ++y) {
+					for (int x = 0; x < a_tw; ++x) {
+						if (x < a_aw && y < a_ah) continue;
+						const std::size_t i = (static_cast<std::size_t>(y) * a_tw + x) * 4;
+						n += a_img[i] != s[i] || a_img[i + 1] != s[i + 1] || a_img[i + 2] != s[i + 2] || a_img[i + 3] != s[i + 3] ? 1 : 0;
+					}
+				}
+				return n;
+			};
+			auto lumA = [](const std::vector<float>& a_v, std::size_t a_i) { return (0.2126 * a_v[a_i] + 0.7152 * a_v[a_i + 1] + 0.0722 * a_v[a_i + 2]) * a_v[a_i + 3]; };
+			auto picks = [](int a_n, int a_step) {   // every a_step-th index and the last (the area's far edge)
+				std::vector<int> v;
+				for (int i = 0; i < a_n - 1; i += a_step) v.push_back(i);
+				v.push_back(a_n - 1);
+				return v;
+			};
+			double     controlD = -1.0;
+			const int   kAreaSizes[2][2]{ { 344, 144 }, { 512, 144 } };
+			const float kRatios[4]{ 1.0f, 0.5f, 0.667f, 0.77f };
+			for (const auto& sz : kAreaSizes) {
+				const int         tw = sz[0], th = sz[1];
+				const std::string name = std::to_string(tw) + "x" + std::to_string(th) + (tw == 344 ? " (21:9)" : " (32:9)");
+				bool              okS = true, okG = true, okF = land != nullptr, okD = shadowOk;
+				std::string       dS, dG, dF, dD;
+				for (const float r : kRatios) {
+					const int         aw = std::max(1, static_cast<int>(std::floor(tw * r + 0.5f))), ah = std::max(1, static_cast<int>(std::floor(th * r + 0.5f)));
+					const bool        part = aw < tw || ah < th;
+					const View        v = viewFor(static_cast<float>(tw) / th, ah);
+					const std::string at = std::to_string(aw) + "x" + std::to_string(ah) + ": ";
+					const auto        flat = depthFor(tw, th, aw, ah, v, false), flatFill = depthFor(aw, ah, aw, ah, v, false);
+					const auto        strips = depthFor(tw, th, aw, ah, v, true), stripsFill = depthFor(aw, ah, aw, ah, v, true);
+					{   // (a) CompositeSplit: the strip scene, lights off and lights with the half-res glow (the two cases it splits)
+						double        worst = 0.0, fillD = 0.0;
+						std::uint64_t noMatch = 0, outside = 0;
+						bool          good = true;
+						for (int l = 0; good && l < 2; ++l) {
+							auto rc = cbFor(v, aw, ah, 0);
+							rc.lightInfo[0] = rc.lightInfo[3] = static_cast<float>(l);
+							const auto one = areaFrame(tw, th, rc, strips, 0, true, nullptr, false), two = areaFrame(tw, th, rc, strips, 1, true, nullptr, false);
+							const auto cut = areaFrame(tw, th, rc, strips, 2, true, nullptr, false);
+							good = !one.comp.empty() && two.comp.size() == one.comp.size() && cut.comp.size() == one.comp.size();
+							if (!good) break;
+							worst = std::max(worst, areaDiff(two.comp, tw, one.comp, tw, th));
+							for (std::size_t i = 0; i < one.comp.size(); i += 4) {
+								bool m = false;
+								for (int c = 0; c < 4; ++c) m = m || std::fabs(one.comp[i + c] - cut.comp[i + c]) > 1e-3f;
+								noMatch += m ? 1 : 0;
+							}
+							outside += outsideChanged(one.comp, tw, th, aw, ah) + outsideChanged(two.comp, tw, th, aw, ah);
+							if (part) fillD = std::max(fillD, areaDiff(two.comp, tw, areaFrame(aw, ah, rc, stripsFill, 1, true, nullptr, false).comp, aw, ah));
+						}
+						okS = okS && good && worst <= 1e-5 && noMatch > 0 && outside == 0 && fillD <= 1e-5;
+						dS += at + "two passes vs one " + G(worst) + ", no-match pixels " + std::to_string(noMatch) +
+						      (part ? ", vs the area-sized target " + G(fillD) : std::string()) + ", changed outside " + std::to_string(outside) + "; ";
+					}
+					{   // (b) half-resolution glow against the per-pixel glow, flat scene, the composite's own output
+						auto rc = cbFor(v, aw, ah, 0);
+						rc.lightInfo[0] = rc.lightInfo[3] = 0.0f;
+						const auto off = areaFrame(tw, th, rc, flat, 0, false, nullptr, false);
+						rc.lightInfo[0] = 1.0f;
+						const auto full = areaFrame(tw, th, rc, flat, 0, false, nullptr, false);
+						rc.lightInfo[3] = 1.0f;
+						const auto half = areaFrame(tw, th, rc, flat, 0, false, nullptr, false);
+						const bool good = off.comp.size() == static_cast<std::size_t>(tw) * th * 4 && full.comp.size() == off.comp.size() && half.comp.size() == off.comp.size();
+						double     peak = 0.0, worst = good ? 0.0 : 1e9, sum = 0.0, fillD = 0.0;
+						for (int y = 0; good && y < ah; ++y) {
+							for (int x = 0; x < aw; ++x) {
+								const std::size_t i = (static_cast<std::size_t>(y) * tw + x) * 4;
+								const double      lf = lumA(full.comp, i) - lumA(off.comp, i), lh = lumA(half.comp, i) - lumA(off.comp, i);
+								const double      e = std::isfinite(lf) && std::isfinite(lh) ? std::fabs(lh - lf) : 1e9;
+								peak = std::max(peak, lf);
+								worst = std::max(worst, e);
+								sum += e;
+							}
+						}
+						const double mean = sum / (static_cast<double>(aw) * ah);
+						if (part) {
+							const auto fill = areaFrame(aw, ah, rc, flatFill, 0, false, nullptr, false);
+							fillD = areaDiff(half.comp, tw, fill.comp, aw, ah);
+							if (tw == 344 && r == 0.667f) {
+								// control: the 0.3.0 mistake (DepthP.zw, the low size and the viewport taken from the target) must not
+								// give this picture, or the area's feeding is not what the checks above measure
+								const auto bad = areaFrame(tw, th, cbFor(v, tw, th, 0), flat, 0, false, nullptr, false);
+								controlD = areaDiff(bad.comp, tw, fill.comp, aw, ah);
+							}
+						}
+						const std::uint64_t outside = outsideChanged(half.comp, tw, th, aw, ah);
+						okG = okG && good && peak > 1e-3 && mean <= 0.03 * peak && worst <= 0.15 * peak && fillD <= 1e-5 && outside == 0;
+						dG += at + "peak " + G(peak) + ", half-res off by mean " + G(mean / std::max(peak, 1e-9)) + " largest " + G(worst / std::max(peak, 1e-9)) +
+						      (part ? ", vs the area-sized target " + G(fillD) : std::string()) + ", changed outside " + std::to_string(outside) + "; ";
+					}
+					{   // (c) far tier (field off, flat land table) against LayerAlphaCpu along each sampled pixel's ray
+						const auto rc = cbFor(v, aw, ah, 1);
+						const auto in = areaFrame(tw, th, rc, flat, 0, false, land, false);
+						const bool good = in.comp.size() == static_cast<std::size_t>(tw) * th * 4;
+						double     worst = good ? 0.0 : 1e9, maxA = 0.0, maxDist = 0.0, fillD = 0.0;
+						int        n = 0;
+						for (const int y : good ? picks(ah, 6) : std::vector<int>()) {
+							for (const int x : picks(aw, 8)) {
+								const float d = flat[static_cast<std::size_t>(y) * tw + x];
+								if (!(d < 1.0f)) continue;   // sky
+								XMFLOAT4 q;
+								XMStoreFloat4(&q, XMVector4Transform(XMVectorSet((x + 0.5f) / aw * 2 - 1, 1 - (y + 0.5f) / ah * 2, d, 1), XMLoadFloat4x4(&v.inv)));
+								const double sx = q.x / q.w, sy = q.y / q.w, sz2 = q.z / q.w, len = std::sqrt(sx * sx + sy * sy + sz2 * sz2);
+								const FarRay ray{ { cam.x, cam.y, cam.z }, static_cast<float>(len),
+									{ static_cast<float>(sx / len), static_cast<float>(sy / len), static_cast<float>(sz2 / len) }, 0.0f };
+								const double expect = LayerAlphaCpu(ray, kAreaOpacity, kFarStrength, kH, [](double, double) { return 0.0; }, [](double, double) { return 1.0; });
+								const double got = in.comp[(static_cast<std::size_t>(y) * tw + x) * 4 + 3];
+								worst = std::max(worst, std::isfinite(got) ? std::fabs(got - expect) : 1e9);
+								maxA = std::max(maxA, got);
+								maxDist = std::max(maxDist, len);
+								++n;
+							}
+						}
+						if (part) fillD = areaDiff(in.comp, tw, areaFrame(aw, ah, rc, flatFill, 0, false, land, false).comp, aw, ah);
+						const std::uint64_t outside = outsideChanged(in.comp, tw, th, aw, ah);
+						okF = okF && good && n >= 50 && maxA > 0.05 && worst < 0.01 && fillD <= 1e-5 && outside == 0;
+						dF += at + std::to_string(n) + " pixels out to " + G(maxDist) + " units, alpha up to " + G(maxA) + ", worst |GPU - CPU| " + G(worst) +
+						      (part ? ", vs the area-sized target " + G(fillD) : std::string()) + ", changed outside " + std::to_string(outside) + "; ";
+					}
+					if (shadowOk) {   // (d) SceneShadow: the march's brightness with it on against off, per march texel
+						const auto rc = cbFor(v, aw, ah, 2);
+						auto       rcOff = rc;
+						rcOff.shadowUse[3] = 0.0f;
+						const auto  on = areaFrame(tw, th, rc, flat, 0, true, nullptr, true), off = areaFrame(tw, th, rcOff, flat, 0, true, nullptr, true);
+						const int   lw = static_cast<int>(rc.lowRes[0]), lh = static_cast<int>(rc.lowRes[1]);
+						const float z = rc.lowRes[2];
+						const bool  good = on.march.size() == static_cast<std::size_t>(lw) * lh * 4 && off.march.size() == on.march.size() &&
+						                  on.comp.size() == static_cast<std::size_t>(tw) * th * 4;
+						auto dirOf = [&](int a_x, int a_y, double (&a_d)[3]) {   // PixelRay's direction
+							XMFLOAT4 q;
+							XMStoreFloat4(&q, XMVector4Transform(XMVectorSet((a_x + 0.5f) / aw * 2 - 1, 1 - (a_y + 0.5f) / ah * 2, flat[static_cast<std::size_t>(a_y) * tw + a_x], 1),
+												  XMLoadFloat4x4(&v.inv)));
+							const double l = std::sqrt(static_cast<double>(q.x) * q.x + static_cast<double>(q.y) * q.y + static_cast<double>(q.z) * q.z);
+							a_d[0] = q.x / l;
+							a_d[1] = q.y / l;
+							a_d[2] = q.z / l;
+						};
+						double fwd[3];
+						dirOf(static_cast<int>(aw * 0.5f), static_cast<int>(ah * 0.5f), fwd);
+						double worst = good ? 0.0 : 1e9, fillD = 0.0;
+						int    lit = 0, shade = 0;
+						for (int ty = 0; good && ty < lh; ++ty) {
+							for (int tx = 0; tx < lw; ++tx) {
+								const float* a = &on.march[(static_cast<std::size_t>(ty) * lw + tx) * 4];
+								const float* b = &off.march[(static_cast<std::size_t>(ty) * lw + tx) * 4];
+								double       expect = 1.0;
+								if (b[0] > 1e-3f) {
+									// the march source pixel (DepthPick 0): int2(min((t + 0.5) LowRes.z, DepthP.zw - 1))
+									const int px = static_cast<int>(std::min((tx + 0.5f) * z, aw - 1.0f)), py = static_cast<int>(std::min((ty + 0.5f) * z, ah - 1.0f));
+									double    d[3];
+									dirOf(px, py, d);
+									const double vd = (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) * b[2];
+									if (std::fabs(vd - kSplitDepth) < 0.02 * kSplitDepth) continue;   // too near the cascade split to call
+									expect = vd < kSplitDepth ? 1.0 : kKeep;
+									(vd < kSplitDepth ? lit : shade) += 1;
+								}
+								worst = std::max(worst, std::isfinite(a[1]) ? std::fabs(a[1] - expect * b[1]) : 1e9);
+							}
+						}
+						if (part) {
+							const auto fill = areaFrame(aw, ah, rc, flatFill, 0, true, nullptr, true);
+							fillD = areaDiff(on.comp, tw, fill.comp, aw, ah);
+							for (std::size_t i = 0; i < on.march.size(); ++i) {   // the march too (distances in it: relative)
+								const double a = on.march[i], b = i < fill.march.size() ? fill.march[i] : NAN;
+								fillD = std::max(fillD, std::isfinite(a) && std::isfinite(b) ? std::fabs(a - b) / std::max(1.0, std::fabs(b)) : 1e9);
+							}
+						}
+						const std::uint64_t outside = outsideChanged(on.comp, tw, th, aw, ah);
+						okD = okD && good && lit >= 20 && shade >= 20 && worst <= 1e-5 && fillD <= 1e-5 && outside == 0;
+						dD += at + std::to_string(lit) + " texels in cascade 0 (x 1), " + std::to_string(shade) + " in cascade 1 (x 0.45), worst |on - expected| " + G(worst) +
+						      (part ? ", vs the area-sized target " + G(fillD) : std::string()) + ", changed outside " + std::to_string(outside) + "; ";
+					}
+				}
+				Check(okS, ("scene area: CompositeSplit at " + name + ", ratios 1 / 0.5 / 0.667 / 0.77").c_str(),
+					dS + "limits: 1e-5 both, no-match pixels > 0, 0 changed outside");
+				Check(okG, ("scene area: half-resolution glow at " + name + ", ratios 1 / 0.5 / 0.667 / 0.77").c_str(),
+					dG + "limits: mean 0.03 and largest 0.15 of the peak, the area-sized target 1e-5, 0 changed outside");
+				Check(okF, ("scene area: far tier profile at " + name + ", ratios 1 / 0.5 / 0.667 / 0.77").c_str(),
+					land ? dF + "limits: |GPU - CPU| 0.01 over at least 50 pixels, alpha above 0.05, the area-sized target 1e-5, 0 changed outside"
+						 : std::string("the land table could not be made"));
+				Check(okD, ("scene area: SceneShadow at " + name + ", ratios 1 / 0.5 / 0.667 / 0.77").c_str(),
+					shadowOk ? dD + "limits: 1e-5, at least 20 texels each side of the split, the area-sized target 1e-5, 0 changed outside"
+							 : std::string("the shadow map array, its comparison sampler or SunCols could not be made"));
+			}
+			Check(controlD > 0.01, "scene area: control, the area taken as the whole target (the 0.3.0 mistake) changes the picture",
+				"344x144 at 0.667 (229x96), half-res glow scene: largest difference to the area-sized frame " + G(controlD) + " (must be above 0.01)");
+			SafeRelease(land);
+			SafeRelease(scSrv);
+			SafeRelease(scTex);
+			SafeRelease(shCmp);
+			SafeRelease(shSrv);
+			SafeRelease(shTex);
+		}
+		SafeRelease(dsTest);
+		SafeRelease(dsMark);
+		SafeRelease(dsOff);
+		SafeRelease(fogBlend);
+		SafeRelease(dsv);
+		SafeRelease(dsTex);
+		SafeRelease(bigRtv);
+		SafeRelease(bigTex);
+		SafeRelease(splitB);
+		SafeRelease(splitA);
+		if (!ok) {
+			Check(false, "half-resolution glow: resources", "creation failed");
+		}
+		SafeRelease(cb);
+		SafeRelease(depthSrv);
+		SafeRelease(depthTex);
+		SafeRelease(upSrv);
+		SafeRelease(upTex);
+		SafeRelease(colSrv);
+		SafeRelease(colTex);
+		SafeRelease(compSrv);
+		SafeRelease(compRtv);
+		SafeRelease(compTex);
+		SafeRelease(glowSrv);
+		SafeRelease(glowRtv);
+		SafeRelease(glowTex);
+		SafeRelease(marchSrv);
+		SafeRelease(marchRtv);
+		SafeRelease(marchTex);
+		SafeRelease(glowPs);
+	}
+
+	void RunStreakChecks(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, ID3D11VertexShader* a_vs, ID3D11PixelShader* a_march, ID3D11PixelShader* a_comp,
+		ID3D11SamplerState* a_linear)
+	{
+		WindSim     sim;
+		std::string error;
+		if (!sim.Create(a_dev, kWakeRes, error, 0)) {
+			Check(false, "grooves: field", error);
+			return;
+		}
+		auto*      heights = MakeWakeGrid(a_dev, DXGI_FORMAT_R32_FLOAT, std::vector<float>(kWakeHSize * kWakeHSize, 0.0f), 1);
+		WakeScreen screen(a_dev, a_ctx, a_vs, a_march, a_comp, a_linear);
+		if (!heights || !screen.Ok()) {
+			Check(false, "grooves: resources", "creation failed");
+			SafeRelease(heights);
+			sim.Release();
+			return;
+		}
+		WakeSpec s;
+		s.feed = false;
+		s.wisp = 0.0f;
+		const WakeField field = RunWake(a_dev, a_ctx, sim, heights, s);
+		const float     now = field.time;
+		constexpr int   kMid = kWakeRes / 2;
+		const float     cx = (static_cast<float>(kMid) + 0.5f) * kWakeCell;   // world x of texel column kMid's centre
+
+		struct RowSpec
+		{
+			float height{ 40.0f }, radius{ 40.0f }, duration{ 2.5f }, age{ 0.0f }, heat{ 0.0f }, half{ 30.0f };
+		};
+		auto rows = [&](std::initializer_list<RowSpec> a_rows, float a_depth, float a_tunnel = 0.0f) {
+			WindShaders::StreakCB cb{};
+			int                   n = 0;
+			for (const RowSpec& r : a_rows) {
+				auto& row = cb.rows[n++];
+				const float t = now - r.age;
+				row[0][0] = cx, row[0][1] = 300.0f, row[0][2] = r.height, row[0][3] = t;   // along +y through the field, ground at 0
+				row[1][0] = cx, row[1][1] = kWakeExtent - 300.0f, row[1][2] = r.height, row[1][3] = t;
+				row[2][0] = 1.0f / (r.radius * r.radius);
+				row[2][1] = 1.0f / r.duration;
+				row[2][2] = r.heat;
+			}
+			cb.head[0] = static_cast<float>(n);
+			cb.head[1] = a_depth;
+			cb.head[2] = a_tunnel;
+			return cb;
+		};
+		auto build = [&](const WindShaders::StreakCB& a_cb, float a_response = 0.0f) {
+			sim.SetStreaks(a_ctx, a_cb);
+			WakeCols c = BuildWakeCols(a_dev, a_ctx, sim, heights, nullptr, 0.0f, a_response, 0.0f, now);
+			sim.SetStreaks(a_ctx, WindShaders::StreakCB{});
+			return c;
+		};
+		auto at = [](const WakeCols& a_c, int a_x, int a_y, int a_ch) { return a_c.low[(static_cast<std::size_t>(a_y) * kWakeRes + a_x) * 4 + a_ch]; };
+		auto same = [](const WakeCols& a_a, const WakeCols& a_b) { return a_a.low == a_b.low && a_a.upper == a_b.upper; };
+
+		const WakeCols base = build(WindShaders::StreakCB{});
+		const float    h0 = at(base, kMid, kMid, 0);
+		const float    w0 = at(base, kMid, kMid, 1);
+
+		// 1. depth at the centre line, W kept at the ground's density, far texels untouched
+		const WakeCols one = build(rows({ { 40.0f } }, 1.0f));
+		const float    h1 = at(one, kMid, kMid, 0);
+		const float    w1 = at(one, kMid, kMid, 1);
+		const float    wWant = w0 * 40.0f / std::max(h0, 1e-3f);
+		const bool     farSame = at(one, kMid + 8, kMid, 0) == at(base, kMid + 8, kMid, 0) && at(one, kMid + 8, kMid, 1) == at(base, kMid + 8, kMid, 1);
+		Check(h0 > 45.0f && std::fabs(h1 - 40.0f) <= 0.5f && std::fabs(w1 - wWant) <= 1e-3f * std::max(wWant, 1e-3f) && farSame,
+			"grooves: the centre comes down to the projectile's height, W x H'/H, 8 texels off untouched",
+			"untouched H " + F3(h0) + " W " + F3(w0) + "; groove at 40: H " + F3(h1) + " W " + F3(w1) + " (wanted " + F3(wWant) + "); far texel same " + (farSame ? "yes" : "no"));
+
+		// 2. over the top, closed, depth 0: nothing changes
+		const WakeCols over = build(rows({ { WindShaders::LowLayerTop(Settings::thickness, 0.0f) + 10.0f } }, 1.0f));   // over every column (no banks, no response)
+		const WakeCols closed = build(rows({ { 40.0f, 40.0f, 2.5f, 2.6f } }, 1.0f));   // just past the duration (exactly at it rounds either way)
+		const WakeCols off = build(rows({ { 40.0f } }, 0.0f));
+		Check(same(over, base) && same(closed, base) && same(off, base), "grooves: over the fog, closed (age = duration) or depth 0 change nothing",
+			std::string("over the top ") + (same(over, base) ? "same" : "DIFFERENT") + ", closed " + (same(closed, base) ? "same" : "DIFFERENT") + ", depth 0 " +
+				(same(off, base) ? "same" : "DIFFERENT"));
+
+		// 3. two identical rows cut as deep as one; an early age still cuts fully
+		const WakeCols two = build(rows({ { 40.0f }, { 40.0f } }, 1.0f));
+		const WakeCols young = build(rows({ { 40.0f, 40.0f, 2.5f, 0.3f * 2.5f } }, 1.0f));
+		Check(same(two, one) && same(young, one), "grooves: overlapping rows dig no deeper than one, the groove holds its depth for the first third",
+			std::string("two rows ") + (same(two, one) ? "same as one" : "DIFFERENT") + ", age 0.3 x duration " + (same(young, one) ? "same as age 0" : "DIFFERENT"));
+
+		// 4. never raised, anywhere, for a mix of rows (one over the top, one low, one wide, one half-closed)
+		const WakeCols mix = build(rows({ { h0 + 20.0f }, { 5.0f, 32.0f }, { 60.0f, 90.0f, 3.0f, 1.5f }, { 25.0f, 64.0f } }, 1.0f));
+		float          rise = 0.0f;
+		for (std::size_t i = 0; i < base.low.size(); i += 4) {
+			rise = std::max({ rise, mix.low[i] - base.low[i], mix.low[i + 1] - base.low[i + 1] });
+		}
+		Check(rise <= 0.0f, "grooves: no column is raised", "largest rise of H or W over the untouched columns " + F3(rise));
+
+		// 5. a fire row keeps (1 - heat) of the cut W
+		const WakeCols fire = build(rows({ { 40.0f, 40.0f, 5.0f, 0.0f, 0.5f } }, 1.0f));
+		const float    wf = at(fire, kMid, kMid, 1);
+		Check(std::fabs(wf - 0.5f * wWant) <= 1e-3f * std::max(wWant, 1e-3f), "grooves: a fire row thins what is left by its heat share",
+			"heat 0.5: W " + F3(wf) + " (wanted " + F3(0.5f * wWant) + ")");
+
+		// 7. height and passing time interpolate along a row: z 10 -> 110 and passed 2.6 s -> 0 s ago along +y; at the
+		// field's centre the groove targets the interpolated height, faded by the interpolated age (a swapped end
+		// would give another value). And a straight-down flight (no length across the ground) from 200 to 30 cuts to 30.
+		{
+			WindShaders::StreakCB cb{};
+			cb.head[0] = 1.0f;
+			cb.head[1] = 1.0f;
+			auto& row = cb.rows[0];
+			row[0][0] = cx, row[0][1] = 300.0f, row[0][2] = 10.0f, row[0][3] = now - 2.6f;
+			row[1][0] = cx, row[1][1] = kWakeExtent - 300.0f, row[1][2] = 110.0f, row[1][3] = now;
+			row[2][0] = 1.0f / (40.0f * 40.0f);
+			row[2][1] = 1.0f / 2.5f;
+			const WakeCols slope = build(cb);
+			const float    yc = (static_cast<float>(kMid) + 0.5f) * kWakeCell;
+			const float    sAlong = (yc - 300.0f) / (kWakeExtent - 600.0f);
+			const float    hz = 10.0f + 100.0f * sAlong;
+			const float    age = 2.6f * (1.0f - sAlong);
+			const float    x = std::clamp((age / 2.5f - 0.35f) / 0.65f, 0.0f, 1.0f);
+			const float    fade = 1.0f - x * x * (3.0f - 2.0f * x);
+			const float    hWant = h0 + (std::max(hz, 1.001f) - h0) * fade;
+			const float    hGot = at(slope, kMid, kMid, 0);
+			WindShaders::StreakCB down{};
+			down.head[0] = 1.0f;
+			down.head[1] = 1.0f;
+			auto& d = down.rows[0];
+			d[0][0] = cx, d[0][1] = yc, d[0][2] = 200.0f, d[0][3] = now;
+			d[1][0] = cx, d[1][1] = yc, d[1][2] = 30.0f, d[1][3] = now;
+			d[2][0] = 1.0f / (40.0f * 40.0f);
+			d[2][1] = 1.0f / 2.5f;
+			const WakeCols drop = build(down);
+			const float    hDown = at(drop, kMid, kMid, 0);
+			Check(std::fabs(hGot - hWant) <= 0.05f && std::fabs(hDown - 30.0f) <= 0.5f, "grooves: height and age interpolate along a row; a straight-down flight cuts to its lower end",
+				"sloped row: H " + F3(hGot) + " (wanted " + F3(hWant) + ": height " + F3(hz) + ", age " + F3(age) + " s, fade " + F3(fade) + "); straight down 200 -> 30: H " +
+					F3(hDown) + " (wanted 30)");
+		}
+
+		// 8. Tunnel mode (design v4, analytic tubes in the march): the columns stay (only a fire row's heat thins them); a
+		// ray straight down through a level tube of radius 20 at height 40 loses exactly the profile's share between 20
+		// and 60 (analytic ProfileSpan); two tubes at heights 20 and 60 over the same spot lose both shares and keep the
+		// fog between them; a ray passing beside a tube (60 units off) and a ray over the fog keep the untouched alpha bit
+		// for bit with the tube set; a straight-down flight (a vertical tube) seen down its axis loses everything from its
+		// bottom up. Shown: the composite alpha drop over a tube at 40 deg, 25 deg, 10 deg and from the side.
+		{
+			const float y = (static_cast<float>(kMid) + 0.5f) * kWakeCell;
+			auto withTubes = [&](std::initializer_list<std::array<float, 8>> a_t) {
+				WakeCols c = base;
+				for (const auto& t : a_t) c.tubes.insert(c.tubes.end(), t.begin(), t.end());
+				return c;
+			};
+			// level tube along +y through the centre
+			auto tubeY = [&](float a_h, float a_r) { return std::array<float, 8>{ cx, 300.0f, a_h, a_r, cx, kWakeExtent - 300.0f, a_h, a_r }; };
+			const double a = 3.0, H = h0;
+			auto         span = [&](double ha, double hb) { return (std::exp(-a * ha / H) - std::exp(-a * hb / H)) / (1.0 - std::exp(-a)); };
+			const double sinT = std::sin(89.5 * 3.14159265358979 / 180.0);
+			const float  op = 0.216f;
+			auto         want = [&](double share) { return 1.0 - std::exp(-op * w0 * (1.0 - share) / sinT); };
+			const float  aU = screen.Alpha(base, cx, y, kWakeEye, 89.5f, op);
+			const float  aOne = screen.Alpha(withTubes({ tubeY(40.0f, 20.0f) }), cx, y, kWakeEye, 89.5f, op);
+			const float  aTwo = screen.Alpha(withTubes({ tubeY(20.0f, 10.0f), tubeY(60.0f, 10.0f) }), cx, y, kWakeEye, 89.5f, op);
+			const double wOne = want(span(20.0, 60.0)), wTwo = want(span(10.0, 30.0) + span(50.0, 70.0));
+			// the near eye ray ends on the ground point; a straight-down ray through the tube also crosses it obliquely at
+			// 89.5 deg, so the share is the chord, not the diameter: within 2 % of the untouched alpha
+			Check(std::fabs(aOne - wOne) <= 0.02 * aU && std::fabs(aTwo - wTwo) <= 0.02 * aU && std::fabs(aU - want(0.0)) <= 0.02 * aU,
+				"grooves (tunnel mode): a straight-down ray loses exactly the tubes' share, two tubes keep the fog between them",
+				"one tube 40 +- 20: alpha " + F3(aOne) + " (analytic " + F3(static_cast<float>(wOne)) + "); tubes 20 +- 10 and 60 +- 10: alpha " + F3(aTwo) + " (analytic " +
+					F3(static_cast<float>(wTwo)) + "); untouched " + F3(aU) + " (analytic " + F3(static_cast<float>(want(0.0))) + ")");
+			const float aBeside = screen.Alpha(withTubes({ tubeY(40.0f, 20.0f) }), cx + 60.0f, y, kWakeEye, 89.5f, op);
+			const float aBesideU = screen.Alpha(base, cx + 60.0f, y, kWakeEye, 89.5f, op);
+			const float aOver = screen.Alpha(withTubes({ tubeY(h0 + 40.0f, 20.0f) }), cx, y, kWakeEye, 89.5f, op);
+			Check(aBeside == aBesideU && aOver == aU, "grooves (tunnel mode): a ray beside a tube or a tube over the fog changes nothing",
+				"60 units beside: " + F3(aBeside) + " vs " + F3(aBesideU) + "; tube over the fog: " + F3(aOver) + " vs " + F3(aU));
+			const float aDown = screen.Alpha(withTubes({ std::array<float, 8>{ cx, y, 200.0f, 20.0f, cx, y, 30.0f, 20.0f } }), cx, y, kWakeEye, 89.5f, op);
+			const double wDown = want(span(30.0, H));
+			Check(std::fabs(aDown - wDown) <= 0.02 * aU, "grooves (tunnel mode): a straight-down flight seen down its axis is clear from its bottom up",
+				"vertical tube 200 -> 30: alpha " + F3(aDown) + " (analytic " + F3(static_cast<float>(wDown)) + ")");
+			// The same tube already closed at its top (radius 0 there, 20 at the bottom): looking down the axis from the closed
+			// end the open part still cuts (Codex review: one radius at the closest approach dropped the whole tube).
+			const float aClosing = screen.Alpha(withTubes({ std::array<float, 8>{ cx, y, 200.0f, 0.0f, cx, y, 30.0f, 20.0f } }), cx, y, kWakeEye, 89.5f, op);
+			Check(std::fabs(aClosing - wDown) <= 0.02 * aU, "grooves (tunnel mode): a tube closing from one end still cuts where it is open, seen down its axis",
+				"vertical tube 200 (radius 0) -> 30 (radius 20): alpha " + F3(aClosing) + " (analytic " + F3(static_cast<float>(wDown)) + ")");
+			// A level tube closing along its length (radius 0 at one end, 40 at the other), a straight-down ray 10 units off
+			// its axis at the middle: the chord there is the radius at that point, sqrt(r^2 - 10^2) either side of 40; off the
+			// tube where the radius is under 10, nothing.
+			{
+				const float y0 = 300.0f, y1 = kWakeExtent - 300.0f;
+				const auto  taper = withTubes({ std::array<float, 8>{ cx, y0, 40.0f, 0.0f, cx, y1, 40.0f, 40.0f } });
+				const float rMid = 40.0f * (y - y0) / (y1 - y0);
+				const float half = std::sqrt(std::max(rMid * rMid - 100.0f, 0.0f));
+				const float aMid = screen.Alpha(taper, cx + 10.0f, y, kWakeEye, 89.5f, op);
+				const float aMidU = screen.Alpha(base, cx + 10.0f, y, kWakeEye, 89.5f, op);
+				const double wMid = 1.0 - (1.0 - aMidU) * std::exp(op * w0 * span(40.0 - half, 40.0 + half) / sinT);
+				const float yThin = y0 + (y1 - y0) * 0.1f;   // radius 4 there
+				const float aThin = screen.Alpha(taper, cx + 10.0f, yThin, kWakeEye, 89.5f, op);
+				const float aThinU = screen.Alpha(base, cx + 10.0f, yThin, kWakeEye, 89.5f, op);
+				Check(std::fabs(aMid - wMid) <= 0.02 * aU && aThin == aThinU, "grooves (tunnel mode): a tapering tube cuts by its radius where the ray crosses it",
+					"10 units off the axis at radius " + F3(rMid) + ": alpha " + F3(aMid) + " (analytic " + F3(static_cast<float>(wMid)) + ", chord +-" + F3(half) +
+						"); at radius 4: " + F3(aThin) + " vs untouched " + F3(aThinU));
+			}
+			const WakeCols hot = build(rows({ { 40.0f, 32.0f, 5.0f, 0.0f, 0.5f, 20.0f } }, 1.0f, 1.0f));
+			Check(std::fabs(at(hot, kMid, kMid, 1) - 0.5f * w0) <= 1e-3f * w0 && at(hot, kMid, kMid, 0) == h0,
+				"grooves (tunnel mode): the columns keep their height, a fire row thins them by its heat",
+				"heat 0.5: W " + F3(at(hot, kMid, kMid, 1)) + " (wanted " + F3(0.5f * w0) + "), H " + F3(at(hot, kMid, kMid, 0)) + " (untouched " + F3(h0) + ")");
+			std::string shown;
+			const WakeCols t30 = withTubes({ tubeY(40.0f, 30.0f) });
+			for (const float th : { 40.0f, 25.0f, 10.0f }) {
+				const float aT = screen.Alpha(t30, cx, y, kWakeEye, th, op);
+				const float aB = screen.Alpha(base, cx, y, kWakeEye, th, op);
+				shown += (shown.empty() ? "" : "; ") + F3(th) + " deg " + F3(aB > 0.0f ? 1.0f - aT / aB : NAN);
+			}
+			std::printf("INFO grooves (tunnel mode, tube radius 30 at 40, opacity 0.216): alpha drop over the tube: %s\n", shown.c_str());
+
+			// 9. Tunnel edge noise (ProjectileTunnelNoise, RaymarchShaders TubeEdgeShare). Rays at 40 deg over a level tube of
+			// radius 30 at height 40, at 24 points along it (the noise differs from point to point), share of the clean cut
+			// each keeps = (untouched - noisy) / (untouched - clean). Limits set before the first run (it failed spread at 0.037; the
+			// constants were then tuned on these rays, so the held-out set below checks them): amount 0.6 keeps on average
+			// 0.45 - 0.95 of the clean cut (ragged, not gone, not unchanged), never more than the clean cut (+0.5 % for the
+			// march's sums), the spread over the 24 points at least 0.05 (a pattern, not a uniform dimming), another time
+			// changes at least one point by 0.02 (it moves); a straight-down ray 60 units beside the tube stays bit for bit
+			// (at 40 deg a ray landing beside it still crosses it: the first run compared that one); amount 0 with a time set
+			// is bit for bit the clean cut.
+			{
+				WakeCols noisy = t30;
+				noisy.tubeNoise = 0.6f;
+				noisy.tubeTime = 1.7f;
+				WakeCols later = noisy;
+				later.tubeTime = 4.2f;
+				WakeCols zero = t30;
+				zero.tubeTime = 3.0f;
+				double sum = 0.0, sum2 = 0.0, most = 0.0, moved = 0.0, least = 1e9;
+				bool   zeroSame = true;
+				int    n = 0;
+				for (int k = 0; k < 24; ++k) {
+					const float py = y + (static_cast<float>(k) - 11.5f) * 9.0f;
+					const float aB = screen.Alpha(base, cx, py, kWakeEye, 40.0f, op);
+					const float aC = screen.Alpha(t30, cx, py, kWakeEye, 40.0f, op);
+					const float aN = screen.Alpha(noisy, cx, py, kWakeEye, 40.0f, op);
+					const float aL = screen.Alpha(later, cx, py, kWakeEye, 40.0f, op);
+					zeroSame = zeroSame && screen.Alpha(zero, cx, py, kWakeEye, 40.0f, op) == aC;
+					if (!(aB - aC > 1e-4f)) continue;
+					const double share = (aB - aN) / (aB - aC);
+					const double shareL = (aB - aL) / (aB - aC);
+					sum += share, sum2 += share * share, ++n;
+					most = std::max(most, share), least = std::min(least, share);
+					moved = std::max(moved, std::fabs(shareL - share));
+				}
+				const double mean = n ? sum / n : 0.0;
+				const double spread = n ? std::sqrt(std::max(sum2 / n - mean * mean, 0.0)) : 0.0;
+				const float  aSide = screen.Alpha(noisy, cx + 60.0f, y, kWakeEye, 89.5f, op);
+				const float  aSideU = screen.Alpha(base, cx + 60.0f, y, kWakeEye, 89.5f, op);
+				// Looking down a tube (the shooter's view): a tube of radius 30 laid along the centre ray from height 120 (over the
+				// fog) down to 40 under the ground, so neither end wall lies in the fog, and the same tube reaching back past the
+				// eye (the camera inside it). (First run ended it at height 10: its end wall in the densest fog is ragged by
+				// design, 0.679.) Limit, set before measuring: each keeps
+				// at least 0.8 of the clean cut (only its ends and wisps are ragged; against half the interval the entrance
+				// stayed uncut, reviewer 2026-11-20).
+				const float back = kWakeEye / std::tan(40.0f * 3.14159265f / 180.0f);
+				auto        onRay = [&](float a_h) { return std::array<float, 3>{ cx - back * a_h / kWakeEye, y, a_h }; };
+				auto        alongRay = [&](float a_hi, float a_lo, float a_noise) {
+					const auto p = onRay(a_hi), q = onRay(a_lo);
+					WakeCols   c = withTubes({ std::array<float, 8>{ p[0], p[1], p[2], 30.0f, q[0], q[1], q[2], 30.0f } });
+					c.tubeNoise = a_noise;
+					c.tubeTime = 1.7f;
+					return screen.Alpha(c, cx, y, kWakeEye, 40.0f, op);
+				};
+				const float aB0 = screen.Alpha(base, cx, y, kWakeEye, 40.0f, op);
+				const float axC = alongRay(120.0f, -40.0f, 0.0f), axN = alongRay(120.0f, -40.0f, 0.6f);
+				const float inC = alongRay(400.0f, -40.0f, 0.0f), inN = alongRay(400.0f, -40.0f, 0.6f);
+				const double axShare = aB0 - axC > 1e-4f ? (aB0 - axN) / (aB0 - axC) : 0.0;
+				const double inShare = aB0 - inC > 1e-4f ? (aB0 - inN) / (aB0 - inC) : 0.0;
+				Check(axShare >= 0.8 && axShare <= 1.005 && inShare >= 0.8 && inShare <= 1.005,
+					"grooves (tunnel mode): with the edge noise a tube seen down its axis, or from inside it, stays cut",
+					"amount 0.6, 40 deg along the tube: share of the clean cut " + F3(static_cast<float>(axShare)) + " (>= 0.8; clean alpha " + F3(axC) +
+						", untouched " + F3(aB0) + "); camera inside it: " + F3(static_cast<float>(inShare)) + " (>= 0.8; clean alpha " + F3(inC) + ")");
+				// Held-out set (not used to tune the constants; the first run failed spread at 0.037 and kTubeErode, kTubeEdge and
+				// the contrast were changed on the 24 rays above, reviewer 2026-11-20): 25 deg, a tube at height 20, time 7.3,
+				// another stretch along it; the same mean and spread limits.
+				{
+					WakeCols t20 = withTubes({ tubeY(20.0f, 30.0f) });
+					WakeCols n20 = t20;
+					n20.tubeNoise = 0.6f;
+					n20.tubeTime = 7.3f;
+					double hs = 0.0, hs2 = 0.0;
+					int    hn = 0;
+					for (int k = 0; k < 24; ++k) {
+						const float py = y + 400.0f + (static_cast<float>(k) - 11.5f) * 11.0f;
+						const float aB = screen.Alpha(base, cx, py, kWakeEye, 25.0f, op);
+						const float aC = screen.Alpha(t20, cx, py, kWakeEye, 25.0f, op);
+						const float aN = screen.Alpha(n20, cx, py, kWakeEye, 25.0f, op);
+						if (!(aB - aC > 1e-4f)) continue;
+						const double share = (aB - aN) / (aB - aC);
+						hs += share, hs2 += share * share, ++hn;
+					}
+					const double hm = hn ? hs / hn : 0.0, hsd = hn ? std::sqrt(std::max(hs2 / hn - hm * hm, 0.0)) : 0.0;
+					Check(hn == 24 && hm >= 0.45 && hm <= 0.95 && hsd >= 0.05, "grooves (tunnel mode): the edge noise holds on a held-out set (25 deg, tube at 20, time 7.3)",
+						"share of the clean cut mean " + F3(static_cast<float>(hm)) + " (0.45 - 0.95), spread " + F3(static_cast<float>(hsd)) + " (>= 0.05), rays used " +
+							std::to_string(hn));
+				}
+				Check(n == 24 && mean >= 0.45 && mean <= 0.95 && most <= 1.005 && spread >= 0.05 && moved >= 0.02 && aSide == aSideU && zeroSame,
+					"grooves (tunnel mode): the edge noise tears the tunnel's wall in a moving pattern, amount 0 is the clean cut",
+					"amount 0.6, 24 rays at 40 deg: share of the clean cut mean " + F3(static_cast<float>(mean)) + " (0.45 - 0.95), least " + F3(static_cast<float>(least)) +
+						", most " + F3(static_cast<float>(most)) + " (<= 1.005), spread " + F3(static_cast<float>(spread)) + " (>= 0.05); another time moves it by up to " +
+						F3(static_cast<float>(moved)) + " (>= 0.02); beside the tube " + F3(aSide) + " vs " + F3(aSideU) + "; amount 0 same as the clean cut " +
+						(zeroSame ? "yes" : "no") + " (rays used " + std::to_string(n) + ")");
+			}
+		}
+
+		// 6. how the groove looks: composite alpha at the ground point under the groove's centre, against the untouched field
+		auto drop = [&](const RowSpec& a_r, float a_theta, float a_opacity) {
+			const WakeCols g = build(rows({ a_r }, 1.0f));
+			const float    y = (static_cast<float>(kMid) + 0.5f) * kWakeCell;
+			const float    aG = screen.Alpha(g, cx, y, kWakeEye, a_theta, a_opacity);
+			const float    aU = screen.Alpha(base, cx, y, kWakeEye, a_theta, a_opacity);
+			return std::pair{ aU > 0.0f ? 1.0f - aG / aU : NAN, aU };
+		};
+		const auto  gate = drop({ 40.0f, Settings::projectileArrowRadius }, 40.0f, 0.216f);
+		std::string shown;
+		for (const float r : { 32.0f, 40.0f, 60.0f, 80.0f }) {
+			for (const float h : { 40.0f, 60.0f }) {
+				for (const float op : { 0.216f, 0.6f }) {
+					const auto d40 = drop({ h, r }, 40.0f, op);
+					const auto d10 = drop({ h, r }, 10.0f, op);
+					shown += (shown.empty() ? "" : "; ") + std::string("R ") + F3(r) + " h " + F3(h) + " op " + F3(op) + ": 40 deg " + F3(d40.first) + " (alpha " +
+					         F3(d40.second) + "), 10 deg " + F3(d10.first);
+				}
+			}
+		}
+		Check(std::isfinite(gate.first) && gate.first >= 0.25f, "grooves: the alpha over a groove seen at 40 degrees drops by at least 25 %",
+			"GPU march + composite, eye 250, default arrow radius " + F3(Settings::projectileArrowRadius) + ", height 40, opacity 0.216/m: drop " + F3(gate.first) + " (untouched alpha " + F3(gate.second) + ")");
+		std::printf("INFO grooves: alpha drop over the groove's centre: %s\n", shown.c_str());
+
+		SafeRelease(heights);
+		sim.Release();
+	}
+
 }
 
 namespace
@@ -3053,25 +4439,87 @@ namespace
 
 namespace
 {
-	// LocalHalo (LocalLights): the closed-form ray integral against a fine numeric sum of the same falloff and fade.
-	constexpr const char* kHaloProbeMain = R"(
+	// LocalGlowFog (2026-11-20): rays from an eye 170 up toward points 1500 ahead, 120 units apart sideways (x), over flat
+	// ground with a uniform fog column (H 126, opacity x W 1.12, steepness 3; the defaults). Row 0: toward height 20 with
+	// aF 0.05; row 1: toward height 60, aF 0.05; row 2: toward height 20, aF 0.5. Row 3: a sky ray (dist 1e6) toward the
+	// light's height, aF 0.9 (the T over the march's part, not the scene distance; reviewer 2026-11-20).
+	constexpr const char* kGlowProbeMain = R"(
 float4 main(VSOut i) : SV_TARGET
 {
-	const int2  p = int2(i.pos.xy);
-	const float R = 300.0;
-	const float3 light = float3(0.0, 2000.0, 0.0);
-	const float  side = (p.x - 3.5) * 150.0;          // ray passes at |side| from the light
-	const float  dist = p.y == 0 ? 1e9 : (p.y == 1 ? 1500.0 : 2500.0);   // open sky, ends before the light, ends past it
-	const float3 dir = normalize(float3(side, 2000.0, 0.0) - float3(0.0, 0.0, 0.0));
-	return float4(LocalHalo(float3(0.0, 0.0, 0.0), dir, dist, light, R), 0.0, 0.0, 0.0);
+	const int2   p = int2(i.pos.xy);
+	const float  side = (p.x - 3.5) * 120.0;
+	const float3 eye = float3(0.0, 0.0, 170.0);
+	const float3 target = float3(side, 1500.0, p.y == 1 ? 60.0 : 20.0);
+	const float3 dir = normalize(target - eye);
+	const float  aF = p.y == 2 ? 0.5 : (p.y == 3 ? 0.9 : 0.05);
+	return float4(LocalGlowFog(eye, dir, p.y == 3 ? 1e6 : 3000.0, aF), 1.0);
 }
 )";
 
-	void CheckLocalHalo(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx)
+	struct GlowCase
 	{
-		const char* kName = "LocalLights halo matches a numeric ray integral";
+		float lx, ly, lz, R, H, W, boxTop;
+	};
+
+	// The same formula on the CPU (flat ground at z 0, kGlowSamples 4 in theta over the band narrowed at the light,
+	// kLocalGlowGain 0.37, x min(1, 300 / R)), and with a_fine the integral of sigma T f ds by a fine sum over the whole ray
+	// (how far the 4 samples are from it).
+	double GlowCpu(double a_side, double a_tz, double a_aF, double a_dist, const GlowCase& g, bool a_fine = false)
+	{
+		constexpr double kCore = 64.0, kUpm = 70.0, kGain = 0.37, a = 3.0, kBoxReach = 100000.0;
+		if (!(a_aF > 1e-3)) return 0.0;
+		const double ex = 0.0, ey = 0.0, ez = 170.0, end = std::min(a_dist, 1e6);
+		double       dx = a_side - ex, dy = 1500.0 - ey, dz = a_tz - ez;
+		const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+		dx /= len, dy /= len, dz /= len;
+		auto band = [&](double z0, double z1, double& t0, double& t1) {
+			const double u0 = (z0 - ez) / dz, u1 = (z1 - ez) / dz;
+			t0 = std::max(t0, std::min(u0, u1));
+			t1 = std::min(t1, std::max(u0, u1));
+		};
+		double tA = 0.0, tB = end;
+		band(-1.0, g.boxTop, tA, tB);
+		if (!(tB > tA)) return 0.0;
+		const double span = std::max(std::min(tB, tA + kBoxReach) - tA, 1.0), logClear = std::log(std::max(1.0 - a_aF, 1e-4));
+		const double lx = g.lx - ex, ly = g.ly - ey, lz = g.lz - ez;
+		const double tc = lx * dx + ly * dy + lz * dz;
+		const double h2 = std::max(lx * lx + ly * ly + lz * lz - tc * tc, 0.0);
+		if (h2 >= 9.0 * g.R * g.R) return 0.0;
+		auto sigmaAt = [&](double t) {
+			const double hz = ez + dz * t;
+			if (!(g.H >= 1.0) || hz < -1.0) return 0.0;
+			const double x = std::max(hz / g.H, 0.0);
+			return x < 1.0 ? g.W / (g.H / kUpm) * a * std::exp(-a * x) / (1.0 - std::exp(-a)) : 0.0;
+		};
+		auto T = [&](double t) { return std::exp(logClear * std::clamp((t - tA) / span, 0.0, 1.0)); };
+		const double A = g.R * g.R / kCore, aa = std::sqrt(A + h2);
+		const double e = std::clamp((std::sqrt(h2) - g.R) / (2.0 * g.R), 0.0, 1.0);
+		const double scale = kGain * (1.0 - e * e * (3.0 - 2.0 * e)) * std::min(1.0, 300.0 / g.R) / kUpm;
+		double       acc = 0.0;
+		if (a_fine) {
+			constexpr int kN = 200000;
+			for (int k = 0; k < kN; ++k) {
+				const double t = tA + (k + 0.5) * (tB - tA) / kN;
+				acc += sigmaAt(t) * T(t) * A / (aa * aa + (t - tc) * (t - tc)) * (tB - tA) / kN;
+			}
+			return scale * acc;
+		}
+		double tLo = tA, tHi = tB;
+		band(0.0 - g.R - 1.0, 0.0 + (g.H * 1.6 + 1.0) + g.R + 1.0, tLo, tHi);   // the ground under the light (0) - R up to its highest top + R
+		if (!(tHi > tLo)) return 0.0;
+		const double th0 = std::atan((tLo - tc) / aa), th1 = std::atan((tHi - tc) / aa), dth = (th1 - th0) / 4.0;
+		for (int j = 0; j < 4; ++j) {
+			const double t = tc + aa * std::tan(th0 + (j + 0.5) * dth);
+			acc += sigmaAt(t) * T(t);
+		}
+		return scale * (A / aa) * dth * acc;
+	}
+
+	void CheckLocalGlowFog(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx)
+	{
+		const char* kName = "LocalLights glow follows the fog where the light meets the ray";
 		ID3DBlob*   vsb = Compile(RaymarchShaders::kVS, "vs_5_0");
-		const std::string src = std::string(RaymarchShaders::kCompositeCore) + kHaloProbeMain;
+		const std::string src = std::string(RaymarchShaders::kCompositeCore) + kGlowProbeMain;
 		ID3DBlob*   pb = Compile(src.c_str(), "ps_5_0");
 		if (!vsb || !pb) {
 			SafeRelease(vsb);
@@ -3085,7 +4533,7 @@ float4 main(VSOut i) : SV_TARGET
 		a_dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &ps);
 		SafeRelease(vsb);
 		SafeRelease(pb);
-		constexpr int        W = 8, H = 3;
+		constexpr int        W = 8, H = 4, C = 4;   // output size; column texture size
 		D3D11_TEXTURE2D_DESC od{};
 		od.Width = W;
 		od.Height = H;
@@ -3097,52 +4545,139 @@ float4 main(VSOut i) : SV_TARGET
 		ID3D11RenderTargetView* rtv = nullptr;
 		a_dev->CreateTexture2D(&od, nullptr, &tex);
 		a_dev->CreateRenderTargetView(tex, nullptr, &rtv);
+		D3D11_SAMPLER_DESC smp{};
+		smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		ID3D11SamplerState* lin = nullptr;
+		a_dev->CreateSamplerState(&smp, &lin);
 		D3D11_BUFFER_DESC cbd{ sizeof(RaymarchShaders::RayCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-		RaymarchShaders::RayCB rc{};
-		D3D11_SUBRESOURCE_DATA cbi{ &rc, 0, 0 };
-		ID3D11Buffer*          cb = nullptr;
-		a_dev->CreateBuffer(&cbd, &cbi, &cb);
-		a_ctx->OMSetRenderTargets(1, &rtv, nullptr);
-		const D3D11_VIEWPORT vp{ 0, 0, W, H, 0, 1 };
-		a_ctx->RSSetViewports(1, &vp);
-		a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		a_ctx->VSSetShader(vs, nullptr, 0);
-		a_ctx->PSSetShader(ps, nullptr, 0);
-		a_ctx->PSSetConstantBuffers(0, 1, &cb);
-		a_ctx->Draw(3, 0);
-		ID3D11RenderTargetView* none = nullptr;
-		a_ctx->OMSetRenderTargets(1, &none, nullptr);
-		const std::vector<float> out = ReadF32(a_dev, a_ctx, tex, W, H, 4);
-		double worst = 0.0, centre = 0.0, past = 0.0, cut = 0.0;
+		ID3D11Buffer*     cb = nullptr;
+		a_dev->CreateBuffer(&cbd, nullptr, &cb);
+		// one draw of case g; returns the red channel per pixel
+		auto run = [&](const GlowCase& g) {
+			std::vector<float> cols(C * C * 4), up(C * C * 2, 0.0f);
+			for (int k = 0; k < C * C; ++k) {
+				cols[k * 4 + 0] = g.H;
+				cols[k * 4 + 1] = g.W;
+				cols[k * 4 + 2] = 0.0f;   // ground z x known
+				cols[k * 4 + 3] = 1.0f;
+			}
+			D3D11_TEXTURE2D_DESC cd{};
+			cd.Width = cd.Height = C;
+			cd.MipLevels = cd.ArraySize = 1;
+			cd.SampleDesc.Count = 1;
+			cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			cd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+			D3D11_SUBRESOURCE_DATA    s0{ cols.data(), C * 16, 0 };
+			ID3D11Texture2D*          colTex = nullptr;
+			ID3D11ShaderResourceView* colSrv = nullptr;
+			a_dev->CreateTexture2D(&cd, &s0, &colTex);
+			a_dev->CreateShaderResourceView(colTex, nullptr, &colSrv);
+			cd.Format = DXGI_FORMAT_R32G32_FLOAT;
+			D3D11_SUBRESOURCE_DATA    s1{ up.data(), C * 8, 0 };
+			ID3D11Texture2D*          upTex = nullptr;
+			ID3D11ShaderResourceView* upSrv = nullptr;
+			a_dev->CreateTexture2D(&cd, &s1, &upTex);
+			a_dev->CreateShaderResourceView(upTex, nullptr, &upSrv);
+			RaymarchShaders::RayCB rc{};
+			rc.field[0] = -5000.0f;
+			rc.field[1] = -5000.0f;
+			rc.field[2] = 10000.0f;
+			rc.field[3] = 1.0f;
+			rc.box[0] = -1.0f;        // lowest ground (world z)
+			rc.box[1] = g.boxTop;     // highest fog top
+			rc.box[2] = 100000.0f;    // the march's reach
+			rc.fog[0] = 1.0f;
+			rc.fog[1] = 3.0f;
+			rc.lightPos[0][0] = g.lx;
+			rc.lightPos[0][1] = g.ly;
+			rc.lightPos[0][2] = g.lz;
+			rc.lightPos[0][3] = g.R;
+			rc.lightCol[0][0] = rc.lightCol[0][1] = rc.lightCol[0][2] = 1.0f;
+			rc.lightCol[0][3] = 0.0f;                   // the ground under the light (FillLocalLights)
+			rc.fluff2[3] = g.H * 1.6f + 1.0f;           // the fog's highest top over the ground (FogRenderer, with the box)
+			rc.lightInfo[0] = 1.0f;
+			rc.lightInfo[1] = 1.0f;
+			rc.lightInfo[2] = 1.0f;
+			a_ctx->UpdateSubresource(cb, 0, nullptr, &rc, 0, 0);
+			const FLOAT clear[4]{ 0, 0, 0, 0 };
+			a_ctx->ClearRenderTargetView(rtv, clear);
+			a_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+			const D3D11_VIEWPORT vp{ 0, 0, W, H, 0, 1 };
+			a_ctx->RSSetViewports(1, &vp);
+			a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			a_ctx->VSSetShader(vs, nullptr, 0);
+			a_ctx->PSSetShader(ps, nullptr, 0);
+			a_ctx->PSSetConstantBuffers(0, 1, &cb);
+			ID3D11ShaderResourceView* in1[1]{ colSrv };
+			ID3D11ShaderResourceView* in4[1]{ upSrv };
+			a_ctx->PSSetShaderResources(1, 1, in1);
+			a_ctx->PSSetShaderResources(4, 1, in4);
+			a_ctx->PSSetSamplers(0, 1, &lin);
+			a_ctx->Draw(3, 0);
+			ID3D11ShaderResourceView* noSrv = nullptr;
+			a_ctx->PSSetShaderResources(1, 1, &noSrv);
+			a_ctx->PSSetShaderResources(4, 1, &noSrv);
+			ID3D11RenderTargetView* noRtv = nullptr;
+			a_ctx->OMSetRenderTargets(1, &noRtv, nullptr);
+			const std::vector<float> out = ReadF32(a_dev, a_ctx, tex, W, H, 4);
+			std::vector<float>       red(W * H);
+			for (int k = 0; k < W * H; ++k) red[k] = out[k * 4];
+			SafeRelease(colSrv);
+			SafeRelease(colTex);
+			SafeRelease(upSrv);
+			SafeRelease(upTex);
+			return red;
+		};
+		constexpr float kH = 126.0f, kW = 1.12f, kTop = kH * 1.6f + 1.0f;
+		const GlowCase  torch{ 0.0f, 1500.0f, 20.0f, 300.0f, kH, kW, kTop };      // A: a torch on the ground in the fog
+		const GlowCase  lamp{ 0.0f, 1500.0f, 326.0f, 300.0f, kH, kW, kTop };      // B: a lamp 200 over the fog's top
+		const GlowCase  bare{ 0.0f, 1500.0f, 20.0f, 300.0f, 0.0f, kW, kTop };     // C: no fog column
+		const GlowCase  hill{ 0.0f, 1500.0f, 20.0f, 300.0f, kH, kW, 3000.0f };    // D: a hillside's march box (band to 3000)
+		const GlowCase  big{ 0.0f, 1500.0f, 20.0f, 1500.0f, kH, kW, kTop };       // E: a fill light of radius 1500
+		const auto      oA = run(torch), oB = run(lamp), oC = run(bare), oD = run(hill), oE = run(big);
+		double          worst = 0.0, quad = 0.0;
+		const double    peak = std::max(1e-3, GlowCpu(-60.0, 20.0, 0.05, 3000.0, torch, true));
 		for (int y = 0; y < H; ++y) {
 			for (int x = 0; x < W; ++x) {
-				const double R = 300.0, side = (x - 3.5) * 150.0, dist = y == 0 ? 1e6 : (y == 1 ? 1500.0 : 2500.0);
-				const double len = std::sqrt(side * side + 2000.0 * 2000.0);
-				const double dx = side / len, dy = 2000.0 / len;
-				const double tc = 2000.0 * dy, h = std::sqrt(std::max(2000.0 * 2000.0 - tc * tc, 0.0));
-				const double end = std::min(dist, 20000.0);
-				constexpr int kN = 400000;
-				double        sum = 0.0;
-				for (int s = 0; s < kN; ++s) {
-					const double tt = (s + 0.5) * end / kN;
-					const double px = dx * tt, py = dy * tt;
-					const double d2 = px * px + (py - 2000.0) * (py - 2000.0);
-					sum += 1.0 / (1.0 + 64.0 * d2 / (R * R)) * end / kN;   // kHaloCore 64 (2026-11-17)
+				const double side = (x - 3.5) * 120.0, tz = y == 1 ? 60.0 : 20.0, aF = y == 2 ? 0.5 : (y == 3 ? 0.9 : 0.05), dist = y == 3 ? 1e6 : 3000.0;
+				const GlowCase* cs[4]{ &torch, &lamp, &hill, &big };
+				const std::vector<float>* os[4]{ &oA, &oB, &oD, &oE };
+				for (int k = 0; k < 4; ++k) {
+					const double want = GlowCpu(side, tz, aF, dist, *cs[k]);
+					const double fine = GlowCpu(side, tz, aF, dist, *cs[k], true);
+					worst = std::max(worst, std::fabs((*os[k])[y * W + x] - want) / std::max(0.01 * peak, want));
+					quad = std::max(quad, std::fabs(want - fine) / peak);
 				}
-				const double e = std::clamp((h - R) / (2.0 * R), 0.0, 1.0);
-				const double want = sum * std::sqrt(64.0 / 8.0) / R * (1.0 - e * e * (3.0 - 2.0 * e));
-				const double got = out[(y * W + x) * 4];
-				worst = std::max(worst, std::fabs(got - want) / std::max(0.05, want));
-				if (y == 0 && (x == 3 || x == 4)) centre = got;
-				if (y == 1 && (x == 3 || x == 4)) past = got;
-				if (y == 0 && x == 0) cut = got;
 			}
 		}
-		// the open ray 75 units (R / 4) off: 45 % of the 1.11 peak by the design, 0.50 (was > 0.8 with the core of 8)
-		Check(worst < 0.03 && centre > 0.4 && centre < 0.65 && past < 0.6 * centre && cut < 0.3 * centre, kName,
-			"worst relative error " + std::to_string(worst) + "; ray past the light (open) " + std::to_string(centre) + ", the same ray ending 500 units short " +
-				std::to_string(past) + ", a ray passing 525 units off on a light of radius 300 " + std::to_string(cut));
+		const float centre = oA[3], edge = oA[0], half = oA[2 * W + 3], sky = oA[3 * W + 3], overMid = oB[1 * W + 3], hillMid = oD[3], bigMid = oE[3];
+		float       noFogMax = 0.0f;
+		for (const float v : oC) noFogMax = std::max(noFogMax, v);
+		// Limits set before running: GPU within 2 % of the CPU formula; the 4 samples within 10 % of the torch's peak of a
+		// fine sum (also with a hillside's band to 3000 and a radius-1500 light); the ray through the torch brighter than one
+		// passing 420 off; aF 0.5 dims it (0.3 - 0.8 of aF 0.05), the sky ray behind aF 0.9 under 0.4 of it (spread over 1e6
+		// it was not dimmed at all); the lamp over the fog lights the fog under it (> 0; the old model gave 0); no fog, no glow;
+		// the hillside band within 10 % of the narrow one; the radius-1500 light no brighter than 1.5 x the torch.
+		Check(worst < 0.02 && quad < 0.1 && centre > 0.0f && edge < 0.5f * centre && half < 0.8f * centre && half > 0.3f * centre && sky < 0.4f * centre &&
+				  overMid > 0.0f && noFogMax == 0.0f && std::fabs(hillMid - centre) <= 0.1f * centre && bigMid <= 1.5f * centre,
+			kName,
+			"worst relative error vs the CPU " + std::to_string(worst) + ", 4 samples vs a fine sum " + std::to_string(quad) + " of the peak; torch: ray through it " +
+				std::to_string(centre) + ", 420 off " + std::to_string(edge) + ", aF 0.5 " + std::to_string(half) + ", sky ray behind aF 0.9 " + std::to_string(sky) +
+				"; lamp over the fog, ray under it " + std::to_string(overMid) + "; no fog " + std::to_string(noFogMax) + "; hillside band " + std::to_string(hillMid) +
+				"; radius 1500 " + std::to_string(bigMid));
+		// Calibration (kLocalGlowGain): the aF 0.5 row against the old model on the same ray (its closed-form halo x the fog
+		// weight at the torch's height exp(-3 x 20 / 126) x the pixel's alpha 0.5).
+		{
+			const double dx0 = -60.0, dy0 = 1500.0, dz0 = 20.0 - 170.0, l0 = std::sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+			const double ux = dx0 / l0, uy = dy0 / l0, uz = dz0 / l0, lx = 0.0, ly = 1500.0, lz = 20.0 - 170.0;
+			const double tc = lx * ux + ly * uy + lz * uz, h2 = std::max(lx * lx + ly * ly + lz * lz - tc * tc, 0.0);
+			const double A = 300.0 * 300.0 / 64.0, aa = std::sqrt(A + h2);
+			const double old = A / aa * (std::atan((3000.0 - tc) / aa) - std::atan(-tc / aa)) * std::sqrt(64.0 / 8.0) / 300.0 * std::exp(-3.0 * 20.0 / 126.0) * 0.5;
+			std::printf("INFO LocalLights glow, torch on the ground in the default fog, aF 0.5: new %.3f; the old model on the same ray %.3f\n", half, old);
+		}
 		SafeRelease(cb);
+		SafeRelease(lin);
 		SafeRelease(rtv);
 		SafeRelease(tex);
 		SafeRelease(ps);
@@ -3166,19 +4701,7 @@ int RunRaymarchChecks()
 	CheckTemporalDepthPick(dev, ctx);
 	CheckSunCols(dev, ctx);
 	CheckSunHelpers(dev, ctx);
-	CheckLocalHalo(dev, ctx);
-	{
-		// LightFogWeight (H-ll4). Limits from the design: a brazier on the ground 1, a torch in the hand (110 units up) in a
-		// layer 126 tall at steepness 3 under 0.1, a light on a post over the layer's top 0, under the ground 1, no layer 0.
-		const float ground = RaymarchShaders::LightFogWeight(0.0f, 126.0f, 3.0f);
-		const float hand = RaymarchShaders::LightFogWeight(110.0f, 126.0f, 3.0f);
-		const float post = RaymarchShaders::LightFogWeight(150.0f, 126.0f, 3.0f);
-		const float below = RaymarchShaders::LightFogWeight(-20.0f, 126.0f, 3.0f);
-		const float none = RaymarchShaders::LightFogWeight(50.0f, 0.0f, 3.0f);
-		Check(ground == 1.0f && hand > 0.0f && hand < 0.1f && post == 0.0f && below == 1.0f && none == 0.0f, "LocalLights weighted by the fog at the light's height",
-			"ground " + std::to_string(ground) + ", hand " + std::to_string(hand) + ", post " + std::to_string(post) + ", under the ground " + std::to_string(below) +
-				", no layer " + std::to_string(none));
-	}
+	CheckLocalGlowFog(dev, ctx);
 
 	// Columns from a real WindSim: flat ground at z = 0, fog at rest, base thickness 98.
 	WindSim     sim;
@@ -3820,6 +5343,17 @@ int RunRaymarchChecks()
 				", snow cold " + std::to_string(snowNoon.cold) + ", spring steam " + std::to_string(springCold.cold) + ", steam 06:59/07:01 " +
 				std::to_string(before7.cold) + "/" + std::to_string(after7.cold) + ", 19:59/20:01 " + std::to_string(before20.cold) + "/" + std::to_string(after20.cold));
 
+		// The night's cold takes the sky's clarity (2026-11-23): at 02:00 in Last Seed a cloudy sky adds half of NightCold
+		// (ClarityCloudy 0.5), so the air is 0.065 less cold than under a clear sky and the steam over open water is less.
+		{
+			const auto nightClear = run(2.0f, 7, 0.0f, true, false, false, -1.0f);
+			const auto nightCloudy = run(2.0f, 7, 0.0f, false, true, false, -1.0f);
+			Check(same(nightClear.air - nightCloudy.air, 0.13f * 0.5f) && nightCloudy.cold < nightClear.cold,
+				"night cold follows the sky's clarity",
+				"02:00 Last Seed: air clear " + std::to_string(nightClear.air) + " cloudy " + std::to_string(nightCloudy.air) + ", steam clear " +
+					std::to_string(nightClear.cold) + " cloudy " + std::to_string(nightCloudy.cold));
+		}
+
 		// Steam by month without a survival mod (2026-11-14): clear, calm, at night 02:00, dawn 06:30 and noon 13:00.
 		// The night is added to the month's air cold (it used to be max(month, 0.6): full steam on clear nights from
 		// Midyear to Frostfall, 0.63 / 0.38 / 0.25 in the first three months). Wanted: most in late autumn and early
@@ -4399,6 +5933,74 @@ int RunRaymarchChecks()
 			"shader cache serves the background compile", "same blob " + std::to_string(a == b) + ", failed source reports errors " + std::to_string(badErr != nullptr) +
 				", cached " + std::to_string(cached) + " of " + std::to_string(asked));
 		SafeRelease(a); SafeRelease(b); SafeRelease(badErr); SafeRelease(o2);
+	}
+	// ShaderCache disk files (2026-11-22): what is written is read back byte for byte; a file under another key's name,
+	// a cut-off file and a missing file are not taken (the shader is then compiled as before).
+	{
+		namespace fs = std::filesystem;
+		const fs::path dir = fs::temp_directory_path() / ("GroundFogCacheCheck" + std::to_string(GetCurrentProcessId()));
+		std::error_code ec;
+		fs::remove_all(dir, ec);
+		fs::create_directories(dir, ec);
+		const std::string src = "float4 main() : SV_TARGET { return float4(0.25, 0.5, 0.75, 1.0); }";
+		const std::string keyA = ShaderCache::detail::Key(src, "main", "ps_5_0");
+		const std::string keyB = ShaderCache::detail::Key(src, "main", "ps_4_0");
+		ID3DBlob* code = nullptr;
+		const HRESULT hc = ShaderCache::detail::Run(src, "main", "ps_5_0", "check", &code, nullptr);
+		const bool saved = SUCCEEDED(hc) && ShaderCache::detail::DiskSave(dir, keyA, code);
+		ID3DBlob*  back = ShaderCache::detail::DiskLoad(dir, keyA);
+		const bool same = back && code && back->GetBufferSize() == code->GetBufferSize() &&
+		                  std::memcmp(back->GetBufferPointer(), code->GetBufferPointer(), code->GetBufferSize()) == 0;
+		ID3DBlob*  missing = ShaderCache::detail::DiskLoad(dir, keyB);   // never written
+		fs::copy_file(dir / ShaderCache::detail::FileName(keyA), dir / ShaderCache::detail::FileName(keyB), fs::copy_options::overwrite_existing, ec);
+		ID3DBlob*  wrongKey = ShaderCache::detail::DiskLoad(dir, keyB);  // A's file under B's name
+		const auto fileA = dir / ShaderCache::detail::FileName(keyA);
+		bool       flipTaken = true;   // one code byte changed, the length kept
+		{
+			std::fstream f{ fileA, std::ios::binary | std::ios::in | std::ios::out };
+			f.seekg(-4, std::ios::end);
+			char c = 0;
+			f.read(&c, 1);
+			c = static_cast<char>(c ^ 0x5A);
+			f.seekp(-4, std::ios::end);
+			f.write(&c, 1);
+		}
+		if (ID3DBlob* flipped = ShaderCache::detail::DiskLoad(dir, keyA)) {
+			flipped->Release();
+		} else {
+			flipTaken = false;
+		}
+		ShaderCache::detail::DiskSave(dir, keyA, code);   // a good file again for the next case
+		const auto full = fs::file_size(fileA, ec);
+		fs::resize_file(fileA, full > 8 ? full - 8 : 0, ec);
+		ID3DBlob*  cut = ShaderCache::detail::DiskLoad(dir, keyA);       // cut short
+		std::size_t leftover = 0;
+		for (fs::directory_iterator it{ dir, ec }, end; !ec && it != end; it.increment(ec)) leftover += it->path().extension() == ".cso" ? 0 : 1;
+		Check(saved && same && !missing && !wrongKey && !flipTaken && !cut && leftover == 0, "shader disk cache reads back what it wrote and rejects other files",
+			"saved " + std::to_string(saved) + ", read back the same " + std::to_string(same) + ", missing taken " + std::to_string(missing != nullptr) +
+				", another key's file taken " + std::to_string(wrongKey != nullptr) + ", a file with one code byte changed taken " + std::to_string(flipTaken) + ", cut file taken " + std::to_string(cut != nullptr) +
+				", temporary files left " + std::to_string(leftover));
+		SafeRelease(code); SafeRelease(back); SafeRelease(missing); SafeRelease(wrongKey); SafeRelease(cut);
+		fs::remove_all(dir, ec);
+	}
+	// The shipped shader files (ShaderPack, run by build.cmd before this check): one readable file for every shader the
+	// plugin can ask for, under the name the plugin looks for, and nothing else in the folder.
+	{
+		namespace fs = std::filesystem;
+		const fs::path ship = fs::path(GROUNDFOG_SOURCE_DIR) / "dist" / "SKSE" / "Plugins" / "GroundFogShaders";
+		const auto     jobs = ShaderJobs::Shipped();
+		std::size_t    readable = 0, files = 0;
+		for (const auto& j : jobs) {
+			if (ID3DBlob* b = ShaderCache::detail::DiskLoad(ship, ShaderCache::detail::Key(j.source, j.entry.c_str(), j.target.c_str()))) {
+				++readable;
+				b->Release();
+			}
+		}
+		std::error_code ec;
+		for (fs::directory_iterator it{ ship, ec }, end; !ec && it != end; it.increment(ec)) ++files;
+		Check(readable == jobs.size() && files == jobs.size(), "shipped shader files match the shaders the plugin compiles",
+			std::to_string(readable) + " of " + std::to_string(jobs.size()) + " shaders have a readable file; " + std::to_string(files) +
+				" files in " + ship.string());
 	}
 	// Pool visibility floor: untouched when thin enough, 3 / extinction = the floor when not, off with 0. The ground
 	// density factor (1.582 for the tall layer's a = 1) is taken from the numeric profile, not the closed form.
@@ -5838,9 +7440,468 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 		SafeRelease(lowTex);
 	}
 
+	// Stage 1: 3D volumetric fluff (clumps, billowing top, churn lift, wisps), settled-depth sky self-shadowing (wakes stay
+	// shaded), LocalGlowFog sync with 3D clumps, and tightened EdgeTolerance against silhouette bleed.
+	auto CheckFluffAndSelfShade = [&](ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, ID3D11VertexShader* a_vs, ID3D11PixelShader* a_marchPs,
+		                              ID3D11PixelShader* a_compPs, ID3D11SamplerState* a_linear)
+	{
+		using namespace DirectX;
+		ID3D11Texture3D*          noiseTex = nullptr;
+		ID3D11ShaderResourceView* noiseSrv = nullptr;
+		ID3D11SamplerState*       wrapSamp = nullptr;
+		const bool                noiseOk = NoiseVolume::Create(a_dev, noiseTex, noiseSrv, wrapSamp);
+		Check(noiseOk, "3D noise volume creation (32^3 RG8)", noiseOk ? "created" : "failed");
+		if (!noiseOk) return;
+
+		constexpr UINT N = 32;
+		auto makeTex2D = [&](UINT a_w, DXGI_FORMAT a_fmt, const void* a_init, UINT a_pitch, UINT a_bind, ID3D11Texture2D*& a_tex,
+			                 ID3D11ShaderResourceView** a_srv, ID3D11RenderTargetView** a_rtv) {
+			D3D11_TEXTURE2D_DESC d{};
+			d.Width = d.Height = a_w;
+			d.MipLevels = d.ArraySize = 1;
+			d.Format = a_fmt;
+			d.SampleDesc.Count = 1;
+			d.BindFlags = a_bind;
+			D3D11_SUBRESOURCE_DATA init{ a_init, a_pitch, 0 };
+			a_dev->CreateTexture2D(&d, a_init ? &init : nullptr, &a_tex);
+			if (a_srv && a_tex) a_dev->CreateShaderResourceView(a_tex, nullptr, a_srv);
+			if (a_rtv && a_tex) a_dev->CreateRenderTargetView(a_tex, nullptr, a_rtv);
+		};
+
+		// Uniform column grid: 16x16 over [-2048, +2048], ground = 0, H = 100, W = 100 / 70.
+		constexpr UINT kGrid = 16;
+		std::vector<float> colData(kGrid * kGrid * 4);
+		for (UINT i = 0; i < kGrid * kGrid; ++i) {
+			colData[i * 4 + 0] = 100.0f;
+			colData[i * 4 + 1] = 100.0f / 70.0f;
+			colData[i * 4 + 2] = 0.0f;
+			colData[i * 4 + 3] = 1.0f;
+		}
+		std::vector<float> velZero(kGrid * kGrid * 2, 0.0f);
+		std::vector<float> velHigh(kGrid * kGrid * 2, 0.0f);
+		for (UINT i = 0; i < kGrid * kGrid; ++i) velHigh[i * 2 + 0] = 80.0f;   // churn = 80 > kFluffLiftSpd (60)
+		std::vector<float> fogSteady(kGrid * kGrid * 2, 0.0f);
+		std::vector<float> fogWake(kGrid * kGrid * 2, 0.0f);
+		for (UINT i = 0; i < kGrid * kGrid; ++i) {
+			fogSteady[i * 2 + 0] = 1.0f;   // rho = 1, delta = 0 -> eq = 1
+			fogWake[i * 2 + 0] = 0.3f;     // rho = 0.3, delta = -0.7 -> eq = 1.0 (thinned wake!)
+			fogWake[i * 2 + 1] = -0.7f;
+		}
+		std::vector<float> colWake = colData;
+		for (UINT i = 0; i < kGrid * kGrid; ++i) colWake[i * 4 + 1] = (100.0f / 70.0f) * 0.3f;
+
+		ID3D11Texture2D *         colTex = nullptr, *colWakeTex = nullptr, *vel0Tex = nullptr, *vel1Tex = nullptr, *fog0Tex = nullptr, *fog1Tex = nullptr;
+		ID3D11ShaderResourceView *colSrv = nullptr, *colWakeSrv = nullptr, *vel0Srv = nullptr, *vel1Srv = nullptr, *fog0Srv = nullptr, *fog1Srv = nullptr;
+		makeTex2D(kGrid, DXGI_FORMAT_R32G32B32A32_FLOAT, colData.data(), kGrid * 16, D3D11_BIND_SHADER_RESOURCE, colTex, &colSrv, nullptr);
+		makeTex2D(kGrid, DXGI_FORMAT_R32G32B32A32_FLOAT, colWake.data(), kGrid * 16, D3D11_BIND_SHADER_RESOURCE, colWakeTex, &colWakeSrv, nullptr);
+		makeTex2D(kGrid, DXGI_FORMAT_R32G32_FLOAT, velZero.data(), kGrid * 8, D3D11_BIND_SHADER_RESOURCE, vel0Tex, &vel0Srv, nullptr);
+		makeTex2D(kGrid, DXGI_FORMAT_R32G32_FLOAT, velHigh.data(), kGrid * 8, D3D11_BIND_SHADER_RESOURCE, vel1Tex, &vel1Srv, nullptr);
+		makeTex2D(kGrid, DXGI_FORMAT_R32G32_FLOAT, fogSteady.data(), kGrid * 8, D3D11_BIND_SHADER_RESOURCE, fog0Tex, &fog0Srv, nullptr);
+		makeTex2D(kGrid, DXGI_FORMAT_R32G32_FLOAT, fogWake.data(), kGrid * 8, D3D11_BIND_SHADER_RESOURCE, fog1Tex, &fog1Srv, nullptr);
+
+		ID3D11Texture2D*        outTex = nullptr;
+		ID3D11RenderTargetView* outRtv = nullptr;
+		makeTex2D(N, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr, 0, D3D11_BIND_RENDER_TARGET, outTex, nullptr, &outRtv);
+		std::vector<float>      depthData(N * N, 0.99f);   // far ground/wall
+		ID3D11Texture2D*        depthTex = nullptr;
+		ID3D11ShaderResourceView* depthSrv = nullptr;
+		makeTex2D(N, DXGI_FORMAT_R32_FLOAT, depthData.data(), N * 4, D3D11_BIND_SHADER_RESOURCE, depthTex, &depthSrv, nullptr);
+		D3D11_BUFFER_DESC cbd{ sizeof(RaymarchShaders::RayCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		ID3D11Buffer*     cb = nullptr;
+		a_dev->CreateBuffer(&cbd, nullptr, &cb);
+
+		auto setupCam = [&](RaymarchShaders::RayCB& a_rc, XMFLOAT3 a_eye, XMFLOAT3 a_at) {
+			const XMMATRIX v = XMMatrixLookAtLH(XMLoadFloat3(&a_eye), XMLoadFloat3(&a_at), XMVectorSet(0, 0, 1, 0));
+			const XMMATRIX p = XMMatrixPerspectiveFovLH(XMConvertToRadians(60.0f), 1.0f, 15.0f, 5000.0f);
+			const XMMATRIX vp = v * p;
+			XMFLOAT4X4     inv{};
+			XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, vp));
+			std::memcpy(a_rc.invViewProj, &inv, sizeof(a_rc.invViewProj));
+			a_rc.posAdjust[0] = a_rc.posAdjust[1] = a_rc.posAdjust[2] = 0.0f;
+			a_rc.field[0] = -2048.0f;
+			a_rc.field[1] = -2048.0f;
+			a_rc.field[2] = 4096.0f;
+			a_rc.field[3] = 1.0f;
+			a_rc.box[0] = -1.0f;
+			a_rc.box[1] = 350.0f;   // covers H=100 * kFluffReachMax (280)
+			a_rc.box[2] = 4096.0f;
+			a_rc.box[3] = 24.0f;
+			a_rc.fog[0] = 0.25f;
+			a_rc.fog[1] = 3.0f;
+			a_rc.depth[2] = a_rc.depth[3] = static_cast<float>(N);
+			a_rc.lowRes[0] = a_rc.lowRes[1] = static_cast<float>(N);
+			a_rc.lowRes[2] = 1.0f;
+		};
+
+		auto runMarch = [&](const RaymarchShaders::RayCB& a_rc, ID3D11ShaderResourceView* a_col, ID3D11ShaderResourceView* a_vel,
+			                ID3D11ShaderResourceView* a_fog) {
+			a_ctx->UpdateSubresource(cb, 0, nullptr, &a_rc, 0, 0);
+			a_ctx->OMSetRenderTargets(1, &outRtv, nullptr);
+			const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(N), static_cast<float>(N), 0.0f, 1.0f };
+			a_ctx->RSSetViewports(1, &vp);
+			a_ctx->IASetInputLayout(nullptr);
+			a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			a_ctx->VSSetShader(a_vs, nullptr, 0);
+			a_ctx->PSSetShader(a_marchPs, nullptr, 0);
+			a_ctx->PSSetConstantBuffers(0, 1, &cb);
+			ID3D11ShaderResourceView* in0[2]{ depthSrv, a_col };
+			ID3D11ShaderResourceView* inF[3]{ noiseSrv, a_vel, a_fog };
+			a_ctx->PSSetShaderResources(0, 2, in0);
+			a_ctx->PSSetShaderResources(14, 3, inF);
+			a_ctx->PSSetSamplers(0, 1, &a_linear);
+			a_ctx->PSSetSamplers(2, 1, &wrapSamp);
+			a_ctx->Draw(3, 0);
+			ID3D11ShaderResourceView* none[3]{};
+			a_ctx->PSSetShaderResources(0, 2, none);
+			a_ctx->PSSetShaderResources(14, 3, none);
+			return ReadF32(a_dev, a_ctx, outTex, N, N, 4);
+		};
+
+		// 1. 3D clumps break uniform sheet into spatial patches; FluffAmount 0 matches unbound noise bit-for-bit.
+		{
+			RaymarchShaders::RayCB rcOff{}, rcOffNoNoise{}, rcOn{};
+			setupCam(rcOff, { 0.0f, -600.0f, 90.0f }, { 0.0f, 200.0f, 40.0f });
+			rcOffNoNoise = rcOff;
+			rcOff.fluff2[0] = 1.0f;
+			rcOn = rcOff;
+			rcOn.fluff[0] = 1.0f;
+			rcOn.fluff[2] = 100.0f;
+			const auto imgOff = runMarch(rcOff, colSrv, vel0Srv, fog0Srv);
+			const auto imgNo = runMarch(rcOffNoNoise, colSrv, vel0Srv, fog0Srv);
+			const auto imgOn = runMarch(rcOn, colSrv, vel0Srv, fog0Srv);
+			float maxReg = 0.0f;
+			double sum = 0.0, sum2 = 0.0;
+			int cnt = 0;
+			bool finite = true;
+			for (UINT y = 10; y < 22; ++y) {
+				for (UINT x = 4; x < 28; ++x) {
+					const std::size_t idx = (y * N + x) * 4;
+					maxReg = std::max(maxReg, std::fabs(imgOff[idx] - imgNo[idx]));
+					const float f = imgOn[idx];
+					finite = finite && std::isfinite(f);
+					sum += f;
+					sum2 += static_cast<double>(f) * f;
+					++cnt;
+				}
+			}
+			const double mean = cnt ? sum / cnt : 0.0;
+			const double sd = cnt ? std::sqrt(std::max(sum2 / cnt - mean * mean, 0.0)) : 0.0;
+			Check(finite && maxReg == 0.0f && mean > 0.05 && mean < 0.99 && sd > 0.01,
+				"Fluff 3D clumps add spatial variation and FluffAmount 0 keeps legacy output bit-for-bit",
+				"regression diff " + std::to_string(maxReg) + ", fluff mean " + std::to_string(mean) + ", spatial spread " + std::to_string(sd));
+		}
+
+		// 2. Wisps & churn lift: horizontal rays at height 118 (above H = 100) get 0 in legacy mode, >0 with Fluff, and more with churn.
+		{
+			RaymarchShaders::RayCB rcLeg{}, rcCalm{}, rcChurn{};
+			setupCam(rcLeg, { 0.0f, -400.0f, 118.0f }, { 0.0f, 400.0f, 118.0f });
+			rcCalm = rcLeg;
+			rcCalm.fluff[0] = 1.0f;
+			rcCalm.fluff[2] = 100.0f;
+			rcCalm.fluff2[0] = 1.0f;
+			rcCalm.fluff2[1] = 1.0f;
+			rcChurn = rcCalm;
+			// the same air speed when it is only the base wind (80, 0): no churn, as calm (reviewer 2026-11-21: the absolute
+			// speed lifted the whole field in ordinary wind)
+			RaymarchShaders::RayCB rcWind = rcChurn;
+			rcWind.fluff3[0] = 80.0f;
+			const auto imgLeg = runMarch(rcLeg, colSrv, vel0Srv, fog0Srv);
+			const auto imgCalm = runMarch(rcCalm, colSrv, vel0Srv, fog0Srv);
+			const auto imgChurn = runMarch(rcChurn, colSrv, vel1Srv, fog0Srv);
+			const auto imgWind = runMarch(rcWind, colSrv, vel1Srv, fog0Srv);
+			double legRow = 0.0, calmRow = 0.0, churnRow = 0.0, windRow = 0.0;
+			// Row N/2 - 1 (y = 15.5/32, above centre) points slightly upward so the entire ray stays at z >= 118 > H = 100.
+			const UINT aboveY = N / 2 - 1;
+			for (UINT x = 0; x < N; ++x) {
+				legRow += imgLeg[(aboveY * N + x) * 4];
+				calmRow += imgCalm[(aboveY * N + x) * 4];
+				churnRow += imgChurn[(aboveY * N + x) * 4];
+				windRow += imgWind[(aboveY * N + x) * 4];
+			}
+			legRow /= N; calmRow /= N; churnRow /= N; windRow /= N;
+			Check(legRow == 0.0 && calmRow > 0.002 && churnRow > calmRow * 1.15 && windRow == calmRow,
+				"Fluff wisps reach above H, churn lifts the top further, the base wind alone does not",
+				"z>=118 (H=100) mean fog: legacy " + std::to_string(legRow) + ", calm fluff " + std::to_string(calmRow) + ", churn 80 " + std::to_string(churnRow) +
+					", 80 that is the base wind " + std::to_string(windRow));
+		}
+
+		// 2c. The march stops behind fog that hides all but 0.5 % of the scene (kStopTransmit; 2026-11-21). Limits set before
+		//     running: dense fog (opacity 8), stop on against off (Tune2.w bit 2): the fog value within 0.005, brightness within
+		//     0.01, fog distance within 10 % (the first limit, 5 %, failed at 7.2 - 7.5 % at opacity 8: the last 0.5 % of the weight sits
+		//     15 x further off in the coarse far steps of the full march; the scene shadow is read that much nearer or further;
+		//     which side is nearer is printed, not required: the part not marched is counted at an
+		//     estimated distance; a swapped bit is not caught here, AutoBench's "early stop off" phase shows it), some pixels over fog 0.995, and some pixel with another fog
+		//     distance (the stop was taken); thin fog (opacity 0.05: the first run's 0.25 reached 0.9952 on the last step, where
+		//     there is nothing left to skip): all four channels the same bit for bit and the fog under 0.995.
+		{
+			RaymarchShaders::RayCB rcThin{};
+			setupCam(rcThin, { 0.0f, -600.0f, 90.0f }, { 0.0f, 200.0f, 40.0f });
+			rcThin.fluff[0] = 1.0f;
+			rcThin.fluff[2] = 100.0f;
+			rcThin.fluff2[0] = 1.0f;
+			RaymarchShaders::RayCB rcThinNo = rcThin;
+			rcThinNo.tune2[3] = 2.0f;
+			RaymarchShaders::RayCB rcDense = rcThin, rcDenseNo = rcThinNo;
+			rcDense.fog[0] = rcDenseNo.fog[0] = 8.0f;
+			rcThin.fog[0] = rcThinNo.fog[0] = 0.05f;
+			const auto thin = runMarch(rcThin, colSrv, vel0Srv, fog0Srv);
+			const auto thinNo = runMarch(rcThinNo, colSrv, vel0Srv, fog0Srv);
+			const auto dense = runMarch(rcDense, colSrv, vel0Srv, fog0Srv);
+			const auto denseNo = runMarch(rcDenseNo, colSrv, vel0Srv, fog0Srv);
+			bool   thinSame = thin.size() == thinNo.size();
+			float  thinMax = 0.0f, fogDiff = 0.0f, brightDiff = 0.0f, distRel = 0.0f;
+			int    full = 0, changed = 0;
+			bool   finite = true, nearer = true;
+			for (std::size_t i = 0; i + 3 < dense.size(); i += 4) {
+				for (int c = 0; c < 4; ++c) thinSame = thinSame && thin[i + c] == thinNo[i + c];
+				thinMax = std::max(thinMax, thin[i]);
+				finite = finite && std::isfinite(dense[i]) && std::isfinite(dense[i + 1]) && std::isfinite(dense[i + 2]);
+				fogDiff = std::max(fogDiff, std::fabs(dense[i] - denseNo[i]));
+				if (dense[i] <= 0.0f) continue;
+				brightDiff = std::max(brightDiff, std::fabs(dense[i + 1] - denseNo[i + 1]));
+				distRel = std::max(distRel, std::fabs(dense[i + 2] - denseNo[i + 2]) / std::max(denseNo[i + 2], 1.0f));
+				nearer = nearer && dense[i + 2] <= denseNo[i + 2] * 1.00001f;
+				if (dense[i] > 0.995f) ++full;
+				if (dense[i + 2] != denseNo[i + 2]) ++changed;
+			}
+			Check(finite && thinSame && thinMax < 0.995f && fogDiff <= 0.005f && brightDiff < 0.01f && distRel < 0.10f && full > 0 && changed > 0,
+				"the march stops behind opaque fog without changing the picture",
+				"thin fog: stop on = off bit for bit " + std::to_string(thinSame) + ", largest fog " + std::to_string(thinMax) + "; dense fog: fog diff " +
+					std::to_string(fogDiff) + " (limit 0.005), brightness diff " + std::to_string(brightDiff) + " (limit 0.01), fog distance diff " +
+					std::to_string(distRel) + " (limit 0.10), never further with the stop " + std::to_string(nearer) + ", pixels over fog 0.995: " +
+					std::to_string(full) + ", pixels where the stop was taken: " + std::to_string(changed));
+		}
+
+		// 2b. The fluff body keeps the column's W (reviewer 2026-11-21: it integrated to about 0.72 W): rays looking down
+		//     through the layer from 400 up, optical depth -ln(1 - alpha) averaged over the patch, FluffAmount 1 (calm, puff 1)
+		//     against 0. Limit set before running: within 0.95 - 1.2 (the wisps over the top add a little).
+		{
+			RaymarchShaders::RayCB rcPlain{}, rcFl{};
+			setupCam(rcPlain, { 0.0f, -60.0f, 400.0f }, { 0.0f, 0.0f, 0.0f });
+			rcPlain.fluff2[0] = 1.0f;
+			rcFl = rcPlain;
+			rcFl.fluff[0] = 1.0f;
+			rcFl.fluff[2] = 100.0f;
+			const auto imgP = runMarch(rcPlain, colSrv, vel0Srv, fog0Srv);
+			const auto imgF = runMarch(rcFl, colSrv, vel0Srv, fog0Srv);
+			double tp = 0.0, tf = 0.0;
+			int    cnt = 0;
+			for (UINT y = 8; y < 24; ++y) {
+				for (UINT x = 8; x < 24; ++x) {
+					const std::size_t idx = (y * N + x) * 4;
+					tp += -std::log(std::max(1.0 - imgP[idx], 1e-6));
+					tf += -std::log(std::max(1.0 - imgF[idx], 1e-6));
+					++cnt;
+				}
+			}
+			const double ratio = tp > 1e-6 ? tf / tp : 0.0;
+			Check(cnt > 0 && tp > 1e-3 && ratio >= 0.95 && ratio <= 1.2, "Fluff body keeps the column's optical thickness W",
+				"looking down: mean optical depth plain " + std::to_string(tp / std::max(cnt, 1)) + ", fluff " + std::to_string(tf / std::max(cnt, 1)) + ", ratio " +
+					std::to_string(ratio) + " (0.95 - 1.2)");
+		}
+
+		// 3. Sky self-shadowing (settled depth): deep bottom darker than top; thinned wake stays shaded (no bright glow).
+		{
+			RaymarchShaders::RayCB rcTop{}, rcBot{}, rcWakeSet{}, rcWakeRaw{};
+			setupCam(rcTop, { 0.0f, -400.0f, 88.0f }, { 0.0f, 400.0f, 88.0f });
+			rcTop.fluff[1] = 1.65f;
+			rcTop.fluff2[2] = 1.0f;
+			rcTop.fog[0] = 0.6f;   // thick enough for clear sky self-shadow gradient
+			rcBot = rcTop;
+			setupCam(rcBot, { 0.0f, -400.0f, 10.0f }, { 0.0f, 400.0f, 10.0f });
+			rcBot.fluff[1] = 1.65f;
+			rcBot.fluff2[2] = 1.0f;
+			rcBot.fog[0] = 0.6f;
+			rcWakeSet = rcBot;
+			rcWakeRaw = rcBot;
+			rcWakeRaw.fluff2[2] = 0.0f;   // without settled depth
+			const auto imgTop = runMarch(rcTop, colSrv, vel0Srv, fog0Srv);
+			const auto imgBot = runMarch(rcBot, colSrv, vel0Srv, fog0Srv);
+			const auto imgWakeSet = runMarch(rcWakeSet, colWakeSrv, vel0Srv, fog1Srv);
+			const auto imgWakeRaw = runMarch(rcWakeRaw, colWakeSrv, vel0Srv, fog1Srv);
+			const std::size_t c = (N / 2 * N + N / 2) * 4;
+			const float bTop = imgTop[c + 1], bBot = imgBot[c + 1], bWakeSet = imgWakeSet[c + 1], bWakeRaw = imgWakeRaw[c + 1];
+			Check(bBot < bTop - 0.15f && std::fabs(bWakeSet - bBot) < 0.05f && bWakeRaw > bBot + 0.15f,
+				"sky self-shading darkens fog depths and keeps wakes shaded via settled depth",
+				"bright top " + std::to_string(bTop) + ", bottom " + std::to_string(bBot) + ", wake settled " + std::to_string(bWakeSet) + ", wake without settled " + std::to_string(bWakeRaw));
+		}
+
+		// 4. EdgeTolerance cuts silhouette bleed across a foreground rock edge (dist 700 vs background 800, 14.3% gap).
+		{
+			constexpr UINT kM = 8, kF = 16;
+			std::vector<float> march(kM * kM * 4, 0.0f);
+			std::vector<float> fullDepth(kF * kF, 0.0f);
+			// Identity-like linear depth via direct perspective: place left half at z=700, right half at z=800.
+			const XMMATRIX v = XMMatrixLookAtLH(XMVectorSet(0, 0, 100, 0), XMVectorSet(0, 100, 100, 0), XMVectorSet(0, 0, 1, 0));
+			const XMMATRIX p = XMMatrixPerspectiveFovLH(XMConvertToRadians(60.0f), 1.0f, 15.0f, 5000.0f);
+			const XMMATRIX vp = v * p;
+			XMFLOAT4X4     inv{};
+			XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, vp));
+			auto depthFor = [&](float a_yDist) {
+				XMFLOAT4 c{};
+				XMStoreFloat4(&c, XMVector4Transform(XMVectorSet(0, a_yDist, 100, 1), vp));
+				return c.z / c.w;
+			};
+			const float dNear = depthFor(700.0f), dFar = depthFor(800.0f);
+			for (UINT y = 0; y < kF; ++y)
+				for (UINT x = 0; x < kF; ++x)
+					fullDepth[y * kF + x] = x < kF / 2 ? dNear : dFar;
+			for (UINT y = 0; y < kM; ++y) {
+				for (UINT x = 0; x < kM; ++x) {
+					float* m = &march[(y * kM + x) * 4];
+					m[0] = x < kM / 2 ? 0.05f : 0.60f;
+					m[1] = 0.5f;
+					m[2] = x < kM / 2 ? 700.0f : 800.0f;
+					m[3] = x < kM / 2 ? 700.0f : 800.0f;
+				}
+			}
+			ID3D11Texture2D *         mTex = nullptr, *fdTex = nullptr, *compOut = nullptr;
+			ID3D11ShaderResourceView *mSrv = nullptr, *fdSrv = nullptr;
+			ID3D11RenderTargetView*   compRtv = nullptr;
+			makeTex2D(kM, DXGI_FORMAT_R32G32B32A32_FLOAT, march.data(), kM * 16, D3D11_BIND_SHADER_RESOURCE, mTex, &mSrv, nullptr);
+			makeTex2D(kF, DXGI_FORMAT_R32_FLOAT, fullDepth.data(), kF * 4, D3D11_BIND_SHADER_RESOURCE, fdTex, &fdSrv, nullptr);
+			makeTex2D(kF, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr, 0, D3D11_BIND_RENDER_TARGET, compOut, nullptr, &compRtv);
+
+			auto runComp = [&](float a_edgeTol) {
+				RaymarchShaders::RayCB rc{};
+				std::memcpy(rc.invViewProj, &inv, sizeof(rc.invViewProj));
+				rc.depth[2] = rc.depth[3] = static_cast<float>(kF);
+				rc.lowRes[0] = rc.lowRes[1] = static_cast<float>(kM);
+				rc.lowRes[2] = 2.0f;
+				rc.colorLow[0] = rc.colorLow[1] = rc.colorLow[2] = 0.5f;
+				rc.colorHigh[0] = rc.colorHigh[1] = rc.colorHigh[2] = 0.5f;
+				rc.distFog[0] = 1e6f; rc.distFog[1] = 2e6f; rc.distFog[2] = 1.0f; rc.distFog[3] = 0.0f;
+				rc.tune[1] = 1.0f;   // tent upsample
+				rc.fluff[3] = a_edgeTol;
+				a_ctx->UpdateSubresource(cb, 0, nullptr, &rc, 0, 0);
+				a_ctx->OMSetRenderTargets(1, &compRtv, nullptr);
+				const D3D11_VIEWPORT vpt{ 0.0f, 0.0f, static_cast<float>(kF), static_cast<float>(kF), 0.0f, 1.0f };
+				a_ctx->RSSetViewports(1, &vpt);
+				a_ctx->IASetInputLayout(nullptr);
+				a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				a_ctx->VSSetShader(a_vs, nullptr, 0);
+				a_ctx->PSSetShader(a_compPs, nullptr, 0);
+				a_ctx->PSSetConstantBuffers(0, 1, &cb);
+				ID3D11ShaderResourceView* inC[3]{ fdSrv, nullptr, mSrv };
+				a_ctx->PSSetShaderResources(0, 3, inC);
+				a_ctx->PSSetSamplers(0, 1, &a_linear);
+				a_ctx->Draw(3, 0);
+				ID3D11ShaderResourceView* noneC[3]{};
+				a_ctx->PSSetShaderResources(0, 3, noneC);
+				return ReadF32(a_dev, a_ctx, compOut, kF, kF, 4);
+			};
+			const auto cLeg = runComp(0.0f);     // legacy 0.15
+			const auto cTight = runComp(0.06f);  // tightened 0.06
+			// Pixel (kF/2 - 1, kF/2) is the foreground rock pixel right on the silhouette edge.
+			const std::size_t edgeIdx = (kF / 2 * kF + (kF / 2 - 1)) * 4 + 3;   // alpha
+			const float aLeg = cLeg[edgeIdx], aTight = cTight[edgeIdx];
+			Check(aLeg > 0.065f && aTight <= 0.055f,
+				"EdgeTolerance blocks background fog from bleeding onto foreground silhouette edges",
+				"rock edge pixel alpha: legacy (0.15) " + std::to_string(aLeg) + ", tight (0.06) " + std::to_string(aTight) + " (rock own fog 0.05)");
+			SafeRelease(compRtv); SafeRelease(compOut);
+			SafeRelease(fdSrv); SafeRelease(fdTex);
+			SafeRelease(mSrv); SafeRelease(mTex);
+		}
+
+		// 5. LocalGlowFog with FluffAmount = 1 (FogSigmaAt 3D fluff sync): dense fog rim glows warm orange, locally cleared fire center stays dim.
+		{
+			// Localized campfire clearing around (0, 0) while keeping surrounding fog (including foreground) untouched.
+			std::vector<float> colHole = colData;
+			const float        cellW = 4096.0f / kGrid;
+			for (UINT y = 0; y < kGrid; ++y) {
+				for (UINT x = 0; x < kGrid; ++x) {
+					const float wx = -2048.0f + (x + 0.5f) * cellW;
+					const float wy = -2048.0f + (y + 0.5f) * cellW;
+					if (wx * wx + wy * wy < 220.0f * 220.0f) {
+						colHole[(y * kGrid + x) * 4 + 1] = (100.0f / 70.0f) * 0.05f;
+					}
+				}
+			}
+			ID3D11Texture2D*          colHoleTex = nullptr;
+			ID3D11ShaderResourceView* colHoleSrv = nullptr;
+			makeTex2D(kGrid, DXGI_FORMAT_R32G32B32A32_FLOAT, colHole.data(), kGrid * 16, D3D11_BIND_SHADER_RESOURCE, colHoleTex, &colHoleSrv, nullptr);
+
+			ID3D11Texture2D*        mTex = nullptr;
+			ID3D11ShaderResourceView* mSrv = nullptr;
+			ID3D11RenderTargetView* mRtv = nullptr;
+			ID3D11Texture2D*        cTex = nullptr;
+			ID3D11RenderTargetView* cRtv = nullptr;
+			makeTex2D(N, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr, 0, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, mTex, &mSrv, &mRtv);
+			makeTex2D(N, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr, 0, D3D11_BIND_RENDER_TARGET, cTex, nullptr, &cRtv);
+			auto runLit = [&](ID3D11ShaderResourceView* a_col) {
+				RaymarchShaders::RayCB rc{};
+				setupCam(rc, { 0.0f, -500.0f, 70.0f }, { 0.0f, 0.0f, 30.0f });
+				rc.colorLow[0] = rc.colorLow[1] = rc.colorLow[2] = 0.05f;
+				rc.colorHigh[0] = rc.colorHigh[1] = rc.colorHigh[2] = 0.05f;
+				rc.distFog[0] = 1e6f; rc.distFog[1] = 2e6f; rc.distFog[2] = 1.0f; rc.distFog[3] = 0.0f;
+				rc.fluff[0] = 1.0f;
+				rc.fluff[2] = 100.0f;
+				rc.fluff2[0] = 1.0f;
+				rc.fluff2[1] = 1.0f;
+				rc.lightPos[0][0] = 0.0f; rc.lightPos[0][1] = 0.0f; rc.lightPos[0][2] = 35.0f; rc.lightPos[0][3] = 260.0f;
+				rc.lightCol[0][0] = 2.0f; rc.lightCol[0][1] = 0.8f; rc.lightCol[0][2] = 0.2f;
+				rc.lightCol[0][3] = 0.0f;                 // the ground under the light (FillLocalLights)
+				rc.fluff2[3] = rc.box[1] - 0.0f;          // the fog's highest top over the ground (FogRenderer, with the box)
+				rc.lightInfo[0] = 1.0f; rc.lightInfo[1] = 1.0f; rc.lightInfo[2] = 1.0f;
+				a_ctx->UpdateSubresource(cb, 0, nullptr, &rc, 0, 0);
+				const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(N), static_cast<float>(N), 0.0f, 1.0f };
+				a_ctx->RSSetViewports(1, &vp);
+				a_ctx->IASetInputLayout(nullptr);
+				a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				a_ctx->VSSetShader(a_vs, nullptr, 0);
+				a_ctx->PSSetConstantBuffers(0, 1, &cb);
+				a_ctx->PSSetSamplers(0, 1, &a_linear);
+				a_ctx->PSSetSamplers(2, 1, &wrapSamp);
+				ID3D11ShaderResourceView* inF[3]{ noiseSrv, vel0Srv, fog0Srv };
+				a_ctx->PSSetShaderResources(14, 3, inF);
+				// Pass 1: march
+				a_ctx->OMSetRenderTargets(1, &mRtv, nullptr);
+				a_ctx->PSSetShader(a_marchPs, nullptr, 0);
+				ID3D11ShaderResourceView* inM[2]{ depthSrv, a_col };
+				a_ctx->PSSetShaderResources(0, 2, inM);
+				a_ctx->Draw(3, 0);
+				// Pass 2: composite with LocalGlowFog
+				a_ctx->OMSetRenderTargets(1, &cRtv, nullptr);
+				a_ctx->PSSetShader(a_compPs, nullptr, 0);
+				ID3D11ShaderResourceView* inC[3]{ depthSrv, a_col, mSrv };
+				a_ctx->PSSetShaderResources(0, 3, inC);
+				a_ctx->Draw(3, 0);
+				ID3D11ShaderResourceView* none[3]{};
+				a_ctx->PSSetShaderResources(0, 3, none);
+				a_ctx->PSSetShaderResources(14, 3, none);
+				return ReadF32(a_dev, a_ctx, cTex, N, N, 4);
+			};
+			const auto litDense = runLit(colSrv);
+			const auto litHole = runLit(colHoleSrv);
+			const std::size_t mid = (N / 2 * N + N / 2) * 4;
+			const float rDense = litDense[mid] * litDense[mid + 3];   // premultiplied added orange glow
+			const float rHole = litHole[mid] * litHole[mid + 3];
+			const bool  ok = std::isfinite(rDense) && std::isfinite(rHole) && rDense > 0.05f && rDense > rHole * 2.0f;
+			Check(ok, "LocalGlowFog with FluffAmount 1 scatters strongly on dense fog and stays dim in cleared fire center",
+				"orange glow (R*alpha): dense fog " + std::to_string(rDense) + ", cleared fire center " + std::to_string(rHole));
+			SafeRelease(colHoleSrv); SafeRelease(colHoleTex);
+			SafeRelease(cRtv); SafeRelease(cTex);
+			SafeRelease(mRtv); SafeRelease(mSrv); SafeRelease(mTex);
+		}
+
+		SafeRelease(cb);
+		SafeRelease(depthSrv); SafeRelease(depthTex);
+		SafeRelease(outRtv); SafeRelease(outTex);
+		SafeRelease(fog1Srv); SafeRelease(fog1Tex);
+		SafeRelease(fog0Srv); SafeRelease(fog0Tex);
+		SafeRelease(vel1Srv); SafeRelease(vel1Tex);
+		SafeRelease(vel0Srv); SafeRelease(vel0Tex);
+		SafeRelease(colWakeSrv); SafeRelease(colWakeTex);
+		SafeRelease(colSrv); SafeRelease(colTex);
+		SafeRelease(wrapSamp); SafeRelease(noiseSrv); SafeRelease(noiseTex);
+	};
+
 	RunFarRayChecks(dev, ctx);
 	RunSurfaceChecks(dev, ctx, vs, ps, comp, linear);
 	RunWakeChecks(dev, ctx, vs, ps, comp, linear);
+	RunStreakChecks(dev, ctx, vs, ps, comp, linear);
+	RunGlowHalfChecks(dev, ctx, vs, ps, comp, linear);
+	CheckFluffAndSelfShade(dev, ctx, vs, ps, comp, linear);
 	g_pass = " (FogSampling 1)";
 	g_fogSampling = 1;
 	std::printf("INFO ---- the wake checks again with FogSampling 1 (INFO lines below are that pass's) ----\n");

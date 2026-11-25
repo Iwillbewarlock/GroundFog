@@ -96,15 +96,14 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 
 	D3D11_BUFFER_DESC cbDesc{ sizeof(WindShaders::SimCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
 	D3D11_BUFFER_DESC iterDesc{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-	D3D11_BUFFER_DESC placeDesc{ 96, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };   // PlaceCB: PlaceP, SteamP, PlaceG, LookP, CoarseG, CoarseP
-	D3D11_SAMPLER_DESC sd{};
-	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-	sd.MaxLOD = D3D11_FLOAT32_MAX;
+	D3D11_BUFFER_DESC placeDesc{ 112, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };   // PlaceCB: PlaceP, SteamP, PlaceG, LookP, CoarseG, CoarseP, FluffP
+	D3D11_BUFFER_DESC streakDesc{ sizeof(WindShaders::StreakCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+	const WindShaders::StreakCB noStreaks{};   // count 0 until SetStreaks
+	const D3D11_SUBRESOURCE_DATA streakInit{ &noStreaks, 0, 0 };
 	bool ok = SUCCEEDED(a_device->CreateBuffer(&cbDesc, nullptr, &_cb)) &&
 	          SUCCEEDED(a_device->CreateBuffer(&iterDesc, nullptr, &_iter)) &&
 	          SUCCEEDED(a_device->CreateBuffer(&placeDesc, nullptr, &_place)) &&
-	          SUCCEEDED(a_device->CreateSamplerState(&sd, &_linear));
+	          SUCCEEDED(a_device->CreateBuffer(&streakDesc, &streakInit, &_streak));
 	for (int i = 0; ok && i < 2; ++i) {
 		ok = CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _vel[i]) &&
 		     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _fog[i]) &&  // rho, delta; fp16 rounds away slow recovery
@@ -131,7 +130,7 @@ void WindSim::Release()
 	SafeRelease(_cb);
 	SafeRelease(_iter);
 	SafeRelease(_place);
-	SafeRelease(_linear);
+	SafeRelease(_streak);
 	for (auto& t : _vel) ReleaseTarget(t);
 	for (auto& t : _fog) ReleaseTarget(t);
 	for (auto& t : _pressure) ReleaseTarget(t);
@@ -197,17 +196,26 @@ void WindSim::BuildColumns(ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView*
 	a_ctx->CSSetShaderResources(6, 1, &a_heights);
 	a_placeParams[3] = a_place ? 1.0f : 0.0f;
 	if (!a_coarse) a_coarseGrid[2] = 0.0f;   // no texture: no coarse pools
-	const std::array<float, 24> placeCb{ a_placeParams[0], a_placeParams[1], a_placeParams[2], a_placeParams[3], a_steamParams[0], a_steamParams[1],
+	const std::array<float, 28> placeCb{ a_placeParams[0], a_placeParams[1], a_placeParams[2], a_placeParams[3], a_steamParams[0], a_steamParams[1],
 		a_steamParams[2], a_steamParams[3], a_placeGrid[0], a_placeGrid[1], a_placeGrid[2], a_placeGrid[3], a_look[0], a_look[1], a_look[2], a_look[3],
-		a_coarseGrid[0], a_coarseGrid[1], a_coarseGrid[2], a_coarseGrid[3], a_coarseParams[0], a_coarseParams[1], a_coarseParams[2], a_coarseParams[3] };
+		a_coarseGrid[0], a_coarseGrid[1], a_coarseGrid[2], a_coarseGrid[3], a_coarseParams[0], a_coarseParams[1], a_coarseParams[2], a_coarseParams[3],
+		_bankDensity, 0.0f, 0.0f, 0.0f };
 	a_ctx->UpdateSubresource(_place, 0, nullptr, placeCb.data(), 0, 0);
 	a_ctx->CSSetConstantBuffers(2, 1, &_place);
+	a_ctx->CSSetConstantBuffers(3, 1, &_streak);   // ComputeGuard restores b3 (kCbSlots 4)
 	a_ctx->CSSetShaderResources(8, 1, &a_place);
 	a_ctx->CSSetShaderResources(9, 1, &a_coarse);
 	a_ctx->CSSetUnorderedAccessViews(4, 1, &_column.uav, nullptr);
 	a_ctx->CSSetUnorderedAccessViews(5, 1, &_upper.uav, nullptr);
 	a_ctx->CSSetUnorderedAccessViews(6, 1, &_relief.uav, nullptr);   // Run's Unbind clears u0..u6 (ComputeGuard::kUavSlots)
 	Run(a_ctx, kColumn);
+}
+
+void WindSim::SetStreaks(ID3D11DeviceContext* a_ctx, const WindShaders::StreakCB& a_rows)
+{
+	if (_ready && _streak) {
+		a_ctx->UpdateSubresource(_streak, 0, nullptr, &a_rows, 0, 0);
+	}
 }
 
 void WindSim::ShiftOne(ID3D11DeviceContext* a_ctx, Target (&a_pair)[2], int& a_cur, std::array<float, 4> a_fill)
@@ -254,7 +262,6 @@ void WindSim::Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, I
 	a_ctx->UpdateSubresource(_cb, 0, nullptr, &_lastCb, 0, 0);
 	a_ctx->CSSetConstantBuffers(0, 1, &_cb);
 	a_ctx->CSSetConstantBuffers(1, 1, &_iter);
-	a_ctx->CSSetSamplers(0, 1, &_linear);
 
 	auto srv = [&](UINT a_slot, ID3D11ShaderResourceView* a_view) { a_ctx->CSSetShaderResources(a_slot, 1, &a_view); };
 	auto uav = [&](UINT a_slot, ID3D11UnorderedAccessView* a_view) { a_ctx->CSSetUnorderedAccessViews(a_slot, 1, &a_view, nullptr); };

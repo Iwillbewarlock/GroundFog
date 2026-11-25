@@ -52,6 +52,9 @@ void GpuTimer::Collect(ID3D11DeviceContext* a_ctx, Slot& a_slot)
 		return;
 	}
 	const double ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
+	if (_sink && a_slot.tag != 0xFFFFFFFFu) {   // 0xFFFFFFFF = not part of a measurement (AutoBench idle or settling)
+		_sink->push_back({ a_slot.tag, ms });
+	}
 	++_samples;
 	_totalMs += ms;
 	if (ms > _maxMs) {
@@ -60,7 +63,7 @@ void GpuTimer::Collect(ID3D11DeviceContext* a_ctx, Slot& a_slot)
 	}
 }
 
-void GpuTimer::Begin(ID3D11DeviceContext* a_ctx)
+void GpuTimer::Begin(ID3D11DeviceContext* a_ctx, std::uint32_t a_tag)
 {
 	if (!_ready) {
 		return;
@@ -69,6 +72,7 @@ void GpuTimer::Begin(ID3D11DeviceContext* a_ctx)
 	auto& slot = _slots[_current];
 	Collect(a_ctx, slot);
 	slot.pending = false;
+	slot.tag = a_tag;
 	a_ctx->Begin(slot.disjoint);
 	a_ctx->End(slot.begin);
 }

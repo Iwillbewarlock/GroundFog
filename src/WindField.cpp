@@ -4,6 +4,7 @@
 
 #include "GridMath.h"
 #include "Settings.h"
+#include "StreakTracker.h"
 #include "Terrain.h"
 #include "WindRules.h"
 #include "WindSim.h"
@@ -24,8 +25,12 @@ namespace WindField
 		{
 			kProjectile,
 			kExplosion,
-			kShout
+			kShout,
+			kArrow   // an arrow or bolt landing: a shallow hole with no push (Settings::projectileTrails)
 		};
+		// An arrow's landing hole: this share of BlastDepth and no push, so it reads smaller than a spell's hit (reviewer
+		// 2026-11-19: the same depth and push made it a spell hit).
+		inline constexpr float kArrowHitDepth = 0.4f;
 
 		struct Impact
 		{
@@ -49,7 +54,6 @@ namespace WindField
 		};
 
 		constexpr std::size_t kMaxQueued = 64;
-		constexpr float       kUnitsPerMetre = 70.0f;
 		constexpr std::size_t kMaxFireExplosions = 64;
 		constexpr std::size_t kMaxBodyLogs = 12;
 
@@ -71,6 +75,7 @@ namespace WindField
 		float               g_gustY{ 0.0f };
 		float               g_driftSpeed{ 0.0f };
 		Clock::time_point   g_last{};
+		float g_churnBase[3]{};   // base wind x, y and the gust allowance (units/s), for RaymarchShaders FluffChurn
 		std::unordered_map<RE::FormID, ActorTrack> g_tracks;
 		std::atomic<bool>   g_resetRequested{ true };  // set from the message thread, acted on in Update
 		float               g_simTime{ 0.0f };          // seconds the field has run (stops while paused)
@@ -292,6 +297,17 @@ namespace WindField
 			return effect && effect->baseEffect && effect->baseEffect->data.resistVariable == RE::ActorValue::kResistFire;
 		}
 
+		// Frost: as IsFire, with frost resistance (Frostbite, Ice Spike, Ice Storm, frost breath). Before 2026-11-23 a
+		// frost spell thinned the fog like any other spell that is not fire.
+		bool IsFrost(const RE::MagicItem* a_spell)
+		{
+			if (!a_spell) {
+				return false;
+			}
+			const auto* effect = a_spell->GetCostliestEffectItem();
+			return effect && effect->baseEffect && effect->baseEffect->data.resistVariable == RE::ActorValue::kResistFrost;
+		}
+
 		// An explosion does not say which spell made it. Two ways it is known to be fire: its own form carries a fire
 		// enchantment, or a fire spell's projectile carrying that explosion form has hit something (the hit comes
 		// before the explosion it sets off, so the form is known from the first one on). Not covered: explosions
@@ -322,6 +338,13 @@ namespace WindField
 			return std::find(g_fireExplosions.begin(), g_fireExplosions.end(), form->GetFormID()) != g_fireExplosions.end();
 		}
 
+		bool IsArrowShot(RE::Projectile* a_projectile)
+		{
+			const auto* base = a_projectile->GetBaseObject();
+			const auto* form = base ? base->As<RE::BGSProjectile>() : nullptr;
+			return form && form->IsArrow();
+		}
+
 		// Projectile::OnHit-style virtual (index 0xBD on the projectile vtables, signature as used by DTD's
 		// MagicImpacts.cpp; DTD is GPL, only the facts are taken).
 		template <class T>
@@ -330,7 +353,12 @@ namespace WindField
 			static void thunk(RE::Projectile* a_projectile, RE::TESObjectREFR* a_target, const RE::NiPoint3& a_position,
 				const RE::NiPoint3& a_velocity, RE::hkpCollidable* a_collidable, std::int32_t a_arg6, std::uint32_t a_arg7)
 			{
-				if (a_projectile && a_projectile->GetProjectileRuntimeData().spell) {
+				if (a_projectile && !a_projectile->GetProjectileRuntimeData().spell && !a_projectile->GetProjectileRuntimeData().explosion &&
+					Settings::projectileTrails > 0.0f && IsArrowShot(a_projectile)) {
+					// An arrow or bolt: a small hole where it lands (its flight is a groove, FillStreaks). One with an explosion
+					// (exploding bolts) is left to ExplosionInit, as spells are.
+					Queue(Kind::kArrow, a_position, a_velocity, Settings::projectileArrowRadius * 1.5f, false);
+				} else if (a_projectile && a_projectile->GetProjectileRuntimeData().spell) {
 					const auto& data = a_projectile->GetProjectileRuntimeData();
 					const bool  fire = IsFire(data.spell);
 					if (!data.explosion) {
@@ -714,6 +742,9 @@ namespace WindField
 				}
 				impact.simTime = g_simTime;
 				impact.lastHit = g_simTime;
+				if (impact.kind == Kind::kArrow) {
+					++g_stats.arrowHits;   // counted here, on the render thread (the hook runs on game threads)
+				}
 				// A flame or beam touching the ground reports every frame: keep the nearby impact going instead of
 				// starting a new pulse each frame (a pulse starts at rate 0, so restarting it would never push).
 				// While the hits keep coming the impact is held at the pulse's peak, T / 2; when they stop it runs out.
@@ -754,7 +785,9 @@ namespace WindField
 				                   WindRules::Sustained(impact.heldSince >= 0.0f ? g_simTime - impact.heldSince : -1.0f);
 				const WindRules::Blast blast{ impact.position.x, impact.position.y, impact.direction.x, impact.direction.y, impact.radius, impact.fire,
 					impact.kind == Kind::kShout };
-				WindRules::SetBlast(a_cb, count, blast, rate, Settings::blastDepth, Settings::blastPush, Settings::fireEvaporate);
+				const bool arrow = impact.kind == Kind::kArrow;
+				WindRules::SetBlast(a_cb, count, blast, rate, Settings::blastDepth * (arrow ? kArrowHitDepth : 1.0f), arrow ? 0.0f : Settings::blastPush,
+					Settings::fireEvaporate);
 				++count;
 			}
 			// Fires, burning hazards and held torches take the slots the impacts leave, nearest first: a steady fire hit at
@@ -800,6 +833,234 @@ namespace WindField
 			a_cb.counts[1] = static_cast<float>(count);
 			g_stats.lastBlasts = static_cast<std::uint32_t>(count);
 		}
+
+		// Projectile grooves (StreakTracker.h; DESIGN-projectile-trails.md design v2): the arrows, bolts and spell projectiles
+		// flying inside the field this frame, and held spells (flames, frost spray, lightning) as their reach. Barriers are
+		// left out. Render thread, unpaused frames only (the field's clock and the projectiles both stop while paused).
+		Streaks::Tracker g_streaks;
+		static_assert(Streaks::kMaxRows == WindShaders::kMaxStreaks, "the tracker's row budget is the shader's row count (MAX_STREAKS too)");
+
+		// Projectile air push (after roxorvic's fog-v3 AirSources.cpp, projectiles in flight: GPL-3.0, used with permission):
+		// each projectile near the fog pushes the air along its move this frame, a capsule from where it was last frame to
+		// where it is, at 30 % of its speed capped at 400 units/s (PROJECTILE_PUSH, MAX_PROJECTILE_PUSH); arrows narrow
+		// (radius 12) with no sideways shove, spells wide (50) parting the air to their sides and thinning the fog on their
+		// path (SPELL_SHOVE, SPELL_CUT; here a divergence and an evaporation rate). A held spell (flames, frost, lightning)
+		// is its reach, still, shoving and thinning. x [Wind] ProjectilePush (0 = off). The nearest to the field's centre
+		// first, kMaxPushers at most.
+		struct PushPrev
+		{
+			float x, y;
+			Clock::time_point real;   // when it was seen (the speed is measured in real time: the field's clock is clamped)
+			float             fieldT; // the field time then
+		};
+		std::unordered_map<std::uint64_t, PushPrev> g_pushPrev;   // render thread only
+		constexpr float kPushShare = 0.3f;        // roxorvic PROJECTILE_PUSH
+		constexpr float kPushMax = 400.0f;        // roxorvic MAX_PROJECTILE_PUSH (units/s)
+		constexpr float kPushArrowRadius = 12.0f; // roxorvic ARROW_RADIUS x 2
+		constexpr float kPushSpellRadius = 50.0f; // roxorvic WAKE_RADIUS
+		constexpr float kPushShove = 9.0f;        // 1/s: peak divergence across a spell's path; the side speed peaks at s0 r e^-0.5 / sqrt 2 = 21 s0 at r 50,
+		                                          // so 9 gives roxorvic's SPELL_SHOVE 200 units/s (3 parted only 8 %: offline check 2026-11-21)
+		constexpr float kPushThin = 4.0f;         // 1/s: a spell's evaporation on its path (about a third gone in a 0.1 s pass)
+		constexpr float kPushMaxJump = 5000.0f;   // units: a longer move since the last sighting is a teleport or a new projectile
+		constexpr float kPushLanded = 50.0f;      // units/s: slower than this a projectile has landed (roxorvic LANDED_SPEED): no push
+		constexpr float kPushMaxGap = 0.25f;      // s of real time: a longer gap between sightings (a pause, a menu) starts it over
+
+		void FillPushers(WindShaders::SimCB& a_cb, const std::vector<Streaks::Observation>& a_obs)
+		{
+			a_cb.pushHead[0] = 0.0f;
+			a_cb.pushHead[1] = Settings::actorFollow;
+			const float strength = Settings::projectilePush;
+			const auto  now = Clock::now();
+			const float frameDt = std::max(a_cb.shift[2], 1e-4f);   // the frame's field time, over which each capsule is held
+			struct Cand
+			{
+				float d2;
+				float row[3][4];
+			};
+			static std::vector<Cand>          cands;
+			static std::vector<std::uint64_t> seen;   // a projectile can sit in two of the manager's arrays: once a frame (Codex)
+			cands.clear();
+			seen.clear();
+			const float cx = g_player.x, cy = g_player.y;
+			for (const auto& o : a_obs) {
+				if (std::find(seen.begin(), seen.end(), o.id) != seen.end()) continue;
+				seen.push_back(o.id);
+				auto it = g_pushPrev.find(o.id);
+				const bool hadPrev = it != g_pushPrev.end();
+				const PushPrev prev = hadPrev ? it->second : PushPrev{ o.x, o.y, now, g_simTime };
+				g_pushPrev[o.id] = { o.x, o.y, now, g_simTime };
+				if (!(strength > 0.0f) || !o.nearLayer) continue;
+				Cand c{};
+				const float r = o.kind.arrow ? kPushArrowRadius : kPushSpellRadius;
+				c.row[1][2] = 1.0f / (r * r);
+				if (o.held) {
+					// held: standing still, it acts all the time it is held
+					c.row[0][0] = o.x, c.row[0][1] = o.y, c.row[0][2] = o.rx, c.row[0][3] = o.ry;
+					c.row[1][3] = kPushShove * strength;
+					c.row[2][0] = kPushThin * strength * (o.kind.fire ? 1.5f : o.kind.frost ? 0.0f : 1.0f);
+					c.row[2][1] = 1.0f;
+				} else {
+					const float realDt = std::chrono::duration<float>(now - prev.real).count();
+					const float dx = o.x - prev.x, dy = o.y - prev.y;
+					if (!hadPrev || !(realDt > 1e-4f) || realDt > kPushMaxGap || dx * dx + dy * dy > kPushMaxJump * kPushMaxJump) continue;
+					const float vx = dx / realDt, vy = dy / realDt, speed = std::sqrt(vx * vx + vy * vy);
+					if (!(speed >= kPushLanded)) continue;   // landed (an arrow in the ground) or barely moving: no push, no slot
+					// The capsule covers the frame's whole move and is held over the frame (frameDt), but a spot near the path
+					// really sees the projectile for about sqrt(pi) r / speed: scale to that, so a slow frame does not push
+					// harder than a fast one (Codex 2026-11-21: exposure ~ dt + sqrt(pi) r / v).
+					const float pass = 1.7724539f * r / speed;
+					const float exposure = pass / (frameDt + pass);
+					const float share = std::min(speed * kPushShare, kPushMax) / speed * std::min(strength, 1.0f);
+					c.row[0][0] = prev.x, c.row[0][1] = prev.y, c.row[0][2] = o.x, c.row[0][3] = o.y;
+					c.row[1][0] = vx * share, c.row[1][1] = vy * share;
+					c.row[2][1] = exposure;
+					if (!o.kind.arrow) {
+						c.row[1][3] = kPushShove * strength * exposure;
+						c.row[2][0] = kPushThin * strength * (o.kind.fire ? 1.5f : o.kind.frost ? 0.0f : 1.0f) * exposure;
+					}
+				}
+				c.d2 = (o.x - cx) * (o.x - cx) + (o.y - cy) * (o.y - cy);
+				cands.push_back(c);
+			}
+			// forget projectiles not seen for a while
+			for (auto it = g_pushPrev.begin(); it != g_pushPrev.end();) {
+				it = std::chrono::duration<float>(now - it->second.real).count() > 1.0f ? g_pushPrev.erase(it) : std::next(it);
+			}
+			const std::size_t n = std::min<std::size_t>(cands.size(), WindShaders::kMaxPushers);
+			std::partial_sort(cands.begin(), cands.begin() + n, cands.end(), [](const Cand& a, const Cand& b) { return a.d2 < b.d2; });
+			for (std::size_t i = 0; i < n; ++i) std::memcpy(a_cb.pushers[i], cands[i].row, sizeof(cands[i].row));
+			a_cb.pushHead[0] = static_cast<float>(n);
+			g_stats.pushers = static_cast<std::uint32_t>(n);
+		}
+
+		void FillStreaks(const RE::NiPoint3& a_centre, WindShaders::SimCB& a_cb)
+		{
+			static std::vector<Streaks::Observation>  obs;       // render thread only; kept to save the allocations
+			static std::vector<RE::ProjectileHandle> handles;
+			obs.clear();
+			handles.clear();
+			// collected for the grooves (ProjectileTrails) or the air push (ProjectilePush); each uses them only if it is on
+			auto* manager = Settings::projectileTrails > 0.0f || Settings::projectilePush > 0.0f ? RE::Projectile::Manager::GetSingleton() : nullptr;
+			if (manager) {
+				{
+					// Only the handles, under the game's own lock: the arrays can grow and free their old storage while
+					// copied (Codex review 2026-11-19). Lookups and reads happen after it is released.
+					RE::BSSpinLockGuard lock(manager->projectileLock);
+					handles.insert(handles.end(), manager->unlimited.begin(), manager->unlimited.end());
+					handles.insert(handles.end(), manager->limited.begin(), manager->limited.end());
+					handles.insert(handles.end(), manager->pending.begin(), manager->pending.end());
+				}
+				// A projectile can sit in two arrays while it changes bucket: the tracker skips a second sighting in the frame.
+				const float half = g_extent * 0.5f;
+				for (const auto& handle : handles) {
+					const auto projectile = handle.get();   // held while it is read
+					if (!projectile) {
+						continue;
+					}
+					const auto* base = projectile->GetBaseObject();
+					const auto* form = base ? base->As<RE::BGSProjectile>() : nullptr;
+					if (!form) {
+						continue;
+					}
+					const auto&   data = projectile->GetProjectileRuntimeData();
+					Streaks::Kind kind;
+					bool          held = false;
+					if (form->IsArrow()) {
+						kind = { Settings::projectileArrowRadius, Settings::projectileDuration, 0.0f };
+						kind.arrow = true;
+					} else if (form->IsMissile() || form->IsGrenade()) {
+						const bool fire = IsFire(data.spell);
+						kind = { Settings::projectileSpellRadius * (fire ? 1.25f : 1.0f), Settings::projectileDuration * (fire ? 2.0f : 1.4f),
+							fire ? Settings::projectileFireThin : 0.0f, fire };
+						kind.frost = !fire && IsFrost(data.spell);
+					} else if (form->IsFlamethrower() || form->IsCone() || form->IsBeam()) {
+						// Held spells (flames, frost spray, lightning): wider and longer like the other spells, fire as fire.
+						const bool fire = IsFire(data.spell);
+						kind = { Settings::projectileSpellRadius * (fire ? 1.25f : 1.0f), Settings::projectileDuration * (fire ? 2.0f : 1.4f),
+							fire ? Settings::projectileFireThin : 0.0f, fire };
+						kind.frost = !fire && IsFrost(data.spell);
+						held = true;
+					} else {
+						continue;
+					}
+					const auto pos = projectile->GetPosition();
+					if (std::fabs(pos.x - a_centre.x) > half || std::fabs(pos.y - a_centre.y) > half) {
+						continue;
+					}
+					float       ground = 0.0f;
+					const bool  groundKnown = Terrain::HeightAt(pos.x, pos.y, ground);
+					const auto& v = data.linearVelocity;
+					const auto& v2 = data.velocity;
+					const float speed = std::max(std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z), std::sqrt(v2.x * v2.x + v2.y * v2.y + v2.z * v2.z));
+					Streaks::Observation o{ static_cast<std::uint64_t>(handle.native_handle()), pos.x, pos.y, pos.z, speed,
+						WindRules::WithinLayer(pos.z, groundKnown, ground, Settings::thickness), kind };
+					if (held) {
+						// It stands at the caster while its 3D reaches out: the far end mirrors the point through the 3D's
+						// bounding centre (roxorvic's fog-v3, AirSources.cpp; GPL-3.0, used with permission). No 3D yet: skipped.
+						const auto* root = projectile->Get3D();
+						if (!root || !(root->worldBound.radius >= 1.0f)) {
+							continue;
+						}
+						const auto c = root->worldBound.center;
+						o.held = true;
+						o.rx = 2.0f * c.x - pos.x, o.ry = 2.0f * c.y - pos.y, o.rz = 2.0f * c.z - pos.z;
+						if (!std::isfinite(o.rx) || !std::isfinite(o.ry) || !std::isfinite(o.rz)) {
+							continue;
+						}
+						float      reachGround = 0.0f;
+						const bool reachKnown = Terrain::HeightAt(o.rx, o.ry, reachGround);
+						o.nearLayer = o.nearLayer || WindRules::WithinLayer(o.rz, reachKnown, reachGround, Settings::thickness);
+					}
+					obs.push_back(o);
+				}
+			}
+			static const std::vector<Streaks::Observation> none;
+			g_streaks.Update(Settings::projectileTrails > 0.0f ? obs : none, g_simTime);
+			FillPushers(a_cb, obs);
+			g_stats.projectilesSeen += obs.size();
+			g_stats.streakRows = static_cast<std::uint32_t>(g_streaks.Rows().size());
+			g_stats.streakRowsMax = std::max(g_stats.streakRowsMax, g_stats.streakRows);
+			g_stats.streakEvicted = g_streaks.Evicted();
+			// EnableProfiler: every 5 s while grooves exist, what the tracker holds (the shader's rows are the same list).
+			static Clock::time_point lastLog{};
+			const auto               nowLog = Clock::now();
+			if (Settings::profiler && !g_streaks.Rows().empty() && nowLog - lastLog >= std::chrono::seconds(5)) {
+				lastLog = nowLog;
+				const auto& r = g_streaks.Rows().front();
+				logger::info("projectile grooves: {} rows (most {}), {} tracked, {} seen this frame, {} dropped early, {} arrow hits; first row ({:.0f}, {:.0f}, {:.0f}) t {:.2f} -> ({:.0f}, {:.0f}, {:.0f}) t {:.2f}, radius {:.0f}, now {:.2f}",
+					g_stats.streakRows, g_stats.streakRowsMax, g_streaks.Tracks(), obs.size(), g_stats.streakEvicted, g_stats.arrowHits, r.x0, r.y0, r.z0, r.t0,
+					r.x1, r.y1, r.z1, r.t1, r.kind.radius, g_simTime);
+			}
+		}
+
+		// The rows CSColumn reads (WindShaders::StreakCB), from the tracker's rows.
+		WindShaders::StreakCB StreakRows()
+		{
+			WindShaders::StreakCB cb{};
+			if (Settings::projectileTrails <= 0.0f) {
+				return cb;
+			}
+			int n = 0;
+			for (const auto& r : g_streaks.Rows()) {
+				if (n >= WindShaders::kMaxStreaks) {
+					break;
+				}
+				auto& row = cb.rows[n];
+				row[0][0] = r.x0, row[0][1] = r.y0, row[0][2] = r.z0, row[0][3] = r.t0;
+				row[1][0] = r.x1, row[1][1] = r.y1, row[1][2] = r.z1, row[1][3] = r.t1;
+				// In tunnel mode only a fire row's heat uses it (the march cuts the tubes): as wide as the tube, not the V groove.
+				const float radius = Settings::projectileTunnel ? std::max(Settings::projectileTunnelRadius * (r.kind.fire ? 1.25f : 1.0f), 1.0f)
+				                                                : std::max(r.kind.radius, 1.0f);
+				row[2][0] = 1.0f / (radius * radius);
+				row[2][1] = 1.0f / std::max(r.kind.duration, 0.1f);
+				row[2][2] = std::clamp(r.kind.heat, 0.0f, 1.0f);
+				++n;
+			}
+			cb.head[0] = static_cast<float>(n);
+			cb.head[1] = Settings::projectileTrails;
+			cb.head[2] = Settings::projectileTunnel ? 1.0f : 0.0f;
+			return cb;
+		}
 	}
 
 	void Install()
@@ -809,6 +1070,7 @@ namespace WindField
 		ProjectileHit<RE::FlameProjectile>::Install();
 		ProjectileHit<RE::ConeProjectile>::Install();
 		ProjectileHit<RE::GrenadeProjectile>::Install();
+		ProjectileHit<RE::ArrowProjectile>::Install();   // arrows and bolts: a small hole where they land (ProjectileTrails)
 		REL::Relocation<std::uintptr_t> table{ RE::Explosion::VTABLE[0] };
 		ExplosionInit::func = table.write_vfunc(0xA2, ExplosionInit::thunk);
 		logger::info("wind field: projectile, explosion hooks installed");
@@ -822,9 +1084,21 @@ namespace WindField
 		}
 	}
 
+	namespace
+	{
+		bool  g_skippedLast = false;   // [Wind] StepEvery 2: the last frame left the field as it was
+		float g_frameDt = 0.0f;        // the last stepped frame's own length (its span divided by the frames in it)
+		// StepEvery 2 skips only at 48 frames a second or more: below, two frames would exceed one checked step and the
+		// 1/15 s cap would drop time (Codex 2026-11-22), and FogSight's snapshot would age past its 2 s
+		constexpr float kSkipMaxFrame = 1.0f / 48.0f;
+	}
+
+	bool SkippedThisFrame() { return g_skippedLast; }
+
 	bool Update(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights)
 	{
 		if (!Settings::enableWind || !EnsureCreated(a_device)) {
+			g_skippedLast = false;
 			return false;
 		}
 
@@ -844,6 +1118,8 @@ namespace WindField
 			g_fireScanIn = 0;
 			g_hazards.clear();
 			g_hazardScanIn = 0;
+			g_streaks.Clear();
+			g_pushPrev.clear();   // its times are field times, which restart here
 			g_simTime = 0.0f;
 			g_windIn.init = false;
 			g_windIn.havePrev = false;
@@ -851,6 +1127,8 @@ namespace WindField
 			++g_stats.resets;
 		} else if (rebuilt || g_extent != extent) {
 			g_sim.Reset(a_ctx);
+			g_streaks.Clear();
+			g_pushPrev.clear();   // a new worldspace or grid: the old grooves would cut the new ground's fog (Codex 2026-11-19)
 			++g_stats.resets;
 		} else if (dx != 0 || dy != 0) {
 			if (wholeTexels) {
@@ -866,16 +1144,32 @@ namespace WindField
 		g_extent = extent;
 		g_haveGrid = true;
 
+		// [Wind] StepEvery 2: every other frame nothing moves (g_last kept, so the next frame's dt spans both frames).
+		// Never on a frame that reset or shifted the field, and never twice in a row.
+		const bool moved = rebuilt || dx != 0 || dy != 0 || g_simTime <= 0.0f;
+		auto* const       ui0 = RE::UI::GetSingleton();
+		const bool        paused0 = ui0 && ui0->GameIsPaused();   // a paused frame keeps the clock's reference current (Codex 2026-11-22)
+		if (Settings::windStepEvery >= 2 && !g_skippedLast && !moved && !paused0 && g_frameDt > 0.0f && g_frameDt <= kSkipMaxFrame &&
+			g_last.time_since_epoch().count()) {
+			g_skippedLast = true;
+			return true;
+		}
+		const bool spansTwo = g_skippedLast;
+		g_skippedLast = false;
+
 		const auto now = Clock::now();
 		float      dt = g_last.time_since_epoch().count() ? std::chrono::duration<float>(now - g_last).count() : 1.0f / 60.0f;
 		g_last = now;
+		g_frameDt = dt / (spansTwo ? 2.0f : 1.0f);
 		// The field's time follows real time down to 15 frames a second (it stopped at 30: at 19 the fog ran at
 		// 0.63 of its speed). A frame longer than 1/30 s is taken in two steps (WindRules::StepsPerFrame).
 		dt = std::clamp(dt, 0.0f, WindRules::kLongestFrame);
 		if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) {
 			return true;  // paused: keep the field as it is (no step, blast clocks stop)
 		}
-		const int   steps = WindRules::StepsPerFrame(dt);
+		// two frames in one step up to 1/30 s and 5 % (frame-time jitter at 60 fps; the check's error at 1/28 s is 0.022
+		// against a tolerance of 0.02); longer spans in two steps, as a long frame is
+		const int   steps = spansTwo ? (dt > WindRules::kLongestStep * 1.05f ? 2 : 1) : WindRules::StepsPerFrame(dt);
 		const float stepDt = dt / static_cast<float>(steps);
 		const float timeBefore = g_simTime;
 		g_simTime += dt;
@@ -946,6 +1240,9 @@ namespace WindField
 		cb.wind[2] = Settings::windRelax;
 		cb.wind[3] = Settings::vorticity;
 		cb.gust[0] = Settings::gustAmount * baseSpeed + Settings::gustMinimum;
+		g_churnBase[0] = windX;   // the fluff's churn is the air stirred beyond these (RaymarchShaders FluffChurn)
+		g_churnBase[1] = windY;
+		g_churnBase[2] = cb.gust[0];
 		cb.gust[1] = Settings::gustWavelength;
 		cb.gust[2] = Settings::fogRefill;
 		cb.gust[3] = Settings::velocityDissipation;
@@ -967,6 +1264,7 @@ namespace WindField
 		RE::NiPoint3 centre{ grid.originX + extent * 0.5f, grid.originY + extent * 0.5f, 0.0f };
 		FillActors(cb, centre, now);
 		FillBlasts(cb, centre);
+		FillStreaks(centre, cb);   // after the clock moved on: the rows' ends carry this frame's field time; also the air push
 
 		// The actors and impacts are the frame's (held over its steps); the clock and the wind travel advance with
 		// each step and end at the values BuildColumns passes (the equilibrium pattern must be the same in both).
@@ -978,7 +1276,6 @@ namespace WindField
 			g_sim.Step(a_ctx, cb, Settings::enableWalls ? a_heights : nullptr, Settings::pressureIterations);
 		}
 		++g_stats.steps;
-		(void)kUnitsPerMetre;
 		return true;
 	}
 
@@ -997,6 +1294,8 @@ namespace WindField
 		if (!g_sim.Ready() || !g_haveGrid) {
 			return;
 		}
+		g_sim.SetStreaks(a_ctx, StreakRows());
+		g_sim.SetBankDensity(Settings::bankDensity);
 		g_sim.BuildColumns(a_ctx, a_heights, Settings::thickness, g_simTime, g_gustX, g_gustY, a_place, a_placeParams, a_steamParams, a_placeGrid, a_look, a_coarse, a_coarseGrid, a_coarseParams);
 		if (Settings::profiler) {
 			UpdateProbe(a_ctx);   // after the build: the relief is this frame's, on this frame's grid
@@ -1007,7 +1306,44 @@ namespace WindField
 
 	ID3D11ShaderResourceView* ColumnSrv() { return g_sim.Ready() ? g_sim.ColumnSrv() : nullptr; }
 	ID3D11ShaderResourceView* UpperSrv() { return g_sim.Ready() ? g_sim.UpperSrv() : nullptr; }
+	ID3D11Texture2D*          ColumnTexture() { return g_sim.Ready() ? g_sim.ColumnTexture() : nullptr; }
+	ID3D11Texture2D*          UpperTexture() { return g_sim.Ready() ? g_sim.UpperTexture() : nullptr; }
 	ID3D11ShaderResourceView* ReliefSrv() { return g_sim.Ready() ? g_sim.ReliefSrv() : nullptr; }
+	void ChurnBase(float& a_x, float& a_y, float& a_allowance)
+	{
+		a_x = g_churnBase[0];
+		a_y = g_churnBase[1];
+		a_allowance = g_churnBase[2];
+	}
+	ID3D11ShaderResourceView* VelSrv() { return g_sim.Ready() ? g_sim.VelSrv() : nullptr; }
+	ID3D11ShaderResourceView* FogSrv() { return g_sim.Ready() ? g_sim.FogSrv() : nullptr; }
+	int TubeRows(float (*a_out)[2][4], int a_max)
+	{
+		if (!Settings::projectileTunnel || Settings::projectileTrails <= 0.0f || !g_sim.Ready() || !Settings::enableWind) {
+			return 0;
+		}
+		// The tube closes as the groove does: full for the first 35 % of its time, then smoothly shut (StreakCB's fade).
+		auto close = [](float a_age, float a_duration) {
+			const float x = std::clamp((a_age / std::max(a_duration, 0.1f) - 0.35f) / 0.65f, 0.0f, 1.0f);
+			return 1.0f - x * x * (3.0f - 2.0f * x);
+		};
+		int n = 0;
+		for (const auto& r : g_streaks.Rows()) {
+			if (n >= a_max) {
+				break;
+			}
+			const float R = Settings::projectileTunnelRadius * (r.kind.fire ? 1.25f : 1.0f) * Settings::projectileTrails;
+			const float r0 = R * close(g_simTime - r.t0, r.kind.duration);
+			const float r1 = R * close(g_simTime - r.t1, r.kind.duration);
+			if (r0 < 0.5f && r1 < 0.5f) {
+				continue;
+			}
+			a_out[n][0][0] = r.x0, a_out[n][0][1] = r.y0, a_out[n][0][2] = r.z0, a_out[n][0][3] = r0;
+			a_out[n][1][0] = r.x1, a_out[n][1][1] = r.y1, a_out[n][1][2] = r.z1, a_out[n][1][3] = r1;
+			++n;
+		}
+		return n;
+	}
 	bool                      Ready() { return g_sim.Ready() && g_haveGrid && Settings::enableWind; }
 	float                     OriginX() { return g_originX; }
 	float                     OriginY() { return g_originY; }
