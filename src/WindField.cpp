@@ -1088,9 +1088,6 @@ namespace WindField
 	{
 		bool  g_skippedLast = false;   // [Wind] StepEvery 2: the last frame left the field as it was
 		float g_frameDt = 0.0f;        // the last stepped frame's own length (its span divided by the frames in it)
-		// StepEvery 2 skips only at 48 frames a second or more: below, two frames would exceed one checked step and the
-		// 1/15 s cap would drop time (Codex 2026-11-22), and FogSight's snapshot would age past its 2 s
-		constexpr float kSkipMaxFrame = 1.0f / 48.0f;
 	}
 
 	bool SkippedThisFrame() { return g_skippedLast; }
@@ -1149,9 +1146,12 @@ namespace WindField
 		const bool moved = rebuilt || dx != 0 || dy != 0 || g_simTime <= 0.0f;
 		auto* const       ui0 = RE::UI::GetSingleton();
 		const bool        paused0 = ui0 && ui0->GameIsPaused();   // a paused frame keeps the clock's reference current (Codex 2026-11-22)
-		if (Settings::windStepEvery >= 2 && !g_skippedLast && !moved && !paused0 && g_frameDt > 0.0f && g_frameDt <= kSkipMaxFrame &&
+		// the longest single step, 1 / [Wind] SingleStepFps (0.4.1)
+		const float longest = 1.0f / std::clamp(Settings::windSingleStepFps, 15.0f, 60.0f);
+		if (Settings::windStepEvery >= 2 && !g_skippedLast && !moved && !paused0 && WindRules::StepEverySkips(g_frameDt) &&
 			g_last.time_since_epoch().count()) {
 			g_skippedLast = true;
+			++g_stats.skippedFrames;
 			return true;
 		}
 		const bool spansTwo = g_skippedLast;
@@ -1162,14 +1162,13 @@ namespace WindField
 		g_last = now;
 		g_frameDt = dt / (spansTwo ? 2.0f : 1.0f);
 		// The field's time follows real time down to 15 frames a second (it stopped at 30: at 19 the fog ran at
-		// 0.63 of its speed). A frame longer than 1/30 s is taken in two steps (WindRules::StepsPerFrame).
+		// 0.63 of its speed). A frame longer than 1 / [Wind] SingleStepFps (1/30 s by default) is taken in two steps
+		// (WindRules::StepsPerFrame).
 		dt = std::clamp(dt, 0.0f, WindRules::kLongestFrame);
 		if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) {
 			return true;  // paused: keep the field as it is (no step, blast clocks stop)
 		}
-		// two frames in one step up to 1/30 s and 5 % (frame-time jitter at 60 fps; the check's error at 1/28 s is 0.022
-		// against a tolerance of 0.02); longer spans in two steps, as a long frame is
-		const int   steps = spansTwo ? (dt > WindRules::kLongestStep * 1.05f ? 2 : 1) : WindRules::StepsPerFrame(dt);
+		const int   steps = spansTwo ? WindRules::SpanSteps(dt, longest) : WindRules::StepsPerFrame(dt, longest);
 		const float stepDt = dt / static_cast<float>(steps);
 		const float timeBefore = g_simTime;
 		g_simTime += dt;
@@ -1276,6 +1275,10 @@ namespace WindField
 			g_sim.Step(a_ctx, cb, Settings::enableWalls ? a_heights : nullptr, Settings::pressureIterations);
 		}
 		++g_stats.steps;
+		g_stats.substeps += static_cast<std::uint64_t>(steps);
+		if (steps > 1) {
+			++g_stats.twoStepFrames;
+		}
 		return true;
 	}
 

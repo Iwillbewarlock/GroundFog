@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(GroundFog VERSION 0.4.0 LANGUAGES CXX)
+project(GroundFog VERSION 0.4.1 LANGUAGES CXX)
 
 set(ENABLE_SKYRIM_SE ON  CACHE BOOL "" FORCE)
 set(ENABLE_SKYRIM_AE ON  CACHE BOOL "" FORCE)
@@ -61,8 +61,9 @@ option(BUILD_OFFLINE_TOOLS "Build the offline shader check" ON)
 
 if(BUILD_OFFLINE_TOOLS)
     # Offline checks: compiles the wind and raymarch shaders and runs them on WARP, plus the CPU-side rules.
-    add_executable(FogShaderCheck tools/offline/FogShaderCheck.cpp tools/offline/WindSimCheck.cpp tools/offline/RaymarchCheck.cpp tools/offline/SceneRatioCheck.cpp tools/offline/StreakCheck.cpp tools/offline/FogSightCheck.cpp tools/offline/FogSightFingerprintCheck.cpp src/CallScan.cpp src/WindSim.cpp)
-    target_include_directories(FogShaderCheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_executable(FogShaderCheck tools/offline/FogShaderCheck.cpp tools/offline/WindSimCheck.cpp tools/offline/RaymarchCheck.cpp tools/offline/SceneRatioCheck.cpp tools/offline/StreakCheck.cpp tools/offline/FogSightCheck.cpp tools/offline/FogSightFingerprintCheck.cpp tools/offline/LowSpecCheck.cpp src/CallScan.cpp src/WindSim.cpp)
+    # generated/: DefaultIni.h, the shipped ini LowSpecCheck reads (LowSpec presets against the real keys)
+    target_include_directories(FogShaderCheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_compile_features(FogShaderCheck PRIVATE cxx_std_23)
     target_compile_definitions(FogShaderCheck PRIVATE GROUNDFOG_OFFLINE)
     target_link_libraries(FogShaderCheck PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib)

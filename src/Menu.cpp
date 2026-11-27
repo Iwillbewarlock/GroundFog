@@ -209,7 +209,28 @@ namespace Menu
 					{ "Seconds until an arrow's groove has closed (spells 1.4 x, fire 2 x).", "화살 홈이 다 메워질 때까지의 초 (마법 1.4배, 불 2배)." });
 			}
 			if (Header({ "Quality", "품질" }, "HeaderQuality")) {
-				FloatOnRelease({ "Raymarch scale", "레이마치 해상도" }, "Render", "RaymarchScale", Settings::raymarchScale, 0.25f, 1.0f, "%.2f",
+				Choice({ "Low-spec mode", "저사양 모드" }, "General", "LowSpec", Settings::lowSpec,
+					{ "Off\0Low\0Lower (no far fog)\0\0", "끔\0낮게\0더 낮게 (먼 안개 끔)\0\0" });
+				Hint({ "For slow PCs. Low: fewer raymarch steps, lower fog resolution, looser edge matching, a coarser wind grid with "
+					   "fewer pressure sweeps, fewer lights, no far pools, and one wind step a frame down to 20 fps. Lower: the same and "
+					   "no far fog. Settings left at their default take the low values; settings you changed keep yours. A setting put "
+					   "back to its default takes the low value again, and one you set to another value stays after you turn this off. "
+					   "To keep one setting at its default, turn this off and lower the others yourself. Switching rebuilds the fog for "
+					   "a few seconds.",
+					"느린 PC용. 낮게: 레이마치 단계·안개 해상도를 줄이고, 가장자리 맞춤을 느슨하게 하고, 바람 격자와 압력 계산을 "
+					"줄이고, 광원 수를 줄이고, 먼 웅덩이를 끄고, 20fps까지는 프레임마다 바람을 한 번만 계산합니다. 더 낮게: 여기에 "
+					"먼 안개도 끕니다. 기본값 그대로인 설정은 저사양 값으로 바뀌고, 직접 바꾼 설정은 그대로입니다. 기본값으로 되돌린 "
+					"설정은 다시 저사양 값이 되고, 다른 값으로 바꾼 설정은 이 모드를 꺼도 남습니다. 어떤 설정을 기본값으로 두려면 이 "
+					"모드를 끄고 나머지를 직접 낮추세요. 바꾸면 안개가 몇 초 동안 다시 만들어집니다." });
+				if (Settings::lowSpec > 0) {
+					// shown while on, next to the sliders it affects (reviewer 2026-11-27: a slider moved back to its default
+					// snaps to the low value at the next reload, and the rule was only in the tooltip above)
+					UI::TextWrapped("%s", T({ "Low-spec mode is on: settings left at their default use the low values, so a slider "
+											  "moved back to its default returns to the low value.",
+						"저사양 모드가 켜져 있습니다. 기본값 그대로인 설정은 저사양 값을 쓰므로, 슬라이더를 기본값으로 옮기면 "
+						"저사양 값으로 돌아갑니다." }));
+				}
+				FloatOnRelease({ "Raymarch scale", "레이마치 해상도" }, "Render", "RaymarchScale", Settings::raymarchScale, 0.25f, 1.0f, "%.3f",
 					{ "Resolution of the fog against the screen. Higher is sharper and costs more GPU time.",
 						"화면 대비 안개의 해상도. 높을수록 선명하지만 GPU 시간이 더 듭니다." });
 				Int({ "Raymarch steps", "레이마치 단계 수" }, "Render", "RaymarchSteps", Settings::raymarchSteps, 8, 48,
@@ -282,10 +303,10 @@ namespace Menu
 						g_resetResult = 0;
 					}
 				}
-				Hint({ "Puts the shipped GroundFog.ini back (the menu language stays). The ini as it was is kept as GroundFog.ini.bak. "
-					   "Settings read at game start take effect after a restart.",
-					"모드와 함께 배포된 GroundFog.ini로 되돌립니다(메뉴 언어는 유지). 지금 설정은 GroundFog.ini.bak으로 남습니다. "
-					"게임 시작 때 읽는 설정은 다시 시작해야 반영됩니다." });
+				Hint({ "Puts the shipped GroundFog.ini back (the menu language and low-spec mode stay). The ini as it was is kept as "
+					   "GroundFog.ini.bak. Settings read at game start take effect after a restart.",
+					"모드와 함께 배포된 GroundFog.ini로 되돌립니다(메뉴 언어와 저사양 모드는 유지). 지금 설정은 GroundFog.ini.bak으로 "
+					"남습니다. 게임 시작 때 읽는 설정은 다시 시작해야 반영됩니다." });
 				if (g_resetResult == 1) {
 					UI::TextWrapped("%s", T({ "Reset. The old settings are in GroundFog.ini.bak.", "되돌렸습니다. 이전 설정은 GroundFog.ini.bak에 있습니다." }));
 				} else if (g_resetResult == -1) {

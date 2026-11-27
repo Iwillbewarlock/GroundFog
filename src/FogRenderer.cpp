@@ -204,6 +204,7 @@ namespace FogRenderer
 		std::uint32_t             g_benchTag{ kBenchNoTag };   // this frame's AutoBench tag: phase x 2 + (1 = the B frame)
 		std::vector<GpuTimer::Sample> g_benchSamples[7];   // fog draw, wind step, then the five passes
 		std::chrono::steady_clock::time_point g_lastGpuLog{};
+		WindField::Stats                      g_windBase{};   // the [WIND] line's counts start here (kept current while the profiler is off)
 		// EnableProfiler=1: time this plugin holds the game's render thread (its driver calls included, the GPU's work not).
 		struct CpuStat
 		{
@@ -2672,6 +2673,13 @@ namespace FogRenderer
 				rc.heightFog[2] = g_heightFogBase + Settings::heightFogBaseOffset;
 				rc.heightFog[3] = Settings::heightFogMaxDistance;
 			}
+			// The base wind travel and the field clock: the far tier reads them, and so does FluffNoise (the near 3D clumps
+			// slide by FarN.xy). Filled whether or not the far fog is on: inside the branch below, [FarFog] Enable 0
+			// (LowSpec 2) left them 0 and the clumps stopped drifting with the wind (found 2026-11-27, roxorvic port).
+			// The far shaders stay off then: farFog[0] stays 0.
+			rc.farNoise[0] = WindField::GustX();
+			rc.farNoise[1] = WindField::GustY();
+			rc.farNoise[2] = WindField::SimTime();
 			if (Settings::farFog) {
 				// Radiation-fog conditions as CSColumn has them on plain dry ground (no placement grid out there), so the
 				// two meet at the field edge: G x (Land + region) (with placement) minus evaporation (GPT review 2026-11-08).
@@ -2691,9 +2699,6 @@ namespace FogRenderer
 				}
 				rc.farFog[2] = Settings::thickness;
 				rc.farFog[3] = Settings::farFogNoiseAmount;
-				rc.farNoise[0] = WindField::GustX();
-				rc.farNoise[1] = WindField::GustY();
-				rc.farNoise[2] = WindField::SimTime();
 				// A full-resolution pixel row's angle: 2 tan(fovY / 2) / height = 2 / (proj _22 x height) (0: the shader's kFarPixel).
 				const float p22 = std::fabs(a_cb.depthParams[2]);
 				rc.farNoise[3] = p22 > 1e-6f && fullH > 0 ? 2.0f / (p22 * static_cast<float>(fullH)) : 0.0f;
@@ -3795,6 +3800,16 @@ namespace FogRenderer
 		// EnableProfiler=1: GPU cost every 10 s, then the averages start over.
 		if (Settings::profiler) {
 			const auto nowGpu = std::chrono::steady_clock::now();
+			if (g_lastGpuLog == std::chrono::steady_clock::time_point{}) {
+				// the profiler was just turned on (or is on from the start): the first lines cover a full 10 s from here
+				// (reviewer 2026-11-27: they came at once, with one frame in them)
+				g_lastGpuLog = nowGpu;
+				g_cpuDraw.Reset();
+				g_cpuTerrain.Reset();
+				g_timer.ResetStats();
+				g_windTimer.ResetStats();
+				g_windBase = WindField::GetStats();
+			}
 			if (nowGpu - g_lastGpuLog >= std::chrono::seconds(10)) {
 				g_lastGpuLog = nowGpu;
 				logger::info("[GPU] fog draw avg {:.3f} ms max {:.3f} ms ({} samples) | wind step + columns avg {:.3f} ms max {:.3f} ms ({} samples) | wind {}x{}, {} pressure iterations, scene area {:.0f}x{:.0f}, raymarch scale {:.2f}, steps {}",
@@ -3803,11 +3818,22 @@ namespace FogRenderer
 					Settings::raymarchSteps);
 				logger::info("[CPU] draw call avg {:.3f} ms max {:.3f} ms ({} calls) | of which height queries avg {:.3f} ms max {:.3f} ms",
 					g_cpuDraw.Average(), g_cpuDraw.max, g_cpuDraw.n, g_cpuTerrain.Average(), g_cpuTerrain.max);
+				{
+					// 0.4.1: how many frames took two wind steps (the wind timer alone cannot tell; GPT plan review 2026-11-27)
+					const auto& now = WindField::GetStats();
+					logger::info("[WIND] frames stepped {} (of them two steps {}), steps {}, frames skipped by StepEvery {} | SingleStepFps {:.0f}, LowSpec {}",
+						now.steps - g_windBase.steps, now.twoStepFrames - g_windBase.twoStepFrames, now.substeps - g_windBase.substeps,
+						now.skippedFrames - g_windBase.skippedFrames, Settings::windSingleStepFps, Settings::lowSpec);
+					g_windBase = now;
+				}
 				g_cpuDraw.Reset();
 				g_cpuTerrain.Reset();
 				g_timer.ResetStats();
 				g_windTimer.ResetStats();
 			}
+		} else {
+			g_windBase = WindField::GetStats();   // the first [WIND] line after the profiler is turned on counts from here (Neon review 2026-11-27)
+			g_lastGpuLog = {};                    // and its 10 s start when it is turned on
 		}
 		g_stats.viewportW = vp.Width;
 		g_stats.viewportH = vp.Height;

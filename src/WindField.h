@@ -9,7 +9,10 @@ namespace WindField
 {
 	struct Stats
 	{
-		std::uint64_t steps{ 0 };
+		std::uint64_t steps{ 0 };           // frames the field stepped (one or two steps each)
+		std::uint64_t substeps{ 0 };        // the steps themselves (0.4.1: the profiler's [WIND] line)
+		std::uint64_t twoStepFrames{ 0 };   // frames longer than 1 / [Wind] SingleStepFps, taken in two steps
+		std::uint64_t skippedFrames{ 0 };   // frames StepEvery 2 left as they were
 		std::uint64_t shifts{ 0 };
 		std::uint64_t resets{ 0 };
 		std::uint64_t impacts{ 0 };    // projectile hits, explosions, shouts queued

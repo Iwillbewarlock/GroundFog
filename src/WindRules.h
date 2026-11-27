@@ -27,9 +27,28 @@ namespace WindRules
 	// held at 30 frames a second pays the second step on the frames that run a little long.
 	inline constexpr float kLongestStep = 1.0f / 30.0f;
 
-	inline int StepsPerFrame(float a_frameSeconds)
+	// a_longestStep: 1 / [Wind] SingleStepFps (0.4.1). The default keeps 1/30; low-spec mode takes 1/20, which costs one
+	// step less on 20-30 fps frames for the 0.035 above (a slow PC paid the second step on every such frame).
+	inline int StepsPerFrame(float a_frameSeconds, float a_longestStep = kLongestStep)
 	{
-		return a_frameSeconds > kLongestStep ? 2 : 1;
+		return a_frameSeconds > a_longestStep ? 2 : 1;
+	}
+
+	// [Wind] StepEvery 2 skips only at 48 frames a second or more: below, two frames would exceed one checked step and the
+	// 1/15 s cap would drop time (Codex 2026-11-22), and FogSight's snapshot would age past its 2 s.
+	inline constexpr float kSkipMaxFrame = 1.0f / 48.0f;
+	// The frame after a skip takes both frames' time: in one step up to the longest single step and 5 % (frame-time jitter
+	// at 60 fps; the check's error at 1/28 s is 0.022 against a tolerance of 0.02), longer spans in two, as a long frame is.
+	inline int SpanSteps(float a_spanSeconds, float a_longestStep = kLongestStep)
+	{
+		return a_spanSeconds > a_longestStep * 1.05f ? 2 : 1;
+	}
+	// Whether StepEvery 2 may skip after a frame of a_frameSeconds: a fast enough frame, as in 0.4.0. A skip followed by two
+	// steps still saves the skipped frame's column build (FogRenderer.cpp: !WindField::SkippedThisFrame()), so a span that
+	// needs two steps is no reason not to skip (reviewer 2026-11-27, against a change that made 48-57 fps step every frame).
+	inline bool StepEverySkips(float a_frameSeconds)
+	{
+		return a_frameSeconds > 0.0f && a_frameSeconds <= kSkipMaxFrame;
 	}
 
 	// ---- the layer's reach

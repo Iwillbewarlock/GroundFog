@@ -2612,11 +2612,17 @@ Texture2D<float4> GlowIn : register(t2);   // fog, brightness, mean distance, sc
 float4 main(VSOut i) : SV_TARGET
 {
 	const float4 m = GlowIn.Load(int3(int2(i.pos.xy), 0));
-	const float3 eye = EyeRel();
-	float3 dir;
-	float  dist;
-	PixelRay(MarchSourcePixel(i.pos.xy), eye, dir, dist);
-	return float4(LocalGlowFog(eye, dir, m.w, saturate(m.x)), 1.0);
+	// 0.4.1: a texel without field fog gets no glow (LocalGlowFog's own fogOnRay test, aF > 1e-3): skip the ray and its
+	// depth reads there. One return (early returns drew fxc X4000 in the composite).
+	float3 glow = float3(0.0, 0.0, 0.0);
+	[branch] if (saturate(m.x) > 1e-3) {
+		const float3 eye = EyeRel();
+		float3 dir;
+		float  dist;
+		PixelRay(MarchSourcePixel(i.pos.xy), eye, dir, dist);
+		glow = LocalGlowFog(eye, dir, m.w, saturate(m.x));
+	}
+	return float4(glow, 1.0);
 }
 )";
 

@@ -324,6 +324,7 @@ int RunSceneRatioChecks();   // SceneRatioCheck.cpp
 int RunStreakTrackerChecks();   // StreakCheck.cpp
 int RunFogSightChecks();   // FogSightCheck.cpp
 int RunFogSightFingerprintChecks();   // FogSightFingerprintCheck.cpp
+int RunLowSpecChecks();   // LowSpecCheck.cpp: [General] LowSpec against the shipped ini
 int WaivedSamplingFailures();   // WindSimCheck.cpp: the one known FogSampling 1 line, printed as FAIL but not counted
 
 int main()
@@ -341,6 +342,7 @@ int main()
 	g_fail += RunStreakTrackerChecks();
 	g_fail += RunFogSightChecks();
 	g_fail += RunFogSightFingerprintChecks();
+	g_fail += RunLowSpecChecks();
 	if (WaivedSamplingFailures() > 0) {
 		std::printf("%s (%d failures; %d known FogSampling 1 failure not counted, see its FAIL line)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail,
 			WaivedSamplingFailures());

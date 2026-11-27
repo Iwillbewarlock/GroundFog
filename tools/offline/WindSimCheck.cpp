@@ -5,7 +5,8 @@
 //   3. walls: a cliff stops the flow and keeps a fog hole from crossing it (control run without the cliff)
 //   4. bodies: what a walker, a runner, a rider, a body above the layer and a wide body leave (TestActorPush)
 //   5. impacts: explosion size, fire, a held flame, a shout, refill time (TestImpactKinds)
-//   6. time: the same 2 s at 60, 30, 20 and 15 frames a second (TestFrameRate); 60 s of wind and gusts (TestLongRunStable)
+//   6. time: the same 2 s at 60, 30, 20 and 15 frames a second, and low-spec mode's wind at 25 and 20 (TestFrameRate); 60 s
+//      of wind and gusts (TestLongRunStable)
 //   7. the push's speed gate in C++ against the shader's (TestDragGate); the fog relative to its pattern with no bodies
 //      (TestSurfaceNoise) and in a lane with the wisps on (end of TestActorPush), printed for the judge's plan step 0
 //   8. the column height response (SurfaceResponse, judge's plan step 1a): the columns' height follows q in a lane, its
@@ -30,6 +31,10 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+
+// LowSpecCheck.cpp: a shipped ini value ("section|key") and a low-spec preset value at a level ("" if none)
+std::string LowSpecShippedValue(const char* a_key);
+std::string LowSpecPresetValue(const char* a_key, int a_level);
 
 namespace
 {
@@ -2080,17 +2085,18 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 		bool  finite;
 	};
 
+	// a_cell: texel size in units; the game's 32 by default, 48 for low-spec mode's Resolution 256 over the same field.
 	FrameRateResult RunFrameRateCase(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim, ID3D11ShaderResourceView* a_flat, int a_fps,
-		int a_substeps, int a_pressure = 20)
+		int a_substeps, int a_pressure = 20, float a_cell = kGameCell)
 	{
 		constexpr float kSeconds = 2.0f;
 		constexpr float kWindSpeed = 200.0f;
 		constexpr float kRadius = 105.0f;   // Settings::blastRadius
-		const float     extent = kRes * kGameCell;
+		const float     extent = kRes * a_cell;
 		const float     frame = 1.0f / static_cast<float>(a_fps);
 		const int       frames = static_cast<int>(std::lround(kSeconds * a_fps));
 		const float     x0 = extent * 0.25f;
-		const float     yMid = extent * 0.5f + kGameCell * 0.5f;   // a texel centre
+		const float     yMid = extent * 0.5f + a_cell * 0.5f;   // a texel centre
 		FrameRateResult out{ 0.0f, 0.0f, 0.0f, true };
 		auto step = [&](WindShaders::SimCB& a_cb) {
 			a_cb.time[0] = frame / static_cast<float>(a_substeps);
@@ -2099,7 +2105,7 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 			}
 		};
 		auto base = [&] {
-			auto cb = BaseCB(kGameCell);
+			auto cb = BaseCB(a_cell);
 			cb.wind[3] = 2.0f;   // Settings::vorticity
 			return cb;
 		};
@@ -2131,12 +2137,12 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 					for (int x = 0; x < kRes; ++x) {
 						const double lack = std::max(1.0f - At(rho, x, y), 0.0f);
 						sum += lack;
-						sumX += lack * (x + 0.5) * kGameCell;
+						sumX += lack * (x + 0.5) * a_cell;
 					}
 				}
 				out.travel = sum > 0.0 ? static_cast<float>(sumX / sum) - x0 : -1.0f;
 			} else {
-				out.refill = At(rho, static_cast<int>(x0 / kGameCell), kRes / 2);
+				out.refill = At(rho, static_cast<int>(x0 / a_cell), kRes / 2);
 			}
 		}
 		// The runner: 0.2 to 0.8 of the field along +x through texel centres.
@@ -2153,7 +2159,7 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 			const auto rho = Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0);
 			out.finite = out.finite && AllFinite(rho);
 			float lowest = 10.0f;
-			for (int x = static_cast<int>(xStart / kGameCell); x < static_cast<int>((xStart + kSpeed * frame * runFrames) / kGameCell); ++x) {
+			for (int x = static_cast<int>(xStart / a_cell); x < static_cast<int>((xStart + kSpeed * frame * runFrames) / a_cell); ++x) {
 				lowest = std::min(lowest, At(rho, x, kRes / 2));
 			}
 			out.lane = lowest;
@@ -2190,16 +2196,83 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 		judge(20, 0);
 		judge(15, 0);
 		judge(28, 1);
+		judge(25, 1);   // 0.4.1 low-spec mode: one step a frame down to 20 fps ([Wind] SingleStepFps 20)
 		judge(20, 1);
 		judge(15, 1);
-		// [Wind] PressureIterations 10 against the shipped 20 at 60 fps (2026-11-22: AutoBench saves 0.09-0.14 ms; this is
-		// what it changes in the field, by the same measures and tolerances; shown, not judged)
-		for (const int it : { 10, 14 }) {
+		// 0.4.1: StepsPerFrame with [Wind] SingleStepFps (the default 30 must step as before; low-spec 20)
+		{
+			const bool def = WindRules::StepsPerFrame(1.0f / 31.0f) == 1 && WindRules::StepsPerFrame(1.0f / 29.0f) == 2 &&
+			                 WindRules::StepsPerFrame(1.0f / 31.0f, 1.0f / 30.0f) == 1 && WindRules::StepsPerFrame(1.0f / 29.0f, 1.0f / 30.0f) == 2;
+			const bool low = WindRules::StepsPerFrame(1.0f / 25.0f, 1.0f / 20.0f) == 1 && WindRules::StepsPerFrame(1.0f / 21.0f, 1.0f / 20.0f) == 1 &&
+			                 WindRules::StepsPerFrame(1.0f / 19.0f, 1.0f / 20.0f) == 2;
+			// the ends of the ini range and the exact limit: a frame of exactly 1 / SingleStepFps still takes one step
+			const bool ends = WindRules::StepsPerFrame(1.0f / 30.0f, 1.0f / 30.0f) == 1 && WindRules::StepsPerFrame(1.0f / 59.0f, 1.0f / 60.0f) == 2 &&
+			                  WindRules::StepsPerFrame(1.0f / 61.0f, 1.0f / 60.0f) == 1 && WindRules::StepsPerFrame(WindRules::kLongestFrame, 1.0f / 15.0f) == 1;
+			Check(def && low && ends, "wind steps a frame by SingleStepFps (30: one step at 31 fps, two at 29; 20: one at 25 and 21, two at 19; 60 and 15 at their ends)",
+				std::string(def ? "default as before" : "default CHANGED") + ", " + (low ? "low-spec as set" : "low-spec wrong") + ", " + (ends ? "ends as set" : "ends wrong"));
+			// StepEvery 2 as in 0.4.0: a skip at 48 frames a second or more (50 included: the skip saves a column build even
+			// when the next frame takes two steps), none below; the span after a skip in one step up to 1/30 x 1.05, and up
+			// to 1/20 x 1.05 with low-spec 20
+			const bool skips = WindRules::StepEverySkips(1.0f / 60.0f) && WindRules::StepEverySkips(1.0f / 50.0f) && !WindRules::StepEverySkips(1.0f / 40.0f) &&
+			                   !WindRules::StepEverySkips(0.0f) && WindRules::SpanSteps(2.0f / 60.0f) == 1 && WindRules::SpanSteps(2.0f / 50.0f) == 2 &&
+			                   WindRules::SpanSteps(2.0f / 50.0f, 1.0f / 20.0f) == 1;
+			Check(skips, "StepEvery 2 skips and spans as in 0.4.0 (SingleStepFps sets the span's one-step limit)", skips ? "as set" : "wrong");
+		}
+		// [Wind] PressureIterations against the reference's 20 at 60 fps (20 was the shipped value until 0.4.0 shipped 10,
+		// 2026-11-22: AutoBench saves 0.09-0.14 ms; this is what it changes in the field, by the same measures and
+		// tolerances; shown, not judged). 10: shipped since 0.4.0; 8: low-spec mode (0.4.1).
+		for (const int it : { 8, 10, 14 }) {
 			const auto r = RunFrameRateCase(a_dev, a_ctx, a_sim, a_flat, 60, 1, it);
 			const bool ok = r.finite && ref.finite && std::fabs(r.travel - ref.travel) <= kTravelTol && std::fabs(r.refill - ref.refill) <= kFogTol &&
 			                std::fabs(r.lane - ref.lane) <= kFogTol;
 			std::printf("INFO 2 s at 60 fps with %d pressure iterations match 20 : %s: hole carried %f units (20: %f, tolerance %f), fog at its centre in still air %f (20: %f), runner's lane %f (20: %f, tolerance %f)\n",
 				it, ok ? "within the tolerances" : "outside the tolerances", r.travel, ref.travel, kTravelTol, r.refill, ref.refill, r.lane, ref.lane, kFogTol);
+		}
+		// 0.4.1 low-spec mode, judged: the wind a low-spec player gets (the preset's texel size, steps and pressure sweeps,
+		// read from LowSpec.h and the shipped ini) against the reference (60 fps, one step, 20 sweeps, 32-unit texels).
+		// Tolerances set in the hotfix plan before this was measured: travel as for the default, the fog amounts within
+		// 0.04 (twice the default's). Shown beside it, not judged: the grid's own share (the preset's texels at 60 fps with
+		// the reference's steps and sweeps), and a user's own grid kept by the preset's grid rule (32-unit texels with the
+		// preset's steps and sweeps), which is outside 0.04 (2026-11-27: 0.042 - 0.067; the coarser grid makes a runner's
+		// lane shallower and one step a frame makes it deeper, so the full preset passes partly by the two cancelling).
+		// The test field is kRes texels whatever their size, so the coarser runs cover a larger area (1.5 x for 48 units);
+		// the measures are local (a lane depth, a hole's drift and refill). Walls and cliffs are not covered here.
+		constexpr float   kLowSpecFogTol = 0.04f;
+		const float       ssf = std::stof(LowSpecPresetValue("wind|singlestepfps", 1));
+		const int         sweeps = std::stoi(LowSpecPresetValue("wind|pressureiterations", 1));
+		const float       lowCell = std::stof(LowSpecShippedValue("render|worldsize")) / std::stof(LowSpecPresetValue("wind|resolution", 1));
+		const std::string lowCellText = std::to_string(lowCell).substr(0, 4);
+		auto              detailOf = [&](const FrameRateResult& a_r, int a_steps, float a_fogTol) {
+			return std::to_string(a_steps) + (a_steps == 1 ? " step" : " steps") + " a frame; hole carried " + std::to_string(a_r.travel) + " units (reference " +
+			       std::to_string(ref.travel) + ", tolerance " + std::to_string(kTravelTol) + "), fog at its centre in still air " + std::to_string(a_r.refill) +
+			       " (reference " + std::to_string(ref.refill) + "), runner's lane " + std::to_string(a_r.lane) + " (reference " + std::to_string(ref.lane) +
+			       ", tolerance " + std::to_string(a_fogTol) + ")";
+		};
+		auto within = [&](const FrameRateResult& a_r, float a_fogTol) {
+			return a_r.finite && ref.finite && std::fabs(a_r.travel - ref.travel) <= kTravelTol && std::fabs(a_r.refill - ref.refill) <= a_fogTol &&
+			       std::fabs(a_r.lane - ref.lane) <= a_fogTol;
+		};
+		{
+			const auto r = RunFrameRateCase(a_dev, a_ctx, a_sim, a_flat, 60, 1, 20, lowCell);
+			std::printf("INFO low-spec grid alone: 2 s at 60 fps, one step, 20 sweeps, %s-unit texels, against the reference : %s: %s\n", lowCellText.c_str(),
+				within(r, kLowSpecFogTol) ? "within the tolerances" : "outside the tolerances", detailOf(r, 1, kLowSpecFogTol).c_str());
+		}
+		for (const int fps : { 25, 20 }) {
+			const int steps = WindRules::StepsPerFrame(1.0f / static_cast<float>(fps), 1.0f / ssf);
+			for (const float cell : { kGameCell, lowCell }) {
+				const auto        r = RunFrameRateCase(a_dev, a_ctx, a_sim, a_flat, fps, steps, sweeps, cell);
+				const bool        ok = steps == 1 && within(r, kLowSpecFogTol);
+				const bool        preset = cell == lowCell;
+				const std::string name = std::string(preset ? "low-spec wind" : "low-spec steps and sweeps on a kept 32-unit grid") + ": 2 s at " +
+				                         std::to_string(fps) + " fps, one step a frame, " + std::to_string(sweeps) + " pressure sweeps, " +
+				                         (preset ? lowCellText : std::string("32")) + "-unit texels, match the reference (60 fps, 20 sweeps; fog within " +
+				                         std::to_string(kLowSpecFogTol) + ")";
+				if (preset) {
+					Check(ok, name.c_str(), detailOf(r, steps, kLowSpecFogTol));
+				} else {
+					std::printf("INFO %s : %s: %s\n", name.c_str(), ok ? "within the tolerances" : "outside the tolerances", detailOf(r, steps, kLowSpecFogTol).c_str());
+				}
+			}
 		}
 	}
 

@@ -19,6 +19,7 @@ namespace Settings
 	// 3 shows what the half-resolution upsampling changes, 3 against 2 what the step count changes.
 	inline int       debugView{ 0 };
 	inline int       menuLanguage{ 0 };   // [General] MenuLanguage: the settings page's language, 0 English, 1 Korean
+	inline int       lowSpec{ 0 };        // [General] LowSpec (0.4.1): 0 off, 1 low, 2 lower; the presets are in LowSpec.h
 	inline int       shadowMatrixMode{ 0 };   // [General] ShadowMatrixMode (diagnosis of DebugView 4, 0 - 3; 0 = Community Shaders' convention)
 	// [Render] SceneShadow (2026-11-21, A1): the game's sun shadows (trees, terrain, actors) shade the fog by day; 0 = off,
 	// 1 = a fully shadowed spot keeps 45 % of its brightness. Needs SunShadow on (the sun's reach on the layer).
@@ -231,6 +232,9 @@ namespace Settings
 	// no columns built) and the next frame steps once over both frames' time: the 30 fps case of the offline check
 	// "2 s at 30 fps match 60 fps". About half the wind cost; the fog's own motion updates 30 times a second.
 	inline int   windStepEvery{ 1 };
+	// [Wind] SingleStepFps (0.4.1): frames a second down to which the wind takes one step a frame; below it a frame takes
+	// two (WindRules::StepsPerFrame). 30 = as before; low-spec mode sets 20.
+	inline float windSingleStepFps{ 30.0f };
 	inline float windScale{ 105.0f };        // Sky::windSpeed -> units/s. 300 moved the fog at 2-2.6 m/s in game (windSpeed 0.4-0.6, 2026-11-08); real fog drifts about 0.3-1 m/s (video estimates)
 	// windRelax 0.5 and velocityDissipation 0.2: half of each (a wake that lasts twice as long) was measured and not
 	// taken, the swirls vorticity confinement feeds then burst (WindSimCheck.cpp TestLongRunStable).
