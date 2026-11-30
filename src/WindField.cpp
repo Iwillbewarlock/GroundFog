@@ -473,6 +473,9 @@ namespace WindField
 		// circle is tracked (its speed comes from its last position), also those that get no slot this frame.
 		// Left out (WindRules::Disturbs): a rider (the mount is in the list too and stirs the fog for both), anything
 		// standing still, and anything with its feet above the layer's reach (flying, on a bridge or a wall).
+		void CollectTorch(RE::Actor* a_actor);
+		std::vector<WindRules::Heat> g_frameTorches;   // torches gathered during FillActors's highActorHandles pass
+
 		void FillActors(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre, Clock::time_point a_now)
 		{
 			static std::vector<WindRules::Body> moving;   // render thread only; kept to save the allocations
@@ -481,6 +484,9 @@ namespace WindField
 			moving.clear();
 			dist2.clear();
 			wake.clear();
+			g_frameTorches.clear();
+			auto* const        tes = RE::TES::GetSingleton();
+			const bool         collectTorches = Settings::torchClear > 0.0f && tes && !tes->interiorCell;
 			auto*              player = RE::PlayerCharacter::GetSingleton();
 			const RE::NiPoint3 playerPos = player ? player->GetPosition() : a_centre;
 			g_player.seen = false;
@@ -547,10 +553,14 @@ namespace WindField
 				wake.emplace_back(step, run);
 				dist2.push_back((pos.x - playerPos.x) * (pos.x - playerPos.x) + (pos.y - playerPos.y) * (pos.y - playerPos.y));
 			};
+			if (collectTorches) CollectTorch(player);
 			add(player);   // first, at distance 0: keeps the first slot
 			if (auto* lists = RE::ProcessLists::GetSingleton()) {
 				for (auto& handle : lists->highActorHandles) {
-					add(handle.get().get());
+					const auto       actorPtr = handle.get();   // keep NiPointer alive through both calls (Codex review 2026-11-30)
+					RE::Actor* const actor = actorPtr.get();
+					if (collectTorches && actor && actor != player) CollectTorch(actor);
+					add(actor);
 				}
 			}
 			const auto slots = static_cast<std::size_t>(std::clamp(Settings::maxActors, 0, WindShaders::kMaxDrags));
@@ -588,6 +598,10 @@ namespace WindField
 		// HeatReach, AirSources.cpp fires; GPL-3.0, used with permission). Render thread only.
 		using Fire = WindRules::Heat;
 		std::vector<Fire>     g_fires;
+		double                g_fireScanMaxMs{ 0.0 };
+		double                g_hazardScanMaxMs{ 0.0 };
+		std::uint32_t         g_fireScanCount{ 0 };
+		std::uint32_t         g_hazardScanCount{ 0 };
 		int                   g_fireScanIn{ 0 };
 		std::size_t           g_firesLogged{ static_cast<std::size_t>(-1) };
 		constexpr int         kFireScanFrames = 300;   // fires do not move; 90 frames with a 9000-unit scan cost up to 7.45 ms each time in game (2026-11-17)
@@ -637,10 +651,12 @@ namespace WindField
 				}
 				return RE::BSContainer::ForEachResult::kContinue;
 			});
+			const double scanMs = std::chrono::duration<double, std::milli>(Clock::now() - scanStart).count();
+			g_fireScanMaxMs = std::max(g_fireScanMaxMs, scanMs);
+			++g_fireScanCount;
 			if (g_fires.size() != g_firesLogged) {
 				g_firesLogged = g_fires.size();
-				logger::info("wind field: {} fires round the player (scan {:.2f} ms){}", g_fires.size(),
-					std::chrono::duration<double, std::milli>(Clock::now() - scanStart).count(),
+				logger::info("wind field: {} fires round the player (scan {:.2f} ms){}", g_fires.size(), scanMs,
 					g_fires.empty() ? std::string() : std::format(", the first at ({:.0f}, {:.0f}, {:.0f}) clearing {:.0f}", g_fires[0].x, g_fires[0].y, g_fires[0].z, g_fires[0].radius));
 			}
 			return true;
@@ -687,37 +703,28 @@ namespace WindField
 				}
 				return RE::BSContainer::ForEachResult::kContinue;
 			});
+			const double scanMs = std::chrono::duration<double, std::milli>(Clock::now() - scanStart).count();
+			g_hazardScanMaxMs = std::max(g_hazardScanMaxMs, scanMs);
+			++g_hazardScanCount;
 			// logged when hazards appear or all go out (not at every count change while a flame wall is being drawn)
 			if (g_hazardsLogged == static_cast<std::size_t>(-1) || (g_hazards.size() == 0) != (g_hazardsLogged == 0)) {
 				g_hazardsLogged = g_hazards.size();
-				logger::info("wind field: {} burning hazards round the player (scan {:.2f} ms){}", g_hazards.size(),
-					std::chrono::duration<double, std::milli>(Clock::now() - scanStart).count(),
+				logger::info("wind field: {} burning hazards round the player (scan {:.2f} ms){}", g_hazards.size(), scanMs,
 					g_hazards.empty() ? std::string() : std::format(", the first's own radius {:.0f}", firstRadius));
 			}
 		}
 
-		// The player and the actors near it holding a torch (a carried Light in the left hand), at their feet.
-		template <class F>
-		void ForEachTorch(F&& a_add)
+		// The player and the actors near it holding a torch (a carried Light in the left hand), collected during FillActors's
+		// single highActorHandles pass. Same checks as before (not a swimmer, disabled, dead, or marked for deletion).
+		void CollectTorch(RE::Actor* a_actor)
 		{
-			auto* tes = RE::TES::GetSingleton();
-			if (!tes || tes->interiorCell) return;   // as the fires and hazards
-			auto add = [&](RE::Actor* a_actor) {
-				// not a swimmer (the torch is out of sight; Carbon review 2026-11-17), nor one disabled or being deleted
-				if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDead() || a_actor->IsDisabled() || a_actor->IsMarkedForDeletion() ||
-					a_actor->AsActorState()->IsSwimming())
-					return;
-				const auto* held = a_actor->GetEquippedObject(true);
-				if (!held || held->GetFormType() != RE::FormType::Light) return;
-				const auto p = a_actor->GetPosition();
-				a_add(Fire{ p.x, p.y, p.z, Settings::torchReach, Settings::torchClear });
-			};
-			add(RE::PlayerCharacter::GetSingleton());
-			if (auto* lists = RE::ProcessLists::GetSingleton()) {
-				for (auto& handle : lists->highActorHandles) {
-					add(handle.get().get());
-				}
-			}
+			if (!a_actor || !a_actor->Is3DLoaded() || a_actor->IsDead() || a_actor->IsDisabled() || a_actor->IsMarkedForDeletion() ||
+				a_actor->AsActorState()->IsSwimming())
+				return;
+			const auto* held = a_actor->GetEquippedObject(true);
+			if (!held || held->GetFormType() != RE::FormType::Light) return;
+			const auto p = a_actor->GetPosition();
+			g_frameTorches.push_back(Fire{ p.x, p.y, p.z, Settings::torchReach, Settings::torchClear });
 		}
 
 		void FillBlasts(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre)
@@ -794,7 +801,8 @@ namespace WindField
 			// its rate (FireClear, TorchClear), no push of its own beyond the blast's gentle divergence (the edge churns),
 			// boiling the fog off at FireEvaporate x that rate a second.
 			if (Settings::fireClear > 0.0f || Settings::torchClear > 0.0f) {
-				std::vector<Fire> near;
+				static std::vector<Fire> near;   // render thread only; reused across frames
+				near.clear();
 				auto consider = [&](const Fire& a_f) {
 					if (std::fabs(a_f.x - a_centre.x) > half || std::fabs(a_f.y - a_centre.y) > half) return;
 					// a brazier on a wall or a bridge high over the ground leaves the fog below alone (as the impacts above)
@@ -818,10 +826,12 @@ namespace WindField
 					}
 				}
 				if (Settings::torchClear > 0.0f) {
-					ForEachTorch(consider);
+					for (const auto& t : g_frameTorches) consider(t);
 				}
 				std::sort(near.begin(), near.end(), [&](const Fire& a_l, const Fire& a_r) {
-					return std::hypot(a_l.x - a_centre.x, a_l.y - a_centre.y) < std::hypot(a_r.x - a_centre.x, a_r.y - a_centre.y);
+					const float ldx = a_l.x - a_centre.x, ldy = a_l.y - a_centre.y;
+					const float rdx = a_r.x - a_centre.x, rdy = a_r.y - a_centre.y;
+					return ldx * ldx + ldy * ldy < rdx * rdx + rdy * rdy;
 				});
 				// one slot per spot, the stronger source keeping it (WindRules::PickHeat)
 				for (const auto& f : WindRules::PickHeat(near, static_cast<std::size_t>(std::max(WindShaders::kMaxBlasts - count, 0)))) {
@@ -1267,13 +1277,18 @@ namespace WindField
 
 		// The actors and impacts are the frame's (held over its steps); the clock and the wind travel advance with
 		// each step and end at the values BuildColumns passes (the equilibrium pattern must be the same in both).
-		for (int s = 1; s <= steps; ++s) {
-			const float part = static_cast<float>(s) / static_cast<float>(steps);
-			cb.time[1] = s == steps ? g_simTime : timeBefore + dt * part;
-			cb.time[2] = s == steps ? g_gustX : gustBeforeX + windX * dt * part;
-			cb.time[3] = s == steps ? g_gustY : gustBeforeY + windY * dt * part;
-			g_sim.Step(a_ctx, cb, Settings::enableWalls ? a_heights : nullptr, Settings::pressureIterations);
+		// StepMulti runs all substeps under one ComputeGuard and one CSWall pass (heights do not change mid-frame).
+		std::array<WindShaders::SimCB, 2> stepCbs{};
+		const int                         stepCount = std::clamp(steps, 1, 2);
+		for (int s = 1; s <= stepCount; ++s) {
+			const float part = static_cast<float>(s) / static_cast<float>(stepCount);
+			auto&       scb = stepCbs[static_cast<std::size_t>(s - 1)];
+			scb = cb;
+			scb.time[1] = s == stepCount ? g_simTime : timeBefore + dt * part;
+			scb.time[2] = s == stepCount ? g_gustX : gustBeforeX + windX * dt * part;
+			scb.time[3] = s == stepCount ? g_gustY : gustBeforeY + windY * dt * part;
 		}
+		g_sim.StepMulti(a_ctx, stepCbs.data(), stepCount, Settings::enableWalls ? a_heights : nullptr, Settings::pressureIterations);
 		++g_stats.steps;
 		g_stats.substeps += static_cast<std::uint64_t>(steps);
 		if (steps > 1) {
@@ -1292,14 +1307,14 @@ namespace WindField
 	void BuildColumns(ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights, ID3D11ShaderResourceView* a_place,
 		std::array<float, 4> a_placeParams, std::array<float, 4> a_steamParams, std::array<float, 4> a_placeGrid,
 		std::array<float, 4> a_look, ID3D11ShaderResourceView* a_coarse, std::array<float, 4> a_coarseGrid,
-		std::array<float, 4> a_coarseParams)
+		std::array<float, 4> a_coarseParams, std::uint64_t a_heightRev)
 	{
 		if (!g_sim.Ready() || !g_haveGrid) {
 			return;
 		}
 		g_sim.SetStreaks(a_ctx, StreakRows());
 		g_sim.SetBankDensity(Settings::bankDensity);
-		g_sim.BuildColumns(a_ctx, a_heights, Settings::thickness, g_simTime, g_gustX, g_gustY, a_place, a_placeParams, a_steamParams, a_placeGrid, a_look, a_coarse, a_coarseGrid, a_coarseParams);
+		g_sim.BuildColumns(a_ctx, a_heights, Settings::thickness, g_simTime, g_gustX, g_gustY, a_place, a_placeParams, a_steamParams, a_placeGrid, a_look, a_coarse, a_coarseGrid, a_coarseParams, a_heightRev);
 		if (Settings::profiler) {
 			UpdateProbe(a_ctx);   // after the build: the relief is this frame's, on this frame's grid
 		} else if (g_probe.size != 0) {
@@ -1307,7 +1322,12 @@ namespace WindField
 		}
 	}
 
+	std::uint64_t             LandCacheHits() { return g_sim.Ready() ? g_sim.LandCacheHits() : 0; }
+	std::uint64_t             LandCacheMisses() { return g_sim.Ready() ? g_sim.LandCacheMisses() : 0; }
+
 	ID3D11ShaderResourceView* ColumnSrv() { return g_sim.Ready() ? g_sim.ColumnSrv() : nullptr; }
+	std::uint64_t             ColumnRevision() { return g_sim.Ready() ? g_sim.ColumnRevision() : 0; }
+	int                       ColumnResolution() { return g_sim.Ready() ? g_sim.Resolution() : 0; }
 	ID3D11ShaderResourceView* UpperSrv() { return g_sim.Ready() ? g_sim.UpperSrv() : nullptr; }
 	ID3D11Texture2D*          ColumnTexture() { return g_sim.Ready() ? g_sim.ColumnTexture() : nullptr; }
 	ID3D11Texture2D*          UpperTexture() { return g_sim.Ready() ? g_sim.UpperTexture() : nullptr; }
@@ -1375,4 +1395,15 @@ namespace WindField
 		return s;
 	}
 	const Stats&              GetStats() { return g_stats; }
+	void                      ConsumeScanTimes(double& a_fireMaxMs, double& a_hazardMaxMs, std::uint32_t& a_fireCount, std::uint32_t& a_hazardCount)
+	{
+		a_fireMaxMs = g_fireScanMaxMs;
+		a_hazardMaxMs = g_hazardScanMaxMs;
+		a_fireCount = g_fireScanCount;
+		a_hazardCount = g_hazardScanCount;
+		g_fireScanMaxMs = 0.0;
+		g_hazardScanMaxMs = 0.0;
+		g_fireScanCount = 0;
+		g_hazardScanCount = 0;
+	}
 }

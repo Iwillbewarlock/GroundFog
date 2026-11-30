@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(GroundFog VERSION 0.4.1 LANGUAGES CXX)
+project(GroundFog VERSION 0.4.2 LANGUAGES CXX)
 
 set(ENABLE_SKYRIM_SE ON  CACHE BOOL "" FORCE)
 set(ENABLE_SKYRIM_AE ON  CACHE BOOL "" FORCE)
@@ -28,6 +28,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/GameFog.cpp
     src/WeatherFog.cpp
     src/Menu.cpp
+    src/IndoorProbe.cpp
 )
 
 # The shipped ini as a byte array (Settings::ResetToDefaults writes it back). Regenerated when the ini changes.
@@ -55,19 +56,26 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d11.lib
     d3dcompiler.lib
     dxguid.lib
+    version.lib   # VerQueryValueW: the loaded CommunityShaders.dll version (WeatherFog.cpp)
 )
 
 option(BUILD_OFFLINE_TOOLS "Build the offline shader check" ON)
 
 if(BUILD_OFFLINE_TOOLS)
     # Offline checks: compiles the wind and raymarch shaders and runs them on WARP, plus the CPU-side rules.
-    add_executable(FogShaderCheck tools/offline/FogShaderCheck.cpp tools/offline/WindSimCheck.cpp tools/offline/RaymarchCheck.cpp tools/offline/SceneRatioCheck.cpp tools/offline/StreakCheck.cpp tools/offline/FogSightCheck.cpp tools/offline/FogSightFingerprintCheck.cpp tools/offline/LowSpecCheck.cpp src/CallScan.cpp src/WindSim.cpp)
+    add_executable(FogShaderCheck tools/offline/FogShaderCheck.cpp tools/offline/WindSimCheck.cpp tools/offline/RaymarchCheck.cpp tools/offline/ProfileBodyCheck.cpp tools/offline/SceneRatioCheck.cpp tools/offline/StreakCheck.cpp tools/offline/FogSightCheck.cpp tools/offline/FogSightFingerprintCheck.cpp tools/offline/LowSpecCheck.cpp tools/offline/CsLinearCheck.cpp tools/offline/IndoorNavCheck.cpp tools/offline/ResidentialCheck.cpp src/CallScan.cpp src/WindSim.cpp)
     # generated/: DefaultIni.h, the shipped ini LowSpecCheck reads (LowSpec presets against the real keys)
     target_include_directories(FogShaderCheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_compile_features(FogShaderCheck PRIVATE cxx_std_23)
     target_compile_definitions(FogShaderCheck PRIVATE GROUNDFOG_OFFLINE)
+    # STL index checks in Release for the checker only: a read one past the end fails fast (CsLinearCheck.cpp, the JSON scan).
+    target_compile_definitions(FogShaderCheck PRIVATE _MSVC_STL_HARDENING=1)
     target_link_libraries(FogShaderCheck PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib)
     target_compile_definitions(FogShaderCheck PRIVATE GROUNDFOG_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    # Reads the indoor probe's dumps ([Debug] IndoorProbe): IndoorDumpReport <dump file or folder>
+    add_executable(IndoorDumpReport tools/offline/IndoorDumpReport.cpp)
+    target_include_directories(IndoorDumpReport PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_features(IndoorDumpReport PRIVATE cxx_std_23)
     # Writes the shipped shader files (dist/SKSE/Plugins/GroundFogShaders; build.cmd runs it before the check).
     add_executable(ShaderPack tools/offline/ShaderPack.cpp src/WindSim.cpp)
     target_include_directories(ShaderPack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

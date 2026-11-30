@@ -47,6 +47,8 @@ namespace Terrain
 
 	const Grid&               GetGrid();
 	std::span<const float>    Heights();  // size*size, row-major (y rows, x columns), kUnknown where unread
+	// Min and max of known cells in Heights(), cached until the heights change; false if no cell is known.
+	bool                      HeightRange(float& a_lo, float& a_hi);
 	// Same layout: PlacementRules::Kind of each cell (land, marsh land, lake, river, marsh water, hot spring, sea).
 	std::span<const std::uint8_t> Kinds();
 	bool                      KindsDirty();   // kinds or heights changed since the last ClearKindsDirty

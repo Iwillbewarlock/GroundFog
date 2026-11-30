@@ -315,16 +315,39 @@ namespace
 				  std::fabs(FogLight::Luminance(noSky) - 0.3f) < 1e-4f,
 			"fog light at night and with black inputs", "night weight " + std::to_string(wNight) + ", black -> grey " + std::to_string(black[0]) +
 															", no sky -> luminance " + std::to_string(FogLight::Luminance(noSky)));
+		// Regression (0.4.0 purple/blue fog bug): dark saturated purple ambient boosted by moonlight, pure blue ambient
+		// at gain=1 (tests sPeak alone) and high gain, and negative-G luminance cancellation must stay finite, non-negative,
+		// preserve target luminance, and fall back to neutral grey on negative/NaN channels.
+		float      gPurp = 0.0f, gBlue = 0.0f, gPeak = 0.0f, gNeg = 0.0f;
+		const auto purp = FogLight::Colour({ 0.03f, 0.0f, 0.03f }, { 0.40f, 0.40f, 0.45f }, 0.0f, 0.147f, &gPurp);
+		const auto blue = FogLight::Colour({ 0.0f, 0.0f, 0.05f }, { 0.40f, 0.40f, 0.40f }, 0.0f, 0.15f, &gBlue);
+		const auto bluePeakOnly = FogLight::Colour({ 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f, 0.0722f, &gPeak);
+		const auto neg = FogLight::Colour({ 1.0f, -0.398f, 1.0f }, { 1.0f, 1.0f, 1.0f }, 0.0f, 0.35f, &gNeg);
+		const auto nanIn = FogLight::Colour({ std::numeric_limits<float>::quiet_NaN(), 0.2f, std::numeric_limits<float>::infinity() }, sun, 0.0f, 0.2f);
+		const bool okClamp = std::fabs(FogLight::Luminance(purp) - 0.147f) < 1e-4f && purp[1] > 0.08f && purp[0] < 0.25f && gPurp > 15.0f &&
+		                     std::fabs(FogLight::Luminance(blue) - 0.15f) < 1e-4f && blue[2] < 0.50f && blue[0] > 0.10f &&
+		                     std::fabs(FogLight::Luminance(bluePeakOnly) - 0.0722f) < 1e-4f && std::fabs(gPeak - 1.0f) < 1e-3f &&
+		                     (bluePeakOnly[2] / 0.0722f) <= FogLight::kMaxChromaPeak + 1e-3f && bluePeakOnly[0] > 0.05f &&
+		                     std::fabs(FogLight::Luminance(neg) - 0.35f) < 1e-4f && std::fabs(neg[0] - 0.35f) < 1e-4f && std::fabs(neg[1] - 0.35f) < 1e-4f &&
+		                     std::isfinite(nanIn[0]) && std::isfinite(nanIn[1]) && std::isfinite(nanIn[2]) && nanIn[0] >= 0.0f;
+		Check(okClamp, "fog light clamps extreme gain, pure-blue sPeak at gain 1, and neutralises negative/NaN channels",
+			"purp (" + std::to_string(purp[0]) + "," + std::to_string(purp[1]) + "," + std::to_string(purp[2]) + ") gain " + std::to_string(gPurp) +
+				", bluePeak B/Y " + std::to_string(bluePeakOnly[2] / 0.0722f) +
+				", negG (" + std::to_string(neg[0]) + "," + std::to_string(neg[1]) + "," + std::to_string(neg[2]) + ")");
 	}
 }
 
 int RunWindSimChecks();   // WindSimCheck.cpp, returns failures
 int RunRaymarchChecks();  // RaymarchCheck.cpp
+int RunProfileBodyChecks();   // ProfileBodyCheck.cpp: BodyProfile 0 golden hashes, the glow across the plain top
 int RunSceneRatioChecks();   // SceneRatioCheck.cpp
 int RunStreakTrackerChecks();   // StreakCheck.cpp
 int RunFogSightChecks();   // FogSightCheck.cpp
 int RunFogSightFingerprintChecks();   // FogSightFingerprintCheck.cpp
 int RunLowSpecChecks();   // LowSpecCheck.cpp: [General] LowSpec against the shipped ini
+int RunCsLinearChecks();   // CsLinearCheck.cpp: Community Shaders Linear Lighting from its settings files
+int RunIndoorNavChecks();   // IndoorNavCheck.cpp: indoor floors from navmeshes (src/IndoorNav.h)
+int RunResidentialChecks();   // ResidentialCheck.cpp: the residential fog rule against its table (src/ResidentialRule.h)
 int WaivedSamplingFailures();   // WindSimCheck.cpp: the one known FogSampling 1 line, printed as FAIL but not counted
 
 int main()
@@ -338,11 +361,15 @@ int main()
 	TestFogLight();
 	g_fail += RunWindSimChecks();
 	g_fail += RunRaymarchChecks();
+	g_fail += RunProfileBodyChecks();
 	g_fail += RunSceneRatioChecks();
 	g_fail += RunStreakTrackerChecks();
 	g_fail += RunFogSightChecks();
 	g_fail += RunFogSightFingerprintChecks();
 	g_fail += RunLowSpecChecks();
+	g_fail += RunCsLinearChecks();
+	g_fail += RunIndoorNavChecks();
+	g_fail += RunResidentialChecks();
 	if (WaivedSamplingFailures() > 0) {
 		std::printf("%s (%d failures; %d known FogSampling 1 failure not counted, see its FAIL line)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail,
 			WaivedSamplingFailures());

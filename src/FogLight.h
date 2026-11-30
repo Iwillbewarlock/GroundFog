@@ -34,6 +34,29 @@ namespace FogLight
 
 	inline float Luminance(const Rgb& a_c) { return 0.2126f * a_c[0] + 0.7152f * a_c[1] + 0.0722f * a_c[2]; }
 
+	// Rejects NaN / Inf / negative channels (e.g. weather or shader mods writing negative ambient G, which cancelled
+	// luminance and blew up a_sky / ls into neon magenta). Caps absurdly huge finite inputs (> 64) while preserving
+	// normal HDR values. Sets *a_bad = true if any channel was negative or non-finite so Colour can fall back to neutral chroma.
+	inline Rgb Sanitize(const Rgb& a_c, bool* a_bad = nullptr)
+	{
+		auto clean = [&](float a_v) {
+			if (!std::isfinite(a_v) || a_v < 0.0f) {
+				if (a_bad) *a_bad = true;
+				return 0.0f;
+			}
+			return std::min(a_v, 64.0f);
+		};
+		return { clean(a_c[0]), clean(a_c[1]), clean(a_c[2]) };
+	}
+
+	// Maximum luminance boost over the tinting light before chroma is smoothly pulled toward neutral grey, and
+	// maximum single-channel chromaticity ratio (R/Y, G/Y, B/Y). Clear sky (~2.0) and sunset (~3.0) stay untouched;
+	// dark saturated purple/blue ambient boosted by bright moon/sunlight (10x-20x) or pure blue (B/Y = 13.85) cannot
+	// turn the fog neon magenta or electric blue. Luminance is preserved exactly because Lum(1,1,1) == Lum(c) == 1.
+	inline constexpr float kMaxChromaGain = 3.0f;
+	inline constexpr float kMaxChromaGainLinear = 5.5f;   // linear lighting (c^2.4) naturally yields ~3.4x on clear days/nights
+	inline constexpr float kMaxChromaPeak = 3.5f;
+
 	// Direct share of the horizontal irradiance at a sun elevation in degrees (the table above, linear between rows).
 	inline float DirectShare(float a_elevationDeg)
 	{
@@ -67,19 +90,48 @@ namespace FogLight
 
 	// The fog's colour: the sky's and the sun's chromaticities mixed by a_sunWeight, at luminance a_luminance.
 	// A black input light (luminance ~ 0) has no chromaticity: the other light's is used, or grey when both are black.
-	inline Rgb Colour(const Rgb& a_sky, const Rgb& a_sun, float a_sunWeight, float a_luminance)
+	// Any light with negative/non-finite channels falls back to neutral grey chroma so corrupted inputs cannot tint the fog.
+	// Optional a_outGain receives the largest luminance boost (lum / sourceLum) applied to an active light (for logs).
+	inline Rgb Colour(const Rgb& a_sky, const Rgb& a_sun, float a_sunWeight, float a_luminance, float* a_outGain = nullptr,
+		float a_maxGain = kMaxChromaGain)
 	{
 		constexpr float kBlack = 1e-5f;
-		const float ls = Luminance(a_sky);
-		const float lu = Luminance(a_sun);
-		float       w = std::clamp(a_sunWeight, 0.0f, 1.0f);
-		if (!(lu > kBlack)) w = 0.0f;
-		if (!(ls > kBlack)) w = lu > kBlack ? 1.0f : 0.0f;
+		bool            skyBad = false;
+		bool            sunBad = false;
+		const Rgb       skyS = Sanitize(a_sky, &skyBad);
+		const Rgb       sunS = Sanitize(a_sun, &sunBad);
+		const float     lum = std::isfinite(a_luminance) && a_luminance > 0.0f ? std::min(a_luminance, 64.0f) : 0.0f;
+		const float     ls = Luminance(skyS);
+		const float     lu = Luminance(sunS);
+		float           w = std::clamp(std::isfinite(a_sunWeight) ? a_sunWeight : 0.0f, 0.0f, 1.0f);
+		if (!sunBad && !(lu > kBlack)) w = 0.0f;
+		if (!skyBad && !(ls > kBlack)) w = (lu > kBlack || sunBad) ? 1.0f : 0.0f;
+		const float maxGain = std::isfinite(a_maxGain) && a_maxGain > 0.0f ? a_maxGain : kMaxChromaGain;
+
+		auto chromaOf = [&](const Rgb& a_src, float a_srcLum, bool a_bad, float& a_gain) -> Rgb {
+			if (a_bad || !(a_srcLum > kBlack)) {
+				a_gain = 1.0f;
+				return { 1.0f, 1.0f, 1.0f };
+			}
+			Rgb c{ a_src[0] / a_srcLum, a_src[1] / a_srcLum, a_src[2] / a_srcLum };
+			a_gain = lum / a_srcLum;
+			const float sGain = a_gain > maxGain ? (maxGain / a_gain) : 1.0f;
+			const float peak = std::max({ c[0], c[1], c[2] });
+			const float sPeak = peak > kMaxChromaPeak ? ((kMaxChromaPeak - 1.0f) / (peak - 1.0f)) : 1.0f;
+			const float s = std::clamp(std::min(sGain, sPeak), 0.0f, 1.0f);
+			for (std::size_t i = 0; i < 3; ++i) c[i] = 1.0f + (c[i] - 1.0f) * s;
+			return c;
+		};
+		float     gainSky = 1.0f;
+		float     gainSun = 1.0f;
+		const Rgb skyC = chromaOf(skyS, ls, skyBad, gainSky);
+		const Rgb sunC = chromaOf(sunS, lu, sunBad, gainSun);
+		if (a_outGain) {
+			*a_outGain = std::max(w < 1.0f ? gainSky : 1.0f, w > 0.0f ? gainSun : 1.0f);
+		}
 		Rgb out{};
 		for (std::size_t c = 0; c < 3; ++c) {
-			const float sky = ls > kBlack ? a_sky[c] / ls : 1.0f;
-			const float sun = lu > kBlack ? a_sun[c] / lu : 1.0f;
-			out[c] = std::max(a_luminance, 0.0f) * ((1.0f - w) * sky + w * sun);
+			out[c] = lum * ((1.0f - w) * skyC[c] + w * sunC[c]);
 		}
 		return out;
 	}

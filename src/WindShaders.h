@@ -777,8 +777,11 @@ float2 LocalSlopeFade(float2 a_world, float a_ground)
 // Per texel: x = column height H (units above ground), y = optical thickness W (metres of fog at unit
 // density, seen from straight above), z = ground height (world z), w = 1 where the ground is known.
 // Iter: x = base thickness (units), y = time (s), z, w = base wind travel (units).
+// Precomputes static height-derived fields for CSColumn (ground, LocalHollow, LocalSlopeFade) into OutAny (R32G32B32A32_FLOAT).
+// Re-run only when the height texture, grid placement or wallSlope changes; CSColumn reads InAny[p] (1 load instead of 84).
+// Output: x = known ? ground : -2e30 (x > kKnownLimit recovers known; consumer restores ground = 0 when unknown), y = hollow, z = flat, w = wallFade.
 [numthreads(8, 8, 1)]
-void CSColumn(uint3 id : SV_DispatchThreadID)
+void CSLandCache(uint3 id : SV_DispatchThreadID)
 {
 	if (any(id.xy >= Res())) return;
 	const int2   p = int2(id.xy);
@@ -799,6 +802,24 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 			known = 1.0;
 		}
 	}
+	float  hollow = 0.0;
+	float2 sf = float2(1.0, 1.0);
+	if (known > 0.5) {
+		hollow = LocalHollow(world, ground);
+		sf = LocalSlopeFade(world, ground);
+	}
+	OutAny[p] = float4(known > 0.5 ? ground : -2.0e30, hollow, sf.x, sf.y);
+}
+
+[numthreads(8, 8, 1)]
+void CSColumn(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= Res())) return;
+	const int2   p = int2(id.xy);
+	const float2 world = ToWorld(float2(p));
+	const float4 lc = InAny[p];
+	const float  known = lc.x > kKnownLimit ? 1.0 : 0.0;
+	const float  ground = known > 0.5 ? lc.x : 0.0;
 	// Fog amount from the wind field (CSAdvectFog): 1 = the undisturbed layer, banks and gaps included.
 	const float2 fogS = InFog[p];   // x = rho, y = rho - rho_eq
 	const float  rho = fogS.x;
@@ -811,14 +832,14 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 	float        baseH = Iter.x * shape * bank;
 	float        hollowDense = 1.0;
 	if (CoarseP.z > 0.0 && known > 0.5) {
-		const float hollow = LocalHollow(world, ground);
+		const float hollow = lc.y;
 		const float hollowAdd = min(hollow * CoarseP.z, Iter.x * 0.6 * bank);
 		baseH += hollowAdd;
 		hollowDense = 1.0 + min(hollow * CoarseP.z / max(Iter.x, 1.0), 0.8);
 	}
 	float slopeRad = 1.0;
 	if (CoarseP.w > 0.0 && known > 0.5) {
-		const float2 sf = LocalSlopeFade(world, ground);   // x = flatness (0.35..1), y = wallFade (0..1)
+		const float2 sf = lc.zw;   // x = flatness (0.35..1), y = wallFade (0..1)
 		const float  amt = saturate(CoarseP.w);
 		slopeRad = lerp(1.0, sf.x * sf.y, amt);
 		baseH *= lerp(1.0, sf.x, amt * 0.5);

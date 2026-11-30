@@ -4,6 +4,7 @@
 #include "GameFog.h"
 #include "WeatherFog.h"
 #include "Hooks.h"
+#include "IndoorProbe.h"
 #include "SelfTest.h"
 #include "WindField.h"
 #include "Settings.h"
@@ -49,6 +50,7 @@ namespace
 		switch (a_msg->type) {
 		case SKSE::MessagingInterface::kDataLoaded:
 			WindField::RegisterEvents();
+			if (IndoorProbe::Active()) IndoorProbe::Register();   // as kept at game start by Hooks::Install
 			// Asked for here, written by the first frame's render hook on the main thread (GameFog::RunPending): this
 			// message can arrive on the game's loading thread. 1 = records untouched.
 			GameFog::RequestApply(Settings::gameFogScale);
@@ -60,6 +62,7 @@ namespace
 		case SKSE::MessagingInterface::kNewGame:
 			FogRenderer::Reset();
 			WindField::Reset();
+			if (IndoorProbe::Active()) IndoorProbe::Reset();   // [Debug] IndoorProbe: a load into the same interior is measured again
 			break;
 		default:
 			break;
@@ -68,7 +71,7 @@ namespace
 }
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 0, 4, 1, 0 },
+	.Version = REL::Version{ 0, 4, 2, 0 },
 	.Name = "GroundFog"sv,
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)
 
@@ -81,7 +84,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		return false;
 	}
 	SKSE::Init(a_skse, false);  // false: keep our own log set up above
-	logger::info("GroundFog 0.4.1 loading on runtime {}", a_skse->RuntimeVersion().string());
+	logger::info("GroundFog 0.4.2 loading on runtime {}", a_skse->RuntimeVersion().string());
 
 	Settings::Load();
 	if (Settings::enable) {

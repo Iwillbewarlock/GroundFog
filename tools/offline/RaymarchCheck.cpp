@@ -14,6 +14,7 @@
 #include "ShaderJobs.h"
 #include "WindRules.h"
 #include "Settings.h"   // the shipping defaults (inline values only; nothing here reads the ini)
+#include "FogSightMath.h"   // the CPU copy of the body profiles (BodyProfile checks)
 
 #include <DirectXMath.h>
 #include <d3d11.h>
@@ -22,7 +23,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -1474,6 +1477,7 @@ void main(uint3 id : SV_DispatchThreadID)
 			SafeRelease(_marchTex);
 		}
 		bool Ok() const { return _ok; }
+		int  body = 0;   // BodyProfile of the march (RayCB body[0])
 
 		// Composite alpha seen from a_eye units up at a_theta degrees toward ground point (a_x, a_y), the camera standing back along -x.
 		float Alpha(const WakeCols& a_cols, float a_x, float a_y, float a_eye, float a_theta, float a_opacity)
@@ -1528,6 +1532,7 @@ void main(uint3 id : SV_DispatchThreadID)
 			rc.box[3] = static_cast<float>(kSteps);
 			rc.fog[0] = a_opacity;
 			rc.fog[1] = kSteepness;
+			rc.body[0] = static_cast<float>(body);
 			rc.depth[0] = pf._33;
 			rc.depth[1] = pf._43;
 			rc.depth[2] = static_cast<float>(kWakeN);
@@ -3116,6 +3121,26 @@ void main(uint3 id : SV_DispatchThreadID)
 			const float aClosing = screen.Alpha(withTubes({ std::array<float, 8>{ cx, y, 200.0f, 0.0f, cx, y, 30.0f, 20.0f } }), cx, y, kWakeEye, 89.5f, op);
 			Check(std::fabs(aClosing - wDown) <= 0.02 * aU, "grooves (tunnel mode): a tube closing from one end still cuts where it is open, seen down its axis",
 				"vertical tube 200 (radius 0) -> 30 (radius 20): alpha " + F3(aClosing) + " (analytic " + F3(static_cast<float>(wDown)) + ")");
+			// The same straight-down cases with BodyProfile 2, the default since 0.4.2 (review of 52e5f0b): each tube takes that
+			// profile's own share, through ProfileSpan (FogSight's copy, equal to the shader's: e3); same limits.
+			{
+				auto span2 = [&](double ha, double hb) {
+					return static_cast<double>(FogSight::ProfileSpan(static_cast<float>(ha), static_cast<float>(hb), static_cast<float>(H), static_cast<float>(a), 2));
+				};
+				screen.body = 2;
+				const float aU2 = screen.Alpha(base, cx, y, kWakeEye, 89.5f, op);
+				const float aOne2 = screen.Alpha(withTubes({ tubeY(40.0f, 20.0f) }), cx, y, kWakeEye, 89.5f, op);
+				const float aTwo2 = screen.Alpha(withTubes({ tubeY(20.0f, 10.0f), tubeY(60.0f, 10.0f) }), cx, y, kWakeEye, 89.5f, op);
+				const float aDown2 = screen.Alpha(withTubes({ std::array<float, 8>{ cx, y, 200.0f, 20.0f, cx, y, 30.0f, 20.0f } }), cx, y, kWakeEye, 89.5f, op);
+				screen.body = 0;
+				const double wOne2 = want(span2(20.0, 60.0)), wTwo2 = want(span2(10.0, 30.0) + span2(50.0, 70.0)), wDown2 = want(span2(30.0, H));
+				Check(std::fabs(aOne2 - wOne2) <= 0.02 * aU2 && std::fabs(aTwo2 - wTwo2) <= 0.02 * aU2 && std::fabs(aDown2 - wDown2) <= 0.02 * aU2 &&
+						  std::fabs(aU2 - want(0.0)) <= 0.02 * aU2,
+					"grooves (tunnel mode), BodyProfile 2: a straight-down ray loses that profile's share of each tube, a vertical flight clears from its bottom up",
+					"one tube 40 +- 20: alpha " + F3(aOne2) + " (ProfileSpan " + F3(static_cast<float>(wOne2)) + ", profile 0's " + F3(static_cast<float>(wOne)) +
+						"); tubes 20 +- 10 and 60 +- 10: " + F3(aTwo2) + " (" + F3(static_cast<float>(wTwo2)) + "); vertical 200 -> 30: " + F3(aDown2) + " (" +
+						F3(static_cast<float>(wDown2)) + "); untouched " + F3(aU2) + " (" + F3(static_cast<float>(want(0.0))) + ")");
+			}
 			// A level tube closing along its length (radius 0 at one end, 40 at the other), a straight-down ray 10 units off
 			// its axis at the middle: the chord there is the radius at that point, sqrt(r^2 - 10^2) either side of 40; off the
 			// tube where the radius is under 10, nothing.
@@ -3952,10 +3977,17 @@ namespace
 		std::vector<float> up;    // H x known, W x known
 	};
 
-	double SunProfileDensity(double h, double H, double a)
+	int g_sunShape = 0;   // the low layer's BodyProfile in the CPU copy below (SunColsCB origin.w)
+
+	double SunProfileDensity(double h, double H, double a, int a_shape = 0)
 	{
-		a = std::max(a, 1e-3);
 		const double x = std::max(h / H, 0.0);
+		if (a_shape == 1) return FogSight::RoxProfileDensityX(static_cast<float>(x));
+		if (a_shape == 2) {
+			a = std::max(a, 0.05);
+			return x < 1.0 ? (std::exp(-a * x) - std::exp(-a)) / ((1.0 - std::exp(-a)) / a - std::exp(-a)) : 0.0;
+		}
+		a = std::max(a, 1e-3);
 		return x < 1.0 ? a * std::exp(-a * x) / (1.0 - std::exp(-a)) : 0.0;
 	}
 
@@ -3975,7 +4007,7 @@ namespace
 			if (!(fade > 0.0)) return 0.0;
 		}
 		double       d = 0.0;
-		if (c[0] >= 1.0f && c[1] > 0.0f) d += c[1] * c[3] * SunProfileDensity(h, c[0], a) / c[0];
+		if (c[0] >= 1.0f && c[1] > 0.0f) d += c[1] * c[3] * SunProfileDensity(h, c[0], a, g_sunShape) / c[0];
 		const float* u = &g.up[(static_cast<std::size_t>(qy) * g.n + qx) * 2];
 		const double upH = u[0] / c[3];
 		if (upH >= 1.0 && u[1] > 0.0f) d += u[1] * SunProfileDensity(h, upH, RaymarchShaders::kUpperSteepnessCpp) / upH;
@@ -4131,6 +4163,7 @@ namespace
             cb.top[1] = 4096.0f;
             cb.top[2] = unfade ? 1.0f : 0.0f;
             cb.origin[2] = static_cast<float>(scale);
+            cb.origin[3] = static_cast<float>(g_sunShape);
             const int nOut = (g.n + scale - 1) / scale;
             const std::vector<float> gpu = SunColsGpu(a_dev, a_ctx, cs, g, cb);
             const double             sn[3]{ cb.sun[0], cb.sun[1], cb.sun[2] };
@@ -4253,6 +4286,19 @@ namespace
 		runCase(bank, sd, 200.0);
 		runCase(slope, s20, slopeTop, false, 2);   // half resolution, as the plugin runs it: the GPU and the CPU copy agree
 		runCase(faded, sd, 100.0, true, 2);
+		// 12. BodyProfile 1 and 2 (2026-11-28): the overhead ground still sees W (each profile holds it), the 20 degree depth at
+		// 2/3 of the top is less than BodyProfile 0's (the soft tops hold less fog up there), and the GPU and the CPU copy agree
+		double shapeGround[3]{ vert, 0.0, 0.0 }, shapeThird[3]{ at(g2, 6, 12, 1), 0.0, 0.0 };
+		for (int shape = 1; shape <= 2; ++shape) {
+			g_sunShape = shape;
+			shapeGround[shape] = at(runCase(flat, up, 100.0), 12, 12, 0);
+			shapeThird[shape] = at(runCase(flat, s20, 100.0), 6, 12, 2);
+			runCase(bank, sd, 200.0);
+			runCase(slope, s20, slopeTop, false, 2);
+		}
+		g_sunShape = 0;
+		const double third0 = at(g2, 6, 12, 2);
+		const bool   ok12 = std::fabs(shapeGround[1] - 0.3) < 0.006 && std::fabs(shapeGround[2] - 0.3) < 0.006 && shapeThird[1] < third0 && shapeThird[2] < third0;
 		const bool okAlgo = worstAlgo < 1e-4;
 		detail = "overhead ground " + std::to_string(vert) + " (W 0.3); 20 deg " + std::to_string(slant) + " (W / sin " +
 		         std::to_string(0.3 / std::sin(e20)) + "); 8 deg " + std::to_string(at(g3, 4, 12, 0)) + ", 20 deg at 1/3, 2/3, 1 of the top " +
@@ -4264,7 +4310,9 @@ namespace
 		          std::to_string(hillWithout) + "; thin layer under a far top " + std::to_string(thinV) + " (0.3); fade ring undone " + std::to_string(ringV) +
 		          " (0.3)";
 		detail += "; ground rising toward the sun " + std::to_string(slopeV) + " (fine integration " + std::to_string(slopeRef) + ")";
-		Check(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok11 && okAlgo, kName, detail);
+		detail += "; BodyProfile 1 / 2: overhead ground " + std::to_string(shapeGround[1]) + " / " + std::to_string(shapeGround[2]) + " (0.3), 20 deg at 2/3 of the top " +
+		          std::to_string(shapeThird[1]) + " / " + std::to_string(shapeThird[2]) + " (profile 0: " + std::to_string(third0) + ")";
+		Check(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok11 && ok12 && okAlgo, kName, detail);
 		SafeRelease(cs);
 	}
 
@@ -4682,6 +4730,693 @@ float4 main(VSOut i) : SV_TARGET
 		SafeRelease(tex);
 		SafeRelease(ps);
 		SafeRelease(vs);
+	}
+}
+
+namespace
+{
+	// ---- roxorvic fog-v3 port (2026-11-27, PLAN-roxorvic.md): FlowNoise, TopClumps, NoiseType ----
+	// The shader's own FluffNoise and FluffLayerTau in a small compute kernel (no screen in between). Per record two float4:
+	// a = world xyz, march step length; b = air velocity xy, height share (or column H), mode (0 = FluffNoise; 1 = a level
+	// column over ground a.z from 0 to H x kFluffReachMax in 1-unit steps: body, wisps, plain integral, the top at half H;
+	// 2 = FluffLayerTau's top and billow top at half H over ground a.z; 3 = FluffNoise with the air read from VelCols at the
+	// column uv of a.xy (Field), so its flow-gradient guard sees the field; 4 = the fog over the plain column: FluffLayerTau's
+	// body + wisps per unit of a level step of length a.w (the noise fades with it as in the march), summed over heights H to
+	// H x kFluffReachMax in 2-unit slices, i.e. what a level sightline over the plain top meets per unit of its length).
+	constexpr const char* kFlowKernel = R"(
+StructuredBuffer<float4>   FlowIn  : register(t8);
+RWStructuredBuffer<float4> FlowOut : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint n, stride;
+	FlowIn.GetDimensions(n, stride);
+	if (id.x * 2 >= n) return;
+	const float4 a = FlowIn[id.x * 2];
+	const float4 b = FlowIn[id.x * 2 + 1];
+	if (b.w < 0.5) {
+		FlowOut[id.x] = float4(FluffNoise(a.xyz, a.w, float2(0.5, 0.5), b.xy, b.z), 0.0, 0.0, 0.0);
+		return;
+	}
+	if (b.w > 4.5) {
+		// the body profiles (BodyProfile b.x) over heights a.x - a.y of a column a.z tall, steepness a.w: the span, the density
+		// at a.x, a fine midpoint sum of the density (4096 pieces, per unit W), the span summed over 37 uneven pieces
+		const float ha = a.x, hb = a.y, H = a.z, st = a.w, shape = b.x;
+		float       fine = 0.0, pieces = 0.0, prev = ha;
+		[loop] for (int i = 0; i < 4096; ++i) fine += ProfileDensity(lerp(ha, hb, (i + 0.5) / 4096.0), H, st, shape);
+		fine *= abs(hb - ha) / 4096.0 / H;   // per unit W, either way up
+		[loop] for (int k = 1; k <= 37; ++k) {
+			const float next = k == 37 ? hb : lerp(ha, hb, pow(k / 37.0, 1.7));
+			pieces += ProfileSpan(prev, next, H, st, shape);
+			prev = next;
+		}
+		FlowOut[id.x] = float4(ProfileSpan(ha, hb, H, st, shape), ProfileDensity(ha, H, st, shape), fine, pieces);
+		return;
+	}
+	if (b.w > 3.5) {
+		const float H = b.z;
+		float band = 0.0;
+		[loop] for (float h = H + 1.0; h < H * kFluffReachMax; h += 2.0) {
+			float top, w, pt, bt;
+			band += 2.0 * (FluffLayerTau(float3(a.xy, a.z + h), float2(0.5, 0.5), a.z, h, h, h, H, 1.0, 1.0, a.w, 0.0, top, w, pt, bt) + w) / a.w;
+		}
+		FlowOut[id.x] = float4(band, 0.0, 0.0, 0.0);
+		return;
+	}
+	if (b.w > 2.5) {
+		const float2 cuv = (a.xy - Field.xy) / Field.z;
+		const float2 vel = FluffVelocity(cuv);
+		FlowOut[id.x] = float4(FluffNoise(a.xyz, a.w, cuv, vel, b.z), FlowGradient(cuv, vel), vel);
+		return;
+	}
+	const float H = b.z;
+	if (b.w > 1.5) {
+		float top, w, pt, bt;
+		const float h = 0.5 * H + 0.5;
+		FluffLayerTau(float3(a.xy, a.z + h), float2(0.5, 0.5), a.z, h, h, h, H, 1.0, 1.0, 1.0, 0.0, top, w, pt, bt);
+		FlowOut[id.x] = float4(top, bt, 0.0, 0.0);
+		return;
+	}
+	float body = 0.0, wisp = 0.0, plain = 0.0, topMid = 0.0;
+	[loop] for (float h = 0.5; h < H * kFluffReachMax; h += 1.0) {
+		float top, w, pt, bt;
+		body += FluffLayerTau(float3(a.xy, a.z + h), float2(0.5, 0.5), a.z, h, h, h, H, 1.0, 1.0, 1.0, 0.0, top, w, pt, bt);
+		wisp += w;
+		plain += pt;
+		if (h >= 0.5 * H && h < 0.5 * H + 1.0) topMid = top;   // one step (Codex and Neon code reviews: < 0.5 never held)
+	}
+	FlowOut[id.x] = float4(body, wisp, plain, topMid);
+}
+)";
+
+	struct FlowRec
+	{
+		float a[4];
+		float b[4];
+	};
+
+	void RunFlowNoiseChecks(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx)
+	{
+		using Clock = std::chrono::steady_clock;
+		auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+		// 1. The volumes and their statistics (CPU).
+		const auto                t0 = Clock::now();
+		const NoiseVolume::Volume vol0 = NoiseVolume::BuildValue();
+		const NoiseVolume::Stats  st0 = NoiseVolume::Measure(vol0);
+		const auto                t1 = Clock::now();
+		const NoiseVolume::Volume vol1 = NoiseVolume::BuildPerlinWorley();
+		const auto                t2 = Clock::now();
+		const NoiseVolume::Stats  st1 = NoiseVolume::Measure(vol1);
+		const auto                t3 = Clock::now();
+		const NoiseVolume::Stats* sts[2]{ &st0, &st1 };
+		for (int k = 0; k < 2; ++k) {
+			const auto& s = *sts[k];
+			std::printf("INFO noise kind %d (%s): mix mean %.4f spread %.4f q10 %.4f q90 %.4f over 0.65 %.1f %%, channel variance %.5f / %.5f, corr(0) %.3f / %.3f\n", k,
+				k ? "Perlin-Worley 64^3" : "value 32^3", s.mean, s.spread, s.q10, s.q90, 100.0 * s.overWisp, s.var[0], s.var[1], s.corr.empty() ? 0.0f : s.corr[0],
+				s.corr.empty() ? 0.0f : s.corr[1]);
+		}
+		std::printf("INFO noise build times: value volume + statistics %.0f ms; Perlin-Worley volume %.0f ms, its statistics %.0f ms\n", ms(t0, t1), ms(t1, t2), ms(t2, t3));
+		{
+			bool ok = true;
+			std::string d;
+			for (int k = 0; k < 2; ++k) {
+				const auto& s = *sts[k];
+				ok = ok && std::fabs(s.mean - 0.5f) < 0.015f && s.q10 < 0.45f && s.q90 > 0.55f && s.var[0] > 1e-3f && s.var[1] > 1e-3f &&
+				     s.corr.size() == NoiseVolume::kCorrSize * NoiseVolume::kCorrSize * 2 && s.corr[0] > 0.97f && s.corr[1] > 0.97f;
+			}
+			const auto c0 = NoiseVolume::ChannelStats(vol0, 0), g0 = NoiseVolume::ChannelStats(vol0, 1);
+			const auto c1 = NoiseVolume::ChannelStats(vol1, 0), g1 = NoiseVolume::ChannelStats(vol1, 1);
+			ok = ok && std::fabs(c1[0] - 0.5) < 0.01 && std::fabs(g1[0] - 0.5) < 0.01 && std::fabs(c1[1] / c0[1] - 1.0) < 0.08 && std::fabs(g1[1] / g0[1] - 1.0) < 0.08;
+			d = "texel mean / spread: value R " + std::to_string(c0[0]) + " / " + std::to_string(c0[1]) + ", G " + std::to_string(g0[0]) + " / " + std::to_string(g0[1]) +
+			    "; Perlin-Worley R " + std::to_string(c1[0]) + " / " + std::to_string(c1[1]) + ", G " + std::to_string(g1[0]) + " / " + std::to_string(g1[1]);
+			Check(ok, "NoiseType volumes: mean 0.5, Perlin-Worley matched to the value volume's spread, statistics sane", d);
+			Check(ms(t1, t2) + ms(t2, t3) < 10000.0, "NoiseType 1 builds within 10 s on one CPU thread (worker thread in game)",
+				std::to_string(static_cast<int>(ms(t1, t3))) + " ms");
+		}
+
+		// 2. The kernel and the GPU resources.
+		const std::string    src = std::string(RaymarchShaders::kCompositeCore) + kFlowKernel;
+		ID3DBlob*            code = Compile(src.c_str(), "cs_5_0");
+		ID3D11ComputeShader* cs = nullptr;
+		ID3D11Buffer*        cb = nullptr;
+		D3D11_BUFFER_DESC    cbd{ sizeof(RaymarchShaders::RayCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		bool ok = code && SUCCEEDED(a_dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs)) && SUCCEEDED(a_dev->CreateBuffer(&cbd, nullptr, &cb));
+		SafeRelease(code);
+		ID3D11Texture3D*          volTex[2]{};
+		ID3D11ShaderResourceView* volSrv[2]{};
+		ID3D11Texture2D*          corrTex[2]{};
+		ID3D11ShaderResourceView* corrSrv[2]{};
+		ID3D11SamplerState*       wrap = nullptr;
+		ID3D11SamplerState*       lin = nullptr;
+		ok = ok && NoiseVolume::CreateTexture(a_dev, vol0, volTex[0], volSrv[0]) && NoiseVolume::CreateTexture(a_dev, vol1, volTex[1], volSrv[1]) &&
+		     NoiseVolume::CreateCorrTexture(a_dev, st0, corrTex[0], corrSrv[0]) && NoiseVolume::CreateCorrTexture(a_dev, st1, corrTex[1], corrSrv[1]);
+		D3D11_SAMPLER_DESC sd{};
+		sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+		sd.MaxLOD = D3D11_FLOAT32_MAX;
+		ok = ok && SUCCEEDED(a_dev->CreateSamplerState(&sd, &wrap));
+		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		ok = ok && SUCCEEDED(a_dev->CreateSamplerState(&sd, &lin));
+		Check(ok, "flow noise kernel and noise textures", ok ? "compiled and created" : "failed");
+		auto releaseAll = [&] {
+			SafeRelease(cs);
+			SafeRelease(cb);
+			for (int k = 0; k < 2; ++k) {
+				SafeRelease(volSrv[k]);
+				SafeRelease(volTex[k]);
+				SafeRelease(corrSrv[k]);
+				SafeRelease(corrTex[k]);
+			}
+			SafeRelease(wrap);
+			SafeRelease(lin);
+		};
+		if (!ok) {
+			releaseAll();
+			return;
+		}
+		auto run = [&](const RaymarchShaders::RayCB& a_rc, int a_kind, const std::vector<FlowRec>& a_in, ID3D11ShaderResourceView* a_vel = nullptr) {
+			std::vector<float>         out(a_in.size() * 4, NAN);
+			const UINT                 n = static_cast<UINT>(a_in.size());
+			ID3D11Buffer*              in = nullptr;
+			ID3D11Buffer*              res = nullptr;
+			ID3D11Buffer*              st = nullptr;
+			ID3D11ShaderResourceView*  inSrv = nullptr;
+			ID3D11UnorderedAccessView* uav = nullptr;
+			D3D11_BUFFER_DESC          ind{ n * 32u, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
+			D3D11_SUBRESOURCE_DATA     init{ a_in.data(), 0, 0 };
+			D3D11_BUFFER_DESC          outd{ n * 16u, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
+			D3D11_BUFFER_DESC          stgd{ n * 16u, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 };
+			if (SUCCEEDED(a_dev->CreateBuffer(&ind, &init, &in)) && SUCCEEDED(a_dev->CreateShaderResourceView(in, nullptr, &inSrv)) &&
+				SUCCEEDED(a_dev->CreateBuffer(&outd, nullptr, &res)) && SUCCEEDED(a_dev->CreateUnorderedAccessView(res, nullptr, &uav)) &&
+				SUCCEEDED(a_dev->CreateBuffer(&stgd, nullptr, &st))) {
+				a_ctx->UpdateSubresource(cb, 0, nullptr, &a_rc, 0, 0);
+				a_ctx->CSSetShader(cs, nullptr, 0);
+				a_ctx->CSSetConstantBuffers(0, 1, &cb);
+				a_ctx->CSSetShaderResources(8, 1, &inSrv);
+				a_ctx->CSSetShaderResources(14, 1, &volSrv[a_kind]);
+				a_ctx->CSSetShaderResources(18, 1, &corrSrv[a_kind]);
+				a_ctx->CSSetShaderResources(15, 1, &a_vel);
+				ID3D11SamplerState* samps[3]{ lin, nullptr, wrap };
+				a_ctx->CSSetSamplers(0, 3, samps);
+				a_ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+				a_ctx->Dispatch((n + 63) / 64, 1, 1);
+				ID3D11ShaderResourceView*  noSrv = nullptr;
+				ID3D11UnorderedAccessView* noUav = nullptr;
+				a_ctx->CSSetShaderResources(8, 1, &noSrv);
+				a_ctx->CSSetShaderResources(14, 1, &noSrv);
+				a_ctx->CSSetShaderResources(18, 1, &noSrv);
+				a_ctx->CSSetShaderResources(15, 1, &noSrv);
+				a_ctx->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+				a_ctx->CopyResource(st, res);
+				D3D11_MAPPED_SUBRESOURCE m{};
+				if (SUCCEEDED(a_ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+					std::memcpy(out.data(), m.pData, out.size() * sizeof(float));
+					a_ctx->Unmap(st, 0);
+				}
+			}
+			SafeRelease(uav);
+			SafeRelease(inSrv);
+			SafeRelease(st);
+			SafeRelease(res);
+			SafeRelease(in);
+			return out;
+		};
+		// the constants the plugin sets for a kind (FogRenderer: rc.flow, rc.flow2)
+		auto baseRc = [&](int a_kind, bool a_flow, float a_time, float a_baseX, float a_baseY) {
+			RaymarchShaders::RayCB rc{};
+			rc.fluff[0] = 1.0f;
+			rc.fluff[2] = 100.0f;
+			rc.fluff2[0] = 1.0f;
+			rc.fog[0] = 1.0f;
+			rc.fog[1] = 3.0f;
+			rc.box[1] = 1000.0f;
+			rc.misc[3] = a_time;
+			rc.fluff3[0] = a_baseX;
+			rc.fluff3[1] = a_baseY;
+			rc.farNoise[0] = a_baseX * a_time;   // the base travel, as GustX / GustY integrate it
+			rc.farNoise[1] = a_baseY * a_time;
+			rc.flow[0] = a_flow ? 1.0f : 0.0f;
+			rc.flow[1] = 1.0f;
+			rc.flow[2] = sts[a_kind]->var[0];
+			rc.flow[3] = sts[a_kind]->var[1];
+			rc.flow2[1] = sts[a_kind]->q10;
+			rc.flow2[2] = sts[a_kind]->q90;
+			return rc;
+		};
+		std::vector<std::array<float, 3>> pts(2048);
+		{
+			unsigned s = 12345u;
+			auto     rnd = [&s] { s = s * 1664525u + 1013904223u; return static_cast<float>(s >> 8) / 16777216.0f; };
+			for (auto& p : pts) p = { rnd() * 3200.0f, rnd() * 3200.0f, rnd() * 640.0f };
+		}
+		auto noiseAt = [&](const RaymarchShaders::RayCB& a_rc, int a_kind, float a_dx, float a_dy, float a_dz, float a_step, float a_vx, float a_vy, float a_up,
+						   std::size_t a_count) {
+			std::vector<FlowRec> in(std::min(a_count, pts.size()));
+			for (std::size_t i = 0; i < in.size(); ++i) {
+				in[i] = { { pts[i][0] + a_dx, pts[i][1] + a_dy, pts[i][2] + a_dz, a_step }, { a_vx, a_vy, a_up, 0.0f } };
+			}
+			const auto         out = run(a_rc, a_kind, in);
+			std::vector<float> v(in.size());
+			for (std::size_t i = 0; i < in.size(); ++i) v[i] = out[i * 4];
+			return v;
+		};
+		auto spreadOf = [](const std::vector<float>& a_v) {
+			double s = 0.0, s2 = 0.0;
+			for (const float x : a_v) {
+				s += x;
+				s2 += static_cast<double>(x) * x;
+			}
+			const double m = s / a_v.size();
+			return std::sqrt(std::max(s2 / a_v.size() - m * m, 0.0));
+		};
+
+		for (int kind = 0; kind < 2; ++kind) {
+			const std::string tag = kind ? " (NoiseType 1)" : " (NoiseType 0)";
+			// a. FlowNoise 1 with the air at the base wind, mid height (shear 1), speed 1: no flow, the old noise. Not bit for bit:
+			//    the two paths compute the volume coordinate in a different order, and the sampler's sub-texel weights have 8 bits
+			//    (D3D11), so a last-bit difference can move a weight by 1/256: up to 0.6 / 256 + 0.4 / 256 = 0.0039 (first run:
+			//    0.00064, reproduced in a scratch harness at x 3188 with the correlation exactly 1; the weight step as the cause is
+			//    inferred, not shown).
+			{
+				const auto off = noiseAt(baseRc(kind, false, 7.3f, 40.0f, 10.0f), kind, 0, 0, 0, 1.0f, 40.0f, 10.0f, 0.5f, 2048);
+				const auto on = noiseAt(baseRc(kind, true, 7.3f, 40.0f, 10.0f), kind, 0, 0, 0, 1.0f, 40.0f, 10.0f, 0.5f, 2048);
+				float      maxd = 0.0f;
+				for (std::size_t i = 0; i < off.size(); ++i) maxd = std::isfinite(off[i]) && std::isfinite(on[i]) ? std::max(maxd, std::fabs(off[i] - on[i])) : INFINITY;
+				Check(maxd < 0.0039f, ("FlowNoise 1 with the air at the base wind and mid height is the old noise" + tag).c_str(),
+					"largest difference " + std::to_string(maxd) + " (< 0.0039, one filter weight step)");
+			}
+			// b. Contrast through the cross-fade: the spread at phase weights w = 1, 0.5, 0 against the plain noise's, for flows of
+			//    25, 60 and 150 units/s in four directions, short steps and 300-unit steps (detail faded to 0.38). Limit 0.9 - 1.1.
+			//    kFlowPeriod 4 s: phaseA = frac(t / 4).
+			{
+				double worst = 1.0;
+				std::string worstAt;
+				for (const float step : { 1.0f, 300.0f }) {
+					const double plain = spreadOf(noiseAt(baseRc(kind, false, 0.0f, 0.0f, 0.0f), kind, 0, 0, 0, step, 0, 0, 0.5f, 2048));
+					if (!(plain > 1e-4)) {
+						worst = NAN;
+						worstAt = "no plain spread at step " + std::to_string(static_cast<int>(step));
+						continue;
+					}
+					for (const float speed : { 25.0f, 60.0f, 150.0f }) {
+						for (const float deg : { 0.0f, 45.0f, 90.0f, 135.0f }) {
+							const float vx = speed * std::cos(deg * 0.0174533f), vy = speed * std::sin(deg * 0.0174533f);
+							for (const float phase : { 0.0f, 0.25f, 0.5f }) {
+								const float  t = 4.0f * (10.0f + phase) + 0.0001f;   // kFlowPeriod 4: phaseA = phase
+								const double r = spreadOf(noiseAt(baseRc(kind, true, t, 0.0f, 0.0f), kind, 0, 0, 0, step, vx, vy, 0.5f, 2048)) / plain;
+								if (!std::isfinite(r) || std::fabs(r - 1.0) > std::fabs(worst - 1.0)) {
+									worst = r;
+									worstAt = "step " + std::to_string(static_cast<int>(step)) + ", " + std::to_string(static_cast<int>(speed)) + " u/s at " +
+									          std::to_string(static_cast<int>(deg)) + " deg, phase " + std::to_string(phase).substr(0, 4);
+								}
+							}
+						}
+					}
+				}
+				Check(worst >= 0.9 && worst <= 1.1, ("FlowNoise keeps the noise's contrast through the cross-fade" + tag).c_str(),
+					"worst spread ratio " + std::to_string(worst) + " at " + worstAt + " (0.9 - 1.1)");
+			}
+			// c. No pop where a phase restarts: 1 ms either side of t = 20 (phase A wraps) and t = 22 (phase B wraps), 150 u/s,
+			//    against the change over the same 2 ms at t = 21 and 23 (no restart: the motion alone; the Perlin-Worley noise's
+			//    finer octaves change faster, 0.021 over 2 ms in the first run). Limit: 1.5 x that, and under 0.05.
+			{
+				float ctrl = 0.0f;
+				for (const float tc : { 21.0f, 23.0f }) {
+					const auto before = noiseAt(baseRc(kind, true, tc - 0.001f, 0.0f, 0.0f), kind, 0, 0, 0, 1.0f, 130.0f, 75.0f, 0.5f, 2048);
+					const auto after = noiseAt(baseRc(kind, true, tc + 0.001f, 0.0f, 0.0f), kind, 0, 0, 0, 1.0f, 130.0f, 75.0f, 0.5f, 2048);
+					for (std::size_t i = 0; i < before.size(); ++i)
+						ctrl = std::isfinite(before[i]) && std::isfinite(after[i]) ? std::max(ctrl, std::fabs(before[i] - after[i])) : INFINITY;
+				}
+				float maxd = 0.0f;
+				for (const float tw : { 20.0f, 22.0f }) {
+					const auto before = noiseAt(baseRc(kind, true, tw - 0.001f, 0.0f, 0.0f), kind, 0, 0, 0, 1.0f, 130.0f, 75.0f, 0.5f, 2048);
+					const auto after = noiseAt(baseRc(kind, true, tw + 0.001f, 0.0f, 0.0f), kind, 0, 0, 0, 1.0f, 130.0f, 75.0f, 0.5f, 2048);
+					for (std::size_t i = 0; i < before.size(); ++i)
+						maxd = std::isfinite(before[i]) && std::isfinite(after[i]) ? std::max(maxd, std::fabs(before[i] - after[i])) : INFINITY;
+				}
+				Check(maxd <= 1.5f * ctrl && maxd < 0.05f, ("FlowNoise: no pop where either phase restarts" + tag).c_str(),
+					"largest change over 2 ms across a restart " + std::to_string(maxd) + ", away from one " + std::to_string(ctrl) + " (<= 1.5 x, < 0.05)");
+			}
+		}
+		// d. Speed and shear: base wind 40 u/s along x, the air at the base wind; the pattern found 0.25 s later by a search
+		//    over shifts (-40 to 160 u/s in 2 u/s steps; the rise 12 u/s and the base travel moved too) must move at
+		//    40 x shear x speed: bottom 20, top 60 (speed 1), top 120 and bottom 40 (speed 2), within 10 % or 4 u/s.
+		{
+			std::string d;
+			bool        allOk = true;
+			const float dt = 0.25f, t0f = 20.3f;
+			struct Case { float up, speed, expect; };
+			for (const Case c : { Case{ 0.0f, 1.0f, 20.0f }, Case{ 1.0f, 1.0f, 60.0f }, Case{ 1.0f, 2.0f, 120.0f }, Case{ 0.0f, 2.0f, 40.0f } }) {
+				auto rc0 = baseRc(0, true, t0f, 40.0f, 0.0f);
+				auto rc1 = baseRc(0, true, t0f + dt, 40.0f, 0.0f);
+				rc0.flow[1] = rc1.flow[1] = c.speed;
+				const auto ref = noiseAt(rc0, 0, 0, 0, 0, 1.0f, 40.0f, 0.0f, c.up, 1024);
+				float      best = 1e9f, bestS = 0.0f;
+				for (float s = -40.0f; s <= 160.0f; s += 2.0f) {
+					const auto   now = noiseAt(rc1, 0, s * dt, 0, 12.0f * dt, 1.0f, 40.0f, 0.0f, c.up, 1024);
+					double       e = 0.0;
+					for (std::size_t i = 0; i < ref.size(); ++i) e += std::fabs(now[i] - ref[i]);
+					if (e < best) {
+						best = static_cast<float>(e);
+						bestS = s;
+					}
+				}
+				const bool ok = std::fabs(bestS - c.expect) <= std::max(0.1f * c.expect, 4.0f);
+				allOk = allOk && ok;
+				d += "up " + std::to_string(static_cast<int>(c.up)) + " speed " + std::to_string(static_cast<int>(c.speed)) + ": " + std::to_string(static_cast<int>(bestS)) +
+				     " u/s (want " + std::to_string(static_cast<int>(c.expect)) + "); ";
+			}
+			Check(allOk, "FlowNoise moves the clumps at the air's velocity x shear x speed (bottom 0.5, top 1.5)", d);
+		}
+		// e. The fluff body keeps W, apart from the wisps (GPT plan review: the old check summed both), over a level column
+		//    (H 100, W 1, 1-unit steps) at 512 spots, with each switch and both noise kinds; and TopClumps puts about a tenth
+		//    of the tops at each end of its range (the linear top's 10th / 90th percentile).
+		{
+			std::vector<FlowRec> cols(512);
+			// each column on its own ground (pts z, 0 - 640: four noise tiles up), so the tops sample the whole volume, not one
+			// slice of it (first run: one slice of the value volume's 4 x 4 x 4 lattice put 22 % of the tops at the low end)
+			for (std::size_t i = 0; i < cols.size(); ++i) cols[i] = { { pts[i][0], pts[i][1], pts[i][2], 1.0f }, { 0.0f, 0.0f, 100.0f, 1.0f } };
+			struct Combo { const char* name; bool flow; bool top; };
+			for (int kind = 0; kind < 2; ++kind) {
+				for (const Combo c : { Combo{ "all off", false, false }, Combo{ "FlowNoise", true, false }, Combo{ "TopClumps", false, true }, Combo{ "both", true, true } }) {
+					auto rc = baseRc(kind, c.flow, 13.7f, 50.0f, 0.0f);
+					rc.flow2[0] = c.top ? 1.0f : 0.0f;
+					const auto out = run(rc, kind, cols);
+					double     body = 0.0, wisp = 0.0, plain = 0.0;
+					int        hi = 0, lo = 0;
+					// TopClumps' ends: the linear top at the noise's 10th / 90th percentile (FluffTop, puff 1, no churn)
+					const float topHi = 100.0f * (1.0f + 0.45f * (2.0f * sts[kind]->q90 - 1.0f));
+					const float topLo = 100.0f * (1.0f + 0.45f * (2.0f * sts[kind]->q10 - 1.0f));
+					for (std::size_t i = 0; i < cols.size(); ++i) {
+						body += out[i * 4 + 0];
+						wisp += out[i * 4 + 1];
+						plain += out[i * 4 + 2];
+						// at the ends exactly (smoothstep is 0 or 1 past q10 / q90): 0.97 of the way also counted noise inside the
+						// percentiles (smoothstep 0.015 is 7 % into the range: about 15 % of the samples, first runs 17 %); the
+						// linear top only passes through these heights, so with TopClumps 0 next to none sit there
+						hi += std::fabs(out[i * 4 + 3] - topHi) <= 0.01f ? 1 : 0;
+						lo += std::fabs(out[i * 4 + 3] - topLo) <= 0.01f ? 1 : 0;
+					}
+					const double n = static_cast<double>(cols.size());
+					const double ratio = plain > 1e-9 ? body / plain : 0.0;
+					const std::string name = std::string("Fluff body keeps W apart from the wisps (") + c.name + (kind ? ", NoiseType 1)" : ", NoiseType 0)");
+					// plain: the stretched profile summed over a top that moves with the 3D noise from step to step is not exactly W
+					// (Neon plan review: Jensen); the first run had 1.01 - 1.05, TopClumps the most
+					Check(ratio >= 0.93 && ratio <= 1.07 && std::fabs(plain / n - 1.0) < 0.06, name.c_str(),
+						"body / plain " + std::to_string(ratio) + ", plain " + std::to_string(plain / n) + " (W 1), wisps " + std::to_string(wisp / n) + ", tops at the ends " +
+							std::to_string(hi) + " / " + std::to_string(lo) + " of 512");
+					if (c.top && !c.flow) {
+						Check(hi >= 512 * 0.05 && hi <= 512 * 0.17 && lo >= 512 * 0.05 && lo <= 512 * 0.17,
+							(std::string("TopClumps puts about a tenth of the tops at each end of its range (the linear top's 10th / 90th percentile)") +
+								(kind ? " (NoiseType 1)" : " (NoiseType 0)")).c_str(),
+							std::to_string(hi) + " at " + std::to_string(topHi).substr(0, 6) + ", " + std::to_string(lo) + " at " + std::to_string(topLo).substr(0, 6) +
+								" of 512 (26 - 87 each)");
+					}
+				}
+			}
+		}
+		// e2. TopClumps keeps the top's range, so in all it puts about as much fog over the plain top as TopClumps 0 (in game
+		//     2026-11-28, Riverwood river, eye about at the level fog top: with the full billow a bright wash covered the far
+		//     mill, the trees and the sky, the near river fog brighter too). A sightline over the plain top meets the fog
+		//     between H and H x kFluffReachMax; its mean over columns (H 420 = Thickness, puff 1, the shipped
+		//     ProfileSteepness 1.5) with TopClumps 1 against 0, for 1-unit steps, the march's 400-unit mid-distance steps
+		//     (detail faded out, clumps at about 0.74) and 550-unit steps (clumps at about 0.23, where a window left at full
+		//     width piles the most),
+		//     both noise kinds, FlowNoise 0 and 1. This sums the band: it does not see the narrow band just above the top
+		//     (about 1.10 - 1.15 H) where TopClumps 1 still puts 1.2 - 1.4 x the fog per height (FluffTop).
+		//     Limits from the measured ratios (session harness on this kernel, 2026-11-28): now 1.013 - 1.104 (550 the
+		//     highest); the window at full width on faded noise (no FluffSpreadShare) 1.27 - 1.29 at 400 and 1.50 - 1.51 at
+		//     550; the window at 0.75 x its width 0.86 - 0.91, at 0.5 x 0.63 - 0.74, collapsed to a flat top at H (share 0)
+		//     0 - 0.27. So 1.20 above and 0.95 below: the fix must not pile the fog back, nor take the fog over the top
+		//     away by shrinking the top's range. The two halves of the TopClumps 0 columns give the sampling spread (the ratio
+		//     itself is paired: the same columns for both).
+		{
+			const float H = 420.0f;
+			constexpr double kE2Lo = 0.95, kE2Hi = 1.20;
+			std::vector<FlowRec> cols(1024);
+			for (int body : { 0, 2 }) {   // BodyProfile 0 and the default 2 (review of 52e5f0b)
+				std::string d;
+				bool        allOk = true;
+				struct Case { bool flow; float step; };
+				for (int kind = 0; kind < 2; ++kind) {
+					for (const Case c : { Case{ false, 1.0f }, Case{ false, 400.0f }, Case{ false, 550.0f }, Case{ true, 1.0f }, Case{ true, 400.0f }, Case{ true, 550.0f } }) {
+						for (std::size_t i = 0; i < cols.size(); ++i) cols[i] = { { pts[i][0], pts[i][1], pts[i][2], c.step }, { 0.0f, 0.0f, H, 4.0f } };
+						double band[2]{}, half[2]{};
+						for (int tc = 0; tc < 2; ++tc) {
+							auto rc = baseRc(kind, c.flow, 13.7f, 50.0f, 0.0f);
+							rc.fluff[2] = H;
+							rc.fog[1] = 1.5f;
+							rc.box[1] = 4000.0f;
+							rc.flow2[0] = static_cast<float>(tc);
+							rc.body[0] = static_cast<float>(body);
+							const auto out = run(rc, kind, cols);
+							for (std::size_t i = 0; i < cols.size(); ++i) {
+								band[tc] += std::isfinite(out[i * 4]) ? out[i * 4] : INFINITY;
+								if (i < cols.size() / 2) half[tc] += out[i * 4];
+							}
+						}
+						const double ratio = band[0] > 1e-12 ? band[1] / band[0] : INFINITY;
+						const double spread = band[0] > 1e-12 ? std::fabs(2.0 * half[0] / band[0] - 1.0) : INFINITY;
+						const bool   ok = std::isfinite(ratio) && ratio >= kE2Lo && ratio <= kE2Hi;
+						allOk = allOk && ok;
+						d += std::string(kind ? "PW" : "value") + (c.flow ? " flow" : "") + " step " + std::to_string(static_cast<int>(c.step)) + ": " +
+						     std::to_string(ratio).substr(0, 5) + " (TC0 half-sample spread " + std::to_string(spread).substr(0, 5) + "); ";
+					}
+				}
+				Check(allOk, ("TopClumps keeps the fog over the plain top (TopClumps 1 / 0, BodyProfile " + std::to_string(body) + ", " + std::to_string(kE2Lo).substr(0, 4) + " - " +
+								 std::to_string(kE2Hi).substr(0, 4) + ")").c_str(), d);
+			}
+		}
+		// e3. BodyProfile (2026-11-28; 2 the default since 0.4.2): every profile holds W, in one piece and in many; the span is the density's integral;
+		//     the CPU copy (FogSightMath.h, FogSight) gives the GPU's numbers; profile 1 is roxorvic's body (GroundFogCS.hlsl
+		//     @05e031c line 728, clumps 1) over its integral 0.7182. Limits set before running: 1e-5 for the spans (float), 5e-4
+		//     for the 4096-piece sum (its own float sum), 2e-5 between the GPU and the CPU copy.
+		{
+			struct Iv { float ha, hb; bool inside; };
+			const float H = 420.0f;
+			const Iv    ivs[] = { { 0.0f, H, true }, { 0.0f, 0.3f * H, true }, { 0.3f * H, 0.95f * H, true }, { 0.95f * H, H, true }, { 0.19f * H, 0.21f * H, true },
+                { 0.5f * H, 0.502f * H, true }, { 0.999f * H, H, true }, { -50.0f, H + 50.0f, false }, { 0.7f * H, 2.0f * H, false },
+                { 0.6f * H, 0.2f * H, true } };   // the last one reversed (ha > hb: the march's rays going up)
+			const float steeps[] = { 0.0f, 0.5f, 1.5f, 3.0f, 6.0f, 10.0f };   // 0 and 10: the ends of [Render] ProfileSteepness
+			std::vector<FlowRec> recs;
+			for (int shape = 0; shape < 3; ++shape)
+				for (const float st : steeps)
+					for (const Iv& iv : ivs) recs.push_back({ { iv.ha, iv.hb, H, st }, { static_cast<float>(shape), 0.0f, 0.0f, 5.0f } });
+			RaymarchShaders::RayCB rc{};
+			const auto             out = run(rc, 0, recs);
+			double                 worstWhole = 0.0, worstPieces = 0.0, worstFine = 0.0, worstCpu = 0.0, worstRox = 0.0, worstClamp = 0.0;
+			// Profile 2's pieces at its steepness floor (kFarMinSteepness 0.05, reached by the steepness 0 rows): N(a) is a
+			// difference of nearly equal floats there (RaymarchShaders.h says so at kFarMinSteepness), 2.5e-5 of its value at
+			// a = 0.05 (double reference, session scratchpad span/d.cpp), and every piece carries that scale while the whole
+			// column cancels it; their sum came out 2.4e-5 over the span. Bound added after the 0 - 10 steepness rows first
+			// failed the 1e-5 limit (review of 52e5f0b), derived, not fitted: float error 6e-8 / (a N(a)), 5.0e-5 at the floor
+			// and under 1e-5 (so 1e-5) from a = 0.5 up. All other rows keep 1e-5.
+			double                 worstPiecesFloor = 0.0;
+			bool                   piecesOk = true;
+			std::size_t            r = 0;
+			for (int shape = 0; shape < 3; ++shape) {
+				for (const float st : steeps) {
+					for (const Iv& iv : ivs) {
+						const float span = out[r * 4 + 0], dens = out[r * 4 + 1], fine = out[r * 4 + 2], pieces = out[r * 4 + 3];
+						const bool  finite = std::isfinite(span) && std::isfinite(dens) && std::isfinite(fine) && std::isfinite(pieces);
+						if (iv.ha == 0.0f && iv.hb == H) worstWhole = std::max(worstWhole, finite ? std::fabs(span - 1.0) : 1e9);
+						{
+							const double aF = std::max(static_cast<double>(st), static_cast<double>(FogSight::kFarMinSteepness));
+							const double nF = -std::expm1(-aF) / aF - std::exp(-aF);
+							const double limit = shape == 2 ? std::max(1e-5, 6e-8 / (aF * nF)) : 1e-5;
+							const double e = finite ? std::fabs(pieces - span) : 1e9;
+							piecesOk = piecesOk && e <= limit;
+							if (shape == 2 && st < FogSight::kFarMinSteepness) worstPiecesFloor = std::max(worstPiecesFloor, e);
+							else worstPieces = std::max(worstPieces, e);
+						}
+						if (iv.inside) worstFine = std::max(worstFine, std::fabs(fine - span) / std::max(static_cast<double>(span), 1e-3));
+						if (!iv.inside) {   // beyond the column: the span of the part inside it
+							const float lo = std::clamp(iv.ha, 0.0f, H), hi = std::clamp(iv.hb, 0.0f, H);
+							worstClamp = std::max(worstClamp, static_cast<double>(std::fabs(span - FogSight::ProfileSpan(lo, hi, H, st, shape))));
+						}
+						worstCpu = std::max({ worstCpu, static_cast<double>(std::fabs(span - FogSight::ProfileSpan(iv.ha, iv.hb, H, st, shape))),
+							static_cast<double>(std::fabs(dens - FogSight::ProfileDensity(iv.ha, H, st, shape)) / std::max(1.0f, std::fabs(dens))) });
+
+						if (shape == 1 && iv.inside) {   // his body, line 728 (clumps 1), over 0.7182
+							auto         ss = [](double e0, double e1, double v) { const double t = std::clamp((v - e0) / (e1 - e0), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); };
+							const double x = std::max(iv.ha / H, 0.0f);
+							const double his = (1.0 - ss(0.2, 1.0, x)) * (1.5 + (0.45 - 1.5) * ss(0.0, 1.0, x)) / 0.7182;
+							worstRox = std::max(worstRox, std::fabs(dens - his));
+						}
+						++r;
+					}
+				}
+			}
+			Check(worstWhole < 1e-5 && piecesOk && worstFine < 5e-4 && worstClamp < 1e-5 && worstCpu < 2e-5 && worstRox < 2e-5,
+				"BodyProfile 0, 1, 2 each hold W exactly (whole column 1, any split sums to it, the density integrates to the span; CPU copy = GPU; profile 1 = roxorvic's body / 0.7182)",
+				"worst: whole column " + std::to_string(worstWhole) + ", 37 pieces " + std::to_string(worstPieces) + " (profile 2 at its steepness floor " +
+					std::to_string(worstPiecesFloor) + ", limit 6e-8 / (a N(a)) there), 4096-piece density sum (relative) " +
+					std::to_string(worstFine) + ", beyond the column " + std::to_string(worstClamp) + ", CPU copy " + std::to_string(worstCpu) + ", roxorvic's formula " +
+					std::to_string(worstRox) + " (3 profiles x 6 steepnesses (0 - 10) x 10 spans, one reversed)");
+
+			// The fluff body over a level column (H 100, puff 1, shipped steepness 1.5) with each profile: body / plain as check e
+			// (the top moves with the noise, so W is kept on average, not exactly), printed, not checked.
+			std::vector<FlowRec> cols(512);
+			for (std::size_t i = 0; i < cols.size(); ++i) cols[i] = { { pts[i][0], pts[i][1], pts[i][2], 1.0f }, { 0.0f, 0.0f, 100.0f, 1.0f } };
+			std::string bodyLine;
+			for (int shape = 0; shape < 3; ++shape) {
+				for (int tc = 0; tc < 3; tc += 2) {
+					auto rcb = baseRc(0, false, 13.7f, 50.0f, 0.0f);
+					rcb.fog[1] = 1.5f;
+					rcb.flow2[0] = static_cast<float>(tc);
+					rcb.body[0] = static_cast<float>(shape);
+					const auto o = run(rcb, 0, cols);
+					double     body = 0.0, wisp = 0.0, plain = 0.0;
+					for (std::size_t i = 0; i < cols.size(); ++i) {
+						body += o[i * 4 + 0];
+						wisp += o[i * 4 + 1];
+						plain += o[i * 4 + 2];
+					}
+					bodyLine += "profile " + std::to_string(shape) + " TopClumps " + std::to_string(tc) + ": body / plain " + std::to_string(plain > 0.0 ? body / plain : 0.0).substr(0, 5) +
+					            ", wisps / plain " + std::to_string(plain > 0.0 ? wisp / plain : 0.0).substr(0, 5) + "; ";
+				}
+			}
+			std::printf("INFO BodyProfile fluff column (H 100, steepness 1.5, value noise, 512 columns): %s\n", bodyLine.c_str());
+
+			// The fog over the plain top (check e2's band, H 420, steepness 1.5, puff 1) for each profile with TopClumps 0, 1, 2:
+			// against the same profile's TopClumps 0 (e2's own ratio, checked there for profiles 0 and 2) and against the 0.4.1 look
+			// (profile 0, TopClumps 0). Printed, not checked.
+			std::vector<FlowRec> band(1024);
+			std::string          e2Line;
+			for (int kind = 0; kind < 2; ++kind) {
+				for (const float step : { 1.0f, 400.0f }) {
+					for (std::size_t i = 0; i < band.size(); ++i) band[i] = { { pts[i][0], pts[i][1], pts[i][2], step }, { 0.0f, 0.0f, H, 4.0f } };
+					double sum[3][3]{};
+					for (int shape = 0; shape < 3; ++shape) {
+						for (int tc = 0; tc < 3; ++tc) {
+							auto rcb = baseRc(kind, false, 13.7f, 50.0f, 0.0f);
+							rcb.fluff[2] = H;
+							rcb.fog[1] = 1.5f;
+							rcb.box[1] = 4000.0f;
+							rcb.flow2[0] = static_cast<float>(tc);
+							rcb.body[0] = static_cast<float>(shape);
+							const auto o = run(rcb, kind, band);
+							for (std::size_t i = 0; i < band.size(); ++i) sum[shape][tc] += o[i * 4];
+						}
+					}
+					e2Line += std::string("\nINFO   ") + (kind ? "PW" : "value") + " step " + std::to_string(static_cast<int>(step)) + ":";
+					for (int shape = 0; shape < 3; ++shape) {
+						e2Line += " | profile " + std::to_string(shape);
+						for (int tc = 0; tc < 3; ++tc) {
+							e2Line += " TC" + std::to_string(tc) + " " + std::to_string(sum[shape][0] > 0.0 ? sum[shape][tc] / sum[shape][0] : 0.0).substr(0, 5) + "/" +
+							          std::to_string(sum[0][0] > 0.0 ? sum[shape][tc] / sum[0][0] : 0.0).substr(0, 5);
+						}
+					}
+				}
+			}
+			std::printf("INFO BodyProfile fog over the plain top (e2 band; each entry: / the same profile's TopClumps 0, / profile 0 TopClumps 0, the 0.4.1 look):%s\n", e2Line.c_str());
+		}
+		// f. BillowShade leaves the churn lift out (Neon code review: stirred fog stays as lit): FluffLayerTau's billow top in
+		//    air at 80 u/s (churn over kFluffLiftSpd) is the calm top exactly, while its top is lifted (by 0.35 H at full churn).
+		{
+			D3D11_TEXTURE2D_DESC vd{};
+			vd.Width = vd.Height = 1;
+			vd.MipLevels = vd.ArraySize = 1;
+			vd.Format = DXGI_FORMAT_R32G32_FLOAT;
+			vd.SampleDesc.Count = 1;
+			vd.Usage = D3D11_USAGE_IMMUTABLE;
+			vd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			const float               v80[2]{ 80.0f, 0.0f };
+			D3D11_SUBRESOURCE_DATA    vi{ v80, 8, 0 };
+			ID3D11Texture2D*          velTex = nullptr;
+			ID3D11ShaderResourceView* velSrv = nullptr;
+			const bool velOk = SUCCEEDED(a_dev->CreateTexture2D(&vd, &vi, &velTex)) && SUCCEEDED(a_dev->CreateShaderResourceView(velTex, nullptr, &velSrv));
+			std::vector<FlowRec> cols(512);
+			for (std::size_t i = 0; i < cols.size(); ++i) cols[i] = { { pts[i][0], pts[i][1], pts[i][2], 1.0f }, { 0.0f, 0.0f, 100.0f, 2.0f } };
+			auto rcCalm = baseRc(0, false, 13.7f, 0.0f, 0.0f);
+			rcCalm.flow2[3] = 1.0f;   // BillowShade on (FluffLayerTau skips the churn-free billowTop pass when off)
+			rcCalm.fluff[1] = 1.0f;   // SkySelfShade on
+			auto rcChurn = rcCalm;
+			rcChurn.fluff2[1] = 1.0f;   // VelCols bound: 80 u/s against a base wind of 0
+			const auto calm = run(rcCalm, 0, cols);
+			const auto churn = run(rcChurn, 0, cols, velSrv);
+			float  worst = 0.0f;
+			double lift = 0.0;
+			for (std::size_t i = 0; i < cols.size(); ++i) {
+				const float d = std::fabs(churn[i * 4 + 1] - calm[i * 4 + 0]);
+				worst = std::isfinite(d) ? std::max(worst, d) : INFINITY;
+				lift += churn[i * 4 + 0] - calm[i * 4 + 0];
+			}
+			lift /= static_cast<double>(cols.size());
+			Check(velOk && worst == 0.0f && lift > 30.0, "BillowShade leaves the churn lift out (the billow top in churned air is the calm top)",
+				"largest billow-top difference " + std::to_string(worst) + ", mean lift of the top " + std::to_string(lift) + " units (H 100; want 0 and > 30)");
+			SafeRelease(velSrv);
+			SafeRelease(velTex);
+		}
+		// g. The flow-gradient guard: air whose x velocity swings 200 u/s over 512 units across y (sin, peak gradient 2.45 /s,
+		//    a wake-like field on 32-unit texels) shears the pattern into threads without it (numpy model: the cross-gradient
+		//    |dN| along y 2.7-3.1 x the plain noise's at the 4 s period, 1.1-1.3 x with the guard); limit 1.6 x at three
+		//    times, and the guard's mean within 25 % of its formula evaluated on the sine at the same points.
+		{
+			constexpr UINT kVel = 128;   // 32-unit texels over the 4096-unit field
+			std::vector<float> vel(kVel * kVel * 2, 0.0f);
+			for (UINT y = 0; y < kVel; ++y) {
+				const float wy = -2048.0f + (y + 0.5f) * 32.0f;
+				for (UINT x = 0; x < kVel; ++x) vel[(y * kVel + x) * 2] = 200.0f * std::sin(6.2831853f * wy / 512.0f);
+			}
+			D3D11_TEXTURE2D_DESC vd{};
+			vd.Width = vd.Height = kVel;
+			vd.MipLevels = vd.ArraySize = 1;
+			vd.Format = DXGI_FORMAT_R32G32_FLOAT;
+			vd.SampleDesc.Count = 1;
+			vd.Usage = D3D11_USAGE_IMMUTABLE;
+			vd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA    vi{ vel.data(), kVel * 8, 0 };
+			ID3D11Texture2D*          velTex = nullptr;
+			ID3D11ShaderResourceView* velSrv = nullptr;
+			const bool velOk = SUCCEEDED(a_dev->CreateTexture2D(&vd, &vi, &velTex)) && SUCCEEDED(a_dev->CreateShaderResourceView(velTex, nullptr, &velSrv));
+			auto rcOf = [&](bool a_flow, float a_t) {
+				auto rc = baseRc(0, a_flow, a_t, 0.0f, 0.0f);
+				rc.fluff2[1] = 1.0f;
+				rc.field[0] = rc.field[1] = -2048.0f;
+				rc.field[2] = 4096.0f;
+				rc.field[3] = 1.0f;
+				return rc;
+			};
+			auto recs = [&](float a_dy) {
+				std::vector<FlowRec> in(2048);
+				for (std::size_t i = 0; i < in.size(); ++i) {
+					// inside the field, away from its edges
+					in[i] = { { -1500.0f + pts[i][0] * (3000.0f / 3200.0f), -1500.0f + pts[i][1] * (3000.0f / 3200.0f) + a_dy, pts[i][2], 1.0f }, { 0.0f, 0.0f, 0.5f, 3.0f } };
+				}
+				return in;
+			};
+			auto crossGrad = [&](const RaymarchShaders::RayCB& a_rc) {
+				const auto a = run(a_rc, 0, recs(0.0f), velSrv), b = run(a_rc, 0, recs(4.0f), velSrv);
+				double s = 0.0, g = 0.0;
+				for (std::size_t i = 0; i < 2048; ++i) {
+					s += std::fabs(b[i * 4] - a[i * 4]);
+					g += a[i * 4 + 1];
+				}
+				return std::pair{ s / 2048.0, g / 2048.0 };
+			};
+			const double plain = crossGrad(rcOf(false, 41.0f)).first;
+			double       worst = 0.0, guard = 0.0;
+			for (const float t : { 40.4f, 41.0f, 41.6f }) {
+				const auto [cg, gg] = crossGrad(rcOf(true, t));
+				worst = std::max(worst, std::isfinite(cg) ? cg / plain : INFINITY);
+				guard = gg;
+			}
+			double meanGrad = 0.0;   // FlowGradient on the sine: 0.5 x (central difference + second difference) over 32 units
+			for (std::size_t i = 0; i < 2048; ++i) {
+				const double y = -1500.0 + pts[i][1] * (3000.0 / 3200.0);
+				auto         v = [](double a_y) { return 200.0 * std::sin(6.2831853 * a_y / 512.0); };
+				meanGrad += 0.5 * (std::fabs(v(y + 32.0) - v(y - 32.0)) / 64.0 + std::fabs(v(y + 32.0) + v(y - 32.0) - 2.0 * v(y)) / 32.0);
+			}
+			meanGrad /= 2048.0;
+			Check(velOk && plain > 1e-4 && worst <= 1.6 && std::fabs(guard / meanGrad - 1.0) <= 0.25,
+				"FlowNoise's gradient guard keeps a wake-like field from shearing the clumps into threads",
+				"cross-gradient along y " + std::to_string(worst) + " x the plain noise's (<= 1.6; about 3 x without the guard in the model), guard's mean gradient " +
+					std::to_string(guard) + " /s (want " + std::to_string(meanGrad) + " +- 25 %)");
+			SafeRelease(velSrv);
+			SafeRelease(velTex);
+		}
+		releaseAll();
 	}
 }
 
@@ -6059,7 +6794,7 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 {
 	const float4 p = ProfileCases[id.x * 2];       // ha, hb, h, H
 	const float4 q = ProfileCases[id.x * 2 + 1];   // W, a, step length, dz
-	ProfileOut[id.x] = float4(LayerTau(p.x, p.y, p.z, p.w, q.x, 1.0, q.y, q.z, q.w), 0.0, 0.0, 0.0);
+	ProfileOut[id.x] = float4(LayerTau(p.x, p.y, p.z, p.w, q.x, 1.0, q.y, q.z, q.w, 0.0), 0.0, 0.0, 0.0);
 }
 )";
 		std::vector<float> in;
@@ -7700,13 +8435,48 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 					std::to_string(ratio) + " (0.95 - 1.2)");
 		}
 
-		// 3. Sky self-shadowing (settled depth): deep bottom darker than top; thinned wake stays shaded (no bright glow).
+		// 2e. BodyProfile 1 and 2 (2026-11-28) keep W in the march: rays looking down through the layer from 400 up, the shipped
+		//     steepness 1.5, mean optical depth against profile 0's. FluffAmount 0: the same within 0.5 % (each step's span is
+		//     exact; limit set before running); FluffAmount 1: 0.95 - 1.2 of profile 0's plain depth, as 2b.
 		{
+			auto meanTau = [&](int a_shape, float a_fluff) {
+				RaymarchShaders::RayCB rc{};
+				setupCam(rc, { 0.0f, -60.0f, 400.0f }, { 0.0f, 0.0f, 0.0f });
+				rc.fluff2[0] = 1.0f;
+				rc.fog[1] = 1.5f;
+				rc.fluff[0] = a_fluff;
+				rc.fluff[2] = 100.0f;
+				rc.body[0] = static_cast<float>(a_shape);
+				const auto img = runMarch(rc, colSrv, vel0Srv, fog0Srv);
+				double     t = 0.0;
+				int        n = 0;
+				for (UINT y = 8; y < 24; ++y) {
+					for (UINT x = 8; x < 24; ++x) {
+						t += -std::log(std::max(1.0 - img[(y * N + x) * 4], 1e-6));
+						++n;
+					}
+				}
+				return t / std::max(n, 1);
+			};
+			const double p0 = meanTau(0, 0.0f), p1 = meanTau(1, 0.0f), p2 = meanTau(2, 0.0f);
+			const double f0 = meanTau(0, 1.0f), f1 = meanTau(1, 1.0f), f2 = meanTau(2, 1.0f);
+			const bool   ok = p0 > 1e-3 && std::fabs(p1 / p0 - 1.0) < 0.005 && std::fabs(p2 / p0 - 1.0) < 0.005 && f1 / p0 >= 0.95 && f1 / p0 <= 1.2 && f2 / p0 >= 0.95 &&
+			                f2 / p0 <= 1.2;
+			Check(ok, "BodyProfile 1 and 2 keep the column's W in the march (looking down, steepness 1.5)",
+				"plain: profile 0 " + std::to_string(p0) + ", 1 / 0 " + std::to_string(p1 / p0) + ", 2 / 0 " + std::to_string(p2 / p0) + " (within 0.5 %); fluff / plain 0: profile 0 " +
+					std::to_string(f0 / p0) + ", 1 " + std::to_string(f1 / p0) + ", 2 " + std::to_string(f2 / p0) + " (0.95 - 1.2)");
+		}
+
+
+		// 3. Sky self-shadowing (settled depth): deep bottom darker than top; thinned wake stays shaded (no bright glow). At
+		//    BodyProfile 0 and the default 2 (review of 52e5f0b), same limits.
+		for (int body : { 0, 2 }) {
 			RaymarchShaders::RayCB rcTop{}, rcBot{}, rcWakeSet{}, rcWakeRaw{};
 			setupCam(rcTop, { 0.0f, -400.0f, 88.0f }, { 0.0f, 400.0f, 88.0f });
 			rcTop.fluff[1] = 1.65f;
 			rcTop.fluff2[2] = 1.0f;
 			rcTop.fog[0] = 0.6f;   // thick enough for clear sky self-shadow gradient
+			rcTop.body[0] = static_cast<float>(body);
 			rcBot = rcTop;
 			setupCam(rcBot, { 0.0f, -400.0f, 10.0f }, { 0.0f, 400.0f, 10.0f });
 			rcBot.fluff[1] = 1.65f;
@@ -7722,8 +8492,81 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 			const std::size_t c = (N / 2 * N + N / 2) * 4;
 			const float bTop = imgTop[c + 1], bBot = imgBot[c + 1], bWakeSet = imgWakeSet[c + 1], bWakeRaw = imgWakeRaw[c + 1];
 			Check(bBot < bTop - 0.15f && std::fabs(bWakeSet - bBot) < 0.05f && bWakeRaw > bBot + 0.15f,
-				"sky self-shading darkens fog depths and keeps wakes shaded via settled depth",
+				(std::string("sky self-shading darkens fog depths and keeps wakes shaded via settled depth") + (body ? " (BodyProfile 2)" : "")).c_str(),
 				"bright top " + std::to_string(bTop) + ", bottom " + std::to_string(bBot) + ", wake settled " + std::to_string(bWakeSet) + ", wake without settled " + std::to_string(bWakeRaw));
+		}
+
+		// 3b. roxorvic fog-v3 port (2026-11-27): the new switches at 0 leave the march bit for bit as it was, whatever the
+		//     statistics fields hold; BillowShade darkens fog under billows more than at their tops, scales with FluffAmount
+		//     (continuous from 0), and does nothing at FluffAmount 0.
+		{
+			RaymarchShaders::RayCB rcRef{};
+			setupCam(rcRef, { 0.0f, -400.0f, 80.0f }, { 0.0f, 400.0f, 80.0f });
+			rcRef.fluff[0] = 1.0f;
+			rcRef.fluff[1] = 1.65f;
+			rcRef.fluff[2] = 100.0f;
+			rcRef.fluff2[0] = 1.0f;
+			rcRef.fluff2[2] = 1.0f;
+			rcRef.fog[0] = 0.6f;
+			RaymarchShaders::RayCB rcJunk = rcRef;
+			rcJunk.flow[1] = 3.0f;
+			rcJunk.flow[2] = 0.03f;
+			rcJunk.flow[3] = 0.02f;
+			rcJunk.flow2[1] = 0.2f;
+			rcJunk.flow2[2] = 0.8f;
+			const auto imgRef = runMarch(rcRef, colSrv, vel0Srv, fog0Srv);
+			const auto imgJunk = runMarch(rcJunk, colSrv, vel0Srv, fog0Srv);
+			Check(imgRef == imgJunk, "FlowNoise, TopClumps and BillowShade at 0 leave the march bit for bit as it was", imgRef == imgJunk ? "identical" : "differs");
+			// The same picture against the one recorded at 36d6062 (review 2026-11-28: the check above compares two marches of
+			// the current build only, so a change both go through, e.g. FluffTop's outer clamp, still passed): FNV-1a 64 over
+			// the image's float bytes. Change kTc0Golden on purpose only when the switches-off picture is meant to change; it is
+			// the result of this PC's d3dcompiler_47 (D3DCompile at every run) and WARP, so another Windows build may give
+			// another value (then re-record it at a known-good commit).
+			{
+				constexpr std::uint64_t kTc0Golden = 0x419cf0e6832b8bb1ull;   // 36d6062's shaders, WARP on Windows 11 26300
+				std::uint64_t           hash = 0xcbf29ce484222325ull;
+				const auto*             bytes = reinterpret_cast<const unsigned char*>(imgRef.data());
+				for (std::size_t i = 0; i < imgRef.size() * sizeof(float); ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+				char hex[24];
+				std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
+				Check(hash == kTc0Golden, "FlowNoise, TopClumps and BillowShade at 0 give the march picture recorded at 36d6062",
+					std::string("FNV-1a 64 ") + hex + (hash == kTc0Golden ? " (matches)" : " (recorded value differs)"));
+			}
+			// BodyProfile 0 (2026-11-28): the march does not read body[1 - 3] (bit for bit against 36d6062's header: session
+			// scratchpad fogbody, BodyIdentity)
+			RaymarchShaders::RayCB rcBodyJunk = rcRef;
+			rcBodyJunk.body[1] = 7.0f;
+			rcBodyJunk.body[2] = -3.0f;
+			rcBodyJunk.body[3] = 0.5f;
+			const auto imgBodyJunk = runMarch(rcBodyJunk, colSrv, vel0Srv, fog0Srv);
+			Check(imgRef == imgBodyJunk, "BodyProfile 0 leaves the march bit for bit whatever the rest of its slot holds", imgRef == imgBodyJunk ? "identical" : "differs");
+
+			auto meanBright = [&](const std::vector<float>& a_img) {
+				double s = 0.0;
+				int    n = 0;
+				for (UINT y = 12; y < 20; ++y) {
+					for (UINT x = 4; x < 28; ++x) {
+						s += a_img[(y * N + x) * 4 + 1];
+						++n;
+					}
+				}
+				return s / n;
+			};
+			auto darkening = [&](float a_z, float a_fluff) {
+				RaymarchShaders::RayCB a = rcRef, b;
+				setupCam(a, { 0.0f, -400.0f, a_z }, { 0.0f, 400.0f, a_z });
+				a.fluff[0] = a_fluff;
+				b = a;
+				b.flow2[3] = 0.15f;
+				return meanBright(runMarch(a, colSrv, vel0Srv, fog0Srv)) - meanBright(runMarch(b, colSrv, vel0Srv, fog0Srv));
+			};
+			const double under = darkening(80.0f, 1.0f), tops = darkening(135.0f, 1.0f), half = darkening(80.0f, 0.5f), tiny = darkening(80.0f, 0.01f),
+						 none = darkening(80.0f, 0.0f);
+			Check(under > 0.003 && tops < under && half > 0.0 && half < under && std::fabs(tiny) < 0.1 * under && none == 0.0,
+				"BillowShade 0.15 darkens fog under billows more than at their tops and follows FluffAmount",
+				"brightness drop at z 80 (under) " + std::to_string(under) + ", z 135 (tops) " + std::to_string(tops) + ", FluffAmount 0.5 " + std::to_string(half) + ", 0.01 " +
+					std::to_string(tiny) + ", 0 " + std::to_string(none));
+
 		}
 
 		// 4. EdgeTolerance cuts silhouette bleed across a foreground rock edge (dist 700 vs background 800, 14.3% gap).
@@ -7896,12 +8739,310 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 		SafeRelease(wrapSamp); SafeRelease(noiseSrv); SafeRelease(noiseTex);
 	};
 
+	// FarFogHalfRes (2026-11-30): verifies kFarFogPS (MRT premul RGB+A + SunShadow lit), kCompositeSplitAFarPS + kCompositeSplitBPS,
+	// sky FarPoolTau preservation, SunShadow backlit lit preservation, and strict 2.5 % far-edge fallback to Split B.
+	auto RunFarHalfChecks = [&](ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, ID3D11VertexShader* a_vs, ID3D11PixelShader* a_march, ID3D11PixelShader* a_comp,
+		ID3D11SamplerState* a_linear)
+	{
+		using namespace DirectX;
+		constexpr int   kFull = 128, kLow = 64, kGrid = 16;
+		constexpr float kExtent = 8192.0f;
+		ID3DBlob *fb = Compile(RaymarchShaders::kFarFogPS, "ps_5_0"), *sab = Compile(RaymarchShaders::kCompositeSplitAFarPS, "ps_5_0"),
+		         *sbb = Compile(RaymarchShaders::kCompositeSplitBPS, "ps_5_0");
+		ID3D11PixelShader *farPs = nullptr, *splitAFar = nullptr, *splitB = nullptr;
+		const bool compiled = fb && sab && sbb &&
+		                      SUCCEEDED(a_dev->CreatePixelShader(fb->GetBufferPointer(), fb->GetBufferSize(), nullptr, &farPs)) &&
+		                      SUCCEEDED(a_dev->CreatePixelShader(sab->GetBufferPointer(), sab->GetBufferSize(), nullptr, &splitAFar)) &&
+		                      SUCCEEDED(a_dev->CreatePixelShader(sbb->GetBufferPointer(), sbb->GetBufferSize(), nullptr, &splitB));
+		SafeRelease(fb);
+		SafeRelease(sab);
+		SafeRelease(sbb);
+		Check(compiled, "half-resolution far fog: shaders compile", compiled ? "kFarFogPS + kCompositeSplitAFarPS + kCompositeSplitBPS" : "compile failed");
+		if (!compiled) {
+			SafeRelease(farPs);
+			SafeRelease(splitAFar);
+			SafeRelease(splitB);
+			return;
+		}
+		auto target = [&](int a_n, DXGI_FORMAT a_fmt, ID3D11Texture2D*& a_tex, ID3D11RenderTargetView*& a_rtv, ID3D11ShaderResourceView*& a_srv) {
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = td.Height = static_cast<UINT>(a_n);
+			td.MipLevels = td.ArraySize = 1;
+			td.SampleDesc.Count = 1;
+			td.Format = a_fmt;
+			td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+			return SUCCEEDED(a_dev->CreateTexture2D(&td, nullptr, &a_tex)) && SUCCEEDED(a_dev->CreateRenderTargetView(a_tex, nullptr, &a_rtv)) &&
+			       SUCCEEDED(a_dev->CreateShaderResourceView(a_tex, nullptr, &a_srv));
+		};
+		auto data = [&](int a_n, DXGI_FORMAT a_fmt, const float* a_v, int a_pitch, ID3D11Texture2D*& a_tex, ID3D11ShaderResourceView*& a_srv) {
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = td.Height = static_cast<UINT>(a_n);
+			td.MipLevels = td.ArraySize = 1;
+			td.SampleDesc.Count = 1;
+			td.Format = a_fmt;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA init{ a_v, static_cast<UINT>(a_pitch), 0 };
+			return SUCCEEDED(a_dev->CreateTexture2D(&td, &init, &a_tex)) && SUCCEEDED(a_dev->CreateShaderResourceView(a_tex, nullptr, &a_srv));
+		};
+		ID3D11Texture2D *marchTex = nullptr, *farTex = nullptr, *farLitTex = nullptr, *compTex = nullptr, *colTex = nullptr, *upTex = nullptr,
+		                *coarseTex = nullptr, *depthTex = nullptr, *dsvTex = nullptr;
+		ID3D11RenderTargetView *  marchRtv = nullptr, *farRtv = nullptr, *farLitRtv = nullptr, *compRtv = nullptr;
+		ID3D11ShaderResourceView *marchSrv = nullptr, *farSrv = nullptr, *farLitSrv = nullptr, *compSrv = nullptr, *colSrv = nullptr, *upSrv = nullptr,
+		                         *coarseSrv = nullptr, *depthSrv = nullptr;
+		ID3D11DepthStencilView*   dsv = nullptr;
+		ID3D11DepthStencilState * dsMark = nullptr, *dsTest = nullptr;
+		ID3D11Buffer*             cb = nullptr;
+
+		std::vector<float> cols(kGrid * kGrid * 4, 0.0f), up(kGrid * kGrid * 2, 0.0f), coarse(kGrid * kGrid * 2);
+		for (int i = 0; i < kGrid * kGrid; ++i) {
+			cols[i * 4 + 3] = 1.0f;       // known ground at z=0, zero near fog so far fog + SunShadow backlit dominate cleanly
+			coarse[i * 2 + 0] = 0.0f;
+			coarse[i * 2 + 1] = 1600.0f;  // tall basin lid z=1600 so upward sky rays stay inside the pool well past the field radius (2253)
+		}
+		bool ok = target(kLow, DXGI_FORMAT_R32G32B32A32_FLOAT, marchTex, marchRtv, marchSrv) &&
+		          target(kLow, DXGI_FORMAT_R16G16B16A16_FLOAT, farTex, farRtv, farSrv) &&
+		          target(kLow, DXGI_FORMAT_R16_FLOAT, farLitTex, farLitRtv, farLitSrv) &&
+		          target(kFull, DXGI_FORMAT_R32G32B32A32_FLOAT, compTex, compRtv, compSrv) &&
+		          data(kGrid, DXGI_FORMAT_R32G32B32A32_FLOAT, cols.data(), kGrid * 16, colTex, colSrv) &&
+		          data(kGrid, DXGI_FORMAT_R32G32_FLOAT, up.data(), kGrid * 8, upTex, upSrv) &&
+		          data(kGrid, DXGI_FORMAT_R32G32_FLOAT, coarse.data(), kGrid * 8, coarseTex, coarseSrv);
+		D3D11_TEXTURE2D_DESC dtd{};
+		dtd.Width = dtd.Height = static_cast<UINT>(kFull);
+		dtd.MipLevels = dtd.ArraySize = 1;
+		dtd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+		dtd.SampleDesc.Count = 1;
+		dtd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+		D3D11_DEPTH_STENCIL_DESC ds1{};
+		ds1.StencilEnable = TRUE;
+		ds1.StencilReadMask = ds1.StencilWriteMask = 0xFF;
+		ds1.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS };
+		ds1.BackFace = ds1.FrontFace;
+		D3D11_DEPTH_STENCIL_DESC ds2 = ds1;
+		ds2.StencilWriteMask = 0;
+		ds2.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_EQUAL };
+		ds2.BackFace = ds2.FrontFace;
+		D3D11_BUFFER_DESC cbd{ sizeof(RaymarchShaders::RayCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+		ok = ok && SUCCEEDED(a_dev->CreateTexture2D(&dtd, nullptr, &dsvTex)) && SUCCEEDED(a_dev->CreateDepthStencilView(dsvTex, nullptr, &dsv)) &&
+		     SUCCEEDED(a_dev->CreateDepthStencilState(&ds1, &dsMark)) && SUCCEEDED(a_dev->CreateDepthStencilState(&ds2, &dsTest)) &&
+		     SUCCEEDED(a_dev->CreateBuffer(&cbd, nullptr, &cb));
+
+		// Camera at z=600 (inside the z=1600 basin pool lid), looking slightly down across a flat z=0 far ground
+		// (dist ~ 4877..7565 on rows 76..92, fully past the field's fade ring tRing=3891, row-to-row depth step <= 3.6%
+		// inside farTol=6%) + upward sky at rows 32..44 + a 1-px even foreground pillar at x=62 (dist=3200, >52% depth step).
+		const XMFLOAT3 cam{ 0.0f, 0.0f, 600.0f };
+		const XMMATRIX proj = XMMatrixPerspectiveFovLH(XMConvertToRadians(20.0f), 1.0f, 5.0f, 100000.0f);
+		XMFLOAT4X4     pf, vpf, inv;
+		XMStoreFloat4x4(&pf, proj);
+		const XMVECTOR fwd = XMVector3Normalize(XMVectorSet(0.0f, 1.0f, -0.045f, 0.0f));
+		const XMMATRIX vp = XMMatrixMultiply(XMMatrixLookToLH(XMVectorZero(), fwd, XMVectorSet(0, 0, 1, 0)), proj);
+		XMStoreFloat4x4(&vpf, vp);
+		XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, vp));
+
+		std::vector<float> depth(kFull * kFull, 1.0f);
+		for (int y = 0; y < kFull; ++y) {
+			for (int x = 0; x < kFull; ++x) {
+				XMFLOAT4 w;
+				XMStoreFloat4(&w, XMVector4Transform(XMVectorSet((x + 0.5f) / kFull * 2 - 1, 1 - (y + 0.5f) / kFull * 2, 0.5f, 1), XMLoadFloat4x4(&inv)));
+				XMFLOAT3 d{ w.x / w.w, w.y / w.w, w.z / w.w };
+				const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+				const float dz = d.z / len;
+				float       dist = -1.0f;
+				if (dz < -0.02f) {   // real z=0 ground plane (dist ~ 4877..7565 on rows 76..92); sky above horizon
+					dist = -cam.z / dz;
+					if (x == 62 && y >= 76 && y <= 92) dist = 3200.0f;   // even 1-px foreground pillar -> Split B fallback
+				}
+				if (dist > 0.0f) {
+					const float s = dist / len;
+					XMFLOAT4    clip;
+					XMStoreFloat4(&clip, XMVector4Transform(XMVectorSet(d.x * s, d.y * s, d.z * s, 1), XMLoadFloat4x4(&vpf)));
+					depth[y * kFull + x] = clip.z / clip.w;
+				}
+			}
+		}
+		ok = ok && data(kFull, DXGI_FORMAT_R32_FLOAT, depth.data(), kFull * 4, depthTex, depthSrv);
+
+		auto run = [&](bool a_half, bool a_split, bool a_splitAOnly = false) {
+			RaymarchShaders::RayCB rc{};
+			std::memcpy(rc.invViewProj, &inv, sizeof(rc.invViewProj));
+			rc.field[0] = rc.field[1] = -0.5f * kExtent;
+			rc.field[2] = kExtent;
+			rc.field[3] = 1.0f;
+			rc.box[0] = -10.0f;
+			rc.box[1] = 400.0f;
+			rc.box[2] = 100000.0f;
+			rc.box[3] = static_cast<float>(kSteps);
+			rc.fog[0] = 0.04f;
+			rc.fog[1] = kSteepness;
+			rc.depth[0] = pf._33;
+			rc.depth[1] = pf._43;
+			rc.depth[2] = rc.depth[3] = static_cast<float>(kFull);
+			rc.lowRes[0] = rc.lowRes[1] = static_cast<float>(kLow);
+			rc.lowRes[2] = static_cast<float>(kFull) / kLow;
+			rc.colorLow[0] = 0.35f; rc.colorLow[1] = 0.42f; rc.colorLow[2] = 0.55f;
+			rc.colorHigh[0] = 0.85f; rc.colorHigh[1] = 0.82f; rc.colorHigh[2] = 0.78f;
+			rc.distFog[0] = 4000.0f; rc.distFog[1] = 40000.0f; rc.distFog[2] = 1.0f; rc.distFog[3] = 0.5f;
+			rc.distColorNear[0] = 0.6f; rc.distColorNear[1] = 0.65f; rc.distColorNear[2] = 0.75f;
+			rc.distColorFar[0] = 0.7f; rc.distColorFar[1] = 0.75f; rc.distColorFar[2] = 0.85f;
+			rc.posAdjust[0] = cam.x; rc.posAdjust[1] = cam.y; rc.posAdjust[2] = cam.z;
+			// Far layer + far pools + SunShadow backlit all active
+			rc.farFog[0] = 1.2f; rc.farFog[1] = 0.0f; rc.farFog[2] = 350.0f; rc.farFog[3] = 0.0f;
+			rc.poolGrid[0] = rc.poolGrid[1] = -20480.0f; rc.poolGrid[2] = 2560.0f; rc.poolGrid[3] = static_cast<float>(kGrid);
+			rc.poolFar[0] = 0.25f; rc.poolFar[1] = 1600.0f; rc.poolFar[2] = 1600.0f;
+			rc.sunDir[0] = 0.0f; rc.sunDir[1] = 0.98f; rc.sunDir[2] = 0.199f; rc.sunDir[3] = 0.45f;
+			rc.sunColor[0] = 1.2f; rc.sunColor[1] = 0.9f; rc.sunColor[2] = 0.55f; rc.sunColor[3] = 0.6f;
+			rc.sunShadow[0] = 1.0f; rc.sunShadow[1] = 1.0f; rc.sunShadow[2] = 0.2f; rc.sunShadow[3] = 0.0f;
+			rc.tune[1] = 1.0f;
+			rc.fluff[3] = 0.06f;
+			rc.body[0] = 2.0f;
+			rc.body[1] = a_half ? 1.0f : 0.0f;
+			a_ctx->UpdateSubresource(cb, 0, nullptr, &rc, 0, 0);
+			const float black[4]{};
+			a_ctx->OMSetBlendState(nullptr, black, 0xFFFFFFFF);
+			a_ctx->IASetInputLayout(nullptr);
+			a_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			a_ctx->VSSetShader(a_vs, nullptr, 0);
+			a_ctx->PSSetConstantBuffers(0, 1, &cb);
+			a_ctx->PSSetSamplers(0, 1, &a_linear);
+			ID3D11ShaderResourceView* none[7]{};
+			const D3D11_VIEWPORT lowVp{ 0.0f, 0.0f, static_cast<float>(kLow), static_cast<float>(kLow), 0.0f, 1.0f };
+			const D3D11_VIEWPORT fullVp{ 0.0f, 0.0f, static_cast<float>(kFull), static_cast<float>(kFull), 0.0f, 1.0f };
+			// 1. march
+			a_ctx->RSSetViewports(1, &lowVp);
+			a_ctx->ClearRenderTargetView(marchRtv, black);
+			a_ctx->OMSetRenderTargets(1, &marchRtv, nullptr);
+			a_ctx->PSSetShader(a_march, nullptr, 0);
+			ID3D11ShaderResourceView* inM[5]{ depthSrv, colSrv, nullptr, nullptr, upSrv };
+			a_ctx->PSSetShaderResources(0, 5, inM);
+			a_ctx->Draw(3, 0);
+			a_ctx->PSSetShaderResources(0, 5, none);
+			// 2. far pass (MRT)
+			a_ctx->ClearRenderTargetView(farRtv, black);
+			a_ctx->ClearRenderTargetView(farLitRtv, black);
+			if (a_half) {
+				ID3D11RenderTargetView* farRtvs[2]{ farRtv, farLitRtv };
+				a_ctx->OMSetRenderTargets(2, farRtvs, nullptr);
+				a_ctx->PSSetShader(farPs, nullptr, 0);
+				a_ctx->PSSetShaderResources(0, 1, &depthSrv);
+				a_ctx->PSSetShaderResources(5, 1, &coarseSrv);
+				a_ctx->Draw(3, 0);
+				a_ctx->PSSetShaderResources(0, 1, none);
+				a_ctx->PSSetShaderResources(5, 1, none);
+			}
+			// 3. composite (bind compRtv BEFORE marchSrv/farSrv to avoid D3D11 RTV/SRV hazard)
+			a_ctx->RSSetViewports(1, &fullVp);
+			a_ctx->ClearRenderTargetView(compRtv, black);
+			if (a_split) {
+				a_ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+				ID3D11RenderTargetView* compBind[2]{ compRtv, nullptr };
+				a_ctx->OMSetRenderTargets(2, compBind, dsv);
+			} else {
+				ID3D11RenderTargetView* compBind[2]{ compRtv, nullptr };
+				a_ctx->OMSetRenderTargets(2, compBind, nullptr);
+			}
+			ID3D11ShaderResourceView* inC[6]{ depthSrv, colSrv, marchSrv, nullptr, upSrv, coarseSrv };
+			a_ctx->PSSetShaderResources(0, 6, inC);
+			ID3D11ShaderResourceView* farIn[2]{ a_half ? farSrv : nullptr, a_half ? farLitSrv : nullptr };
+			a_ctx->PSSetShaderResources(19, 2, farIn);
+			if (a_split) {
+				a_ctx->OMSetDepthStencilState(dsMark, 1);
+				a_ctx->PSSetShader(splitAFar, nullptr, 0);
+				a_ctx->Draw(3, 0);
+				if (!a_splitAOnly) {
+					a_ctx->OMSetDepthStencilState(dsTest, 0);
+					a_ctx->PSSetShader(splitB, nullptr, 0);
+					a_ctx->Draw(3, 0);
+				}
+				a_ctx->OMSetDepthStencilState(nullptr, 0);
+				a_ctx->OMSetRenderTargets(1, &compRtv, nullptr);
+			} else {
+				a_ctx->PSSetShader(a_comp, nullptr, 0);
+				a_ctx->Draw(3, 0);
+			}
+			a_ctx->PSSetShaderResources(0, 6, none);
+			a_ctx->PSSetShaderResources(19, 2, none);
+			return ReadF32(a_dev, a_ctx, compTex, kFull, kFull, 4);
+		};
+
+		if (ok) {
+			const auto full = run(false, false);
+			const auto half1 = run(true, false);
+			const auto halfSplit = run(true, true);
+			const auto splitAOnly = run(true, true, true);
+			auto allFinite = [](const std::vector<float>& a_v) {
+				return !a_v.empty() && std::all_of(a_v.begin(), a_v.end(), [](float x) { return std::isfinite(x); });
+			};
+			const bool finiteOk = allFinite(full) && allFinite(half1) && allFinite(halfSplit) && allFinite(splitAOnly);
+			auto diffAt = [&](const std::vector<float>& a_v, int a_x0, int a_x1, int a_y0, int a_y1, float& a_maxA) {
+				float maxC = 0.0f;
+				a_maxA = 0.0f;
+				for (int y = a_y0; y <= a_y1; ++y) {
+					for (int x = a_x0; x <= a_x1; ++x) {
+						const std::size_t i = static_cast<std::size_t>((y * kFull + x) * 4);
+						a_maxA = std::max(a_maxA, std::abs(a_v[i + 3] - full[i + 3]));
+						for (int c = 0; c < 3; ++c) maxC = std::max(maxC, std::abs(a_v[i + c] - full[i + c]));
+					}
+				}
+				return maxC;
+			};
+			// Verify SplitAFar actually drew the smooth pixels (not falling back to SplitB) and discarded the thin even 1-px pillar
+			int splitADrawn = 0, splitATotal = 0;
+			for (int y = 76; y <= 92; ++y) {
+				for (int x = 8; x <= 48; ++x) {
+					++splitATotal;
+					if (splitAOnly[static_cast<std::size_t>((y * kFull + x) * 4 + 3)] > 0.01f) ++splitADrawn;
+				}
+			}
+			const float pillarAOnly = splitAOnly[static_cast<std::size_t>((84 * kFull + 62) * 4 + 3)];
+			// 1) Smooth z=0 far ground with far layer + far pools + SunShadow backlit
+			float aGround1 = 0.0f, aGroundS = 0.0f;
+			const float cGround1 = finiteOk ? diffAt(half1, 8, 48, 76, 92, aGround1) : 99.0f;
+			const float cGroundS = finiteOk ? diffAt(halfSplit, 8, 48, 76, 92, aGroundS) : 99.0f;
+			// 2) Upward sky pixels with valley FarPoolTau active (must not vanish!)
+			const std::size_t skyIdx = static_cast<std::size_t>((40 * kFull + 32) * 4);
+			const float       skyAlphaFull = finiteOk ? full[skyIdx + 3] : 0.0f;
+			const float       skyAlphaHalf = finiteOk ? halfSplit[skyIdx + 3] : 0.0f;
+			float aSkyS = 0.0f;
+			const float cSkyS = finiteOk ? diffAt(halfSplit, 8, 120, 32, 44, aSkyS) : 99.0f;
+			// 3) 1-px pillar at x=62 (discarded by SplitAFar -> drawn at full-res by Split B)
+			float aPillarS = 0.0f;
+			const float cPillarS = finiteOk ? diffAt(halfSplit, 62, 62, 76, 92, aPillarS) : 99.0f;
+			const float pillarFullA = finiteOk ? full[static_cast<std::size_t>((84 * kFull + 62) * 4 + 3)] : 0.0f;
+
+			const bool pass = finiteOk && splitADrawn == splitATotal && pillarAOnly == 0.0f && pillarFullA > 0.01f &&
+			                  skyAlphaFull > 0.05f && skyAlphaHalf > 0.05f &&
+			                  cGround1 < 0.03f && aGround1 < 0.015f && cGroundS < 0.03f && aGroundS < 0.015f &&
+			                  cSkyS < 0.02f && aSkyS < 0.01f && cPillarS < 1e-4f && aPillarS < 1e-4f;
+			Check(pass, "FarFogHalfRes matches full-res on backlit far layer, sky FarPoolTau, and 1-px SplitB fallback",
+				"finite " + std::string(finiteOk ? "ok" : "bad") + ", splitA " + std::to_string(splitADrawn) + "/" + std::to_string(splitATotal) +
+					", pillarAOnly " + std::to_string(pillarAOnly) + ", pillarFullA " + std::to_string(pillarFullA) +
+					", ground split rgb/a " + std::to_string(cGroundS) + "/" + std::to_string(aGroundS) +
+					", sky pool a " + std::to_string(skyAlphaFull) + "->" + std::to_string(skyAlphaHalf) + " diff " + std::to_string(cSkyS) +
+					", pillar full-fallback diff " + std::to_string(cPillarS));
+		} else {
+			Check(false, "half-resolution far fog: targets", "resource creation failed");
+		}
+		SafeRelease(cb);
+		SafeRelease(dsTest); SafeRelease(dsMark);
+		SafeRelease(dsv); SafeRelease(dsvTex);
+		SafeRelease(depthSrv); SafeRelease(depthTex);
+		SafeRelease(coarseSrv); SafeRelease(coarseTex);
+		SafeRelease(upSrv); SafeRelease(upTex);
+		SafeRelease(colSrv); SafeRelease(colTex);
+		SafeRelease(compSrv); SafeRelease(compRtv); SafeRelease(compTex);
+		SafeRelease(farLitSrv); SafeRelease(farLitRtv); SafeRelease(farLitTex);
+		SafeRelease(farSrv); SafeRelease(farRtv); SafeRelease(farTex);
+		SafeRelease(marchSrv); SafeRelease(marchRtv); SafeRelease(marchTex);
+		SafeRelease(splitB); SafeRelease(splitAFar); SafeRelease(farPs);
+	};
+
 	RunFarRayChecks(dev, ctx);
 	RunSurfaceChecks(dev, ctx, vs, ps, comp, linear);
 	RunWakeChecks(dev, ctx, vs, ps, comp, linear);
 	RunStreakChecks(dev, ctx, vs, ps, comp, linear);
 	RunGlowHalfChecks(dev, ctx, vs, ps, comp, linear);
+	RunFarHalfChecks(dev, ctx, vs, ps, comp, linear);
 	CheckFluffAndSelfShade(dev, ctx, vs, ps, comp, linear);
+	RunFlowNoiseChecks(dev, ctx);
 	g_pass = " (FogSampling 1)";
 	g_fogSampling = 1;
 	std::printf("INFO ---- the wake checks again with FogSampling 1 (INFO lines below are that pass's) ----\n");

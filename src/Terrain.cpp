@@ -18,6 +18,10 @@ namespace Terrain
 		std::uint32_t      g_generation{ 0 };   // bumped when the grid is rebuilt from scratch or reset
 		Stats              g_stats{};
 		bool               g_dirty{ true };
+		bool               g_rangeDirty{ true };
+		bool               g_hasRange{ false };
+		float              g_heightLo{ 0.0f };
+		float              g_heightHi{ 0.0f };
 		bool               g_valid{ false };
 		std::vector<std::size_t> g_fillOrder;   // cell indices nearest the centre first (GridMath::CentreFirstOrder)
 		std::size_t        g_cursor{ 0 };        // positions in g_fillOrder
@@ -154,6 +158,7 @@ namespace Terrain
 					g_heights[index] = h;
 					g_kinds[index] = static_cast<std::uint8_t>(kind);
 					g_dirty = true;
+					g_rangeDirty = true;
 					g_kindsDirty = true;
 				} else {
 					g_heights[index] = kFailed;
@@ -212,6 +217,7 @@ namespace Terrain
 			g_retryCursor = 0;
 			g_valid = true;
 			g_dirty = true;
+			g_rangeDirty = true;
 		} else {
 			const float centreX = g_grid.originX + half;
 			const float centreY = g_grid.originY + half;
@@ -237,6 +243,7 @@ namespace Terrain
 				++g_stats.recenters;
 				g_cursor = 0;   // the new edge's cells nearest the centre first
 				g_dirty = true;
+				g_rangeDirty = true;
 				if (Settings::selfTest) {
 					VerifyAfterShift(tes);
 				}
@@ -263,6 +270,7 @@ namespace Terrain
 		g_heights.clear();
 		g_kinds.clear();
 		g_dirty = true;
+		g_rangeDirty = true;
 		g_kindsDirty = true;
 		++g_generation;
 		g_cursor = 0;
@@ -282,6 +290,29 @@ namespace Terrain
 
 	const Grid&            GetGrid() { return g_grid; }
 	std::span<const float> Heights() { return g_heights; }
+	bool                   HeightRange(float& a_lo, float& a_hi)
+	{
+		if (g_rangeDirty) {
+			float lo = 1e30f;
+			float hi = -1e30f;
+			for (const float h : g_heights) {
+				if (IsKnown(h)) {
+					lo = std::min(lo, h);
+					hi = std::max(hi, h);
+				}
+			}
+			g_hasRange = lo <= hi;
+			g_heightLo = g_hasRange ? lo : 0.0f;
+			g_heightHi = g_hasRange ? hi : 0.0f;
+			g_rangeDirty = false;
+		}
+		if (!g_hasRange) {
+			return false;
+		}
+		a_lo = g_heightLo;
+		a_hi = g_heightHi;
+		return true;
+	}
 	std::span<const std::uint8_t> Kinds() { return g_kinds; }
 	bool                   KindsDirty() { return g_kindsDirty; }
 	void                   ClearKindsDirty() { g_kindsDirty = false; }

@@ -57,9 +57,15 @@ namespace RaymarchShaders
 		float fluff2[4];        // bindings: x = 1 if NoiseVol (t14) bound, y = 1 if VelCols (t15) bound, z = 1 if FogField (t16) bound, w = the fog's highest top over its ground (LocalGlowFog's band)
 		float fluff3[4];        // x, y = base wind (units/s), z = gust allowance (units/s): churn = |velocity - base| - allowance (0 below);
 		                        // w = BankDensity (0 = the density W is not scaled by the banks, as before)
+		// roxorvic fog-v3 port (2026-11-27, PLAN-roxorvic.md; all 0 = as before):
+		float flow[4];          // x = FlowNoise (1 = the clumps move with the local air; needs NoiseCorr, t18), y = FlowNoiseSpeed,
+		                        // z, w = the bound volume's clump and detail variance as sampled (NoiseVolume::Stats::var)
+		float flow2[4];         // x = TopClumps, y, z = the bound volume's 10th and 90th percentile of the mix (Stats::q10 / q90),
+		                        // w = BillowShade
+		float body[4];          // x = BodyProfile (Settings::bodyProfile, 2 since 0.4.2, 0 = the 0.4.1 cut; ProfileSpan), y = 1: far fog from half-res pass (FarFogHalfRes), z, w unused
 	};
 	inline constexpr int kMaxTubes = 24;   // = Streaks::kMaxRows and MAX_TUBES in the shader
-	static_assert(sizeof(RayCB) == 16 * (80 + 2 * kMaxTubes));
+	static_assert(sizeof(RayCB) == 16 * (83 + 2 * kMaxTubes));
 	inline constexpr int kMaxLocalLights = 16;
 
 	inline constexpr float kUpperSteepnessCpp = 1.0f;   // the HLSL kUpperSteepness (the tall layer's profile)
@@ -106,6 +112,9 @@ cbuffer RayCB : register(b0)
 	float4 Fluff;          // x = FluffAmount (0 = off), y = SkySelfShade (0 = off), z = depth ref (Thickness), w = EdgeTolerance (0 = legacy 0.15)
 	float4 Fluff2;         // x = NoiseVol bound, y = VelCols bound, z = FogField bound, w = highest fog top over the ground (units)
 	float4 Fluff3;         // xy = base wind, z = gust allowance (churn), w = BankDensity
+	float4 Flow;           // x = FlowNoise (0 = off), y = FlowNoiseSpeed, z, w = clump and detail variance (NoiseVolume::Stats)
+	float4 Flow2;          // x = TopClumps (0 = off), y, z = the noise mix's 10th / 90th percentile, w = BillowShade (0 = off)
+	float4 Body;           // x = BodyProfile (0 = the cut exponential of 0.4.1; 1 = roxorvic's soft top; 2 = the far tier's profile, the default)
 };
 
 static const float kUnitsPerMetre = 70.0;
@@ -127,6 +136,124 @@ VSOut main(uint id : SV_VertexID)
 }
 )";
 
+	// The column profiles, shared by the march core and kSunColsCS (so the sun's depths see the body the march draws).
+#define GROUNDFOG_PROFILE_CORE R"(
+// Column profile (exponential decay with height, as an isothermal scale-height atmosphere): density
+//   rho(h) = rho0 exp(-a h / H)  for 0 <= h <= H, zero outside,  rho0 = W a / (H (1 - exp(-a))),
+// so the vertical integral is exactly W whatever the steepness a. Derivation:
+//   integral of exp(-a h/H) dh from ha to hb = (H/a) (exp(-a ha/H) - exp(-a hb/H)),
+// and over the whole column (0..H) that is (H/a)(1 - exp(-a)), hence rho0. The span between ha and hb per unit W is
+//   (exp(-a ha/H) - exp(-a hb/H)) / (1 - exp(-a)),  ha, hb clamped to [0, H].
+// a is held to >= kMinSteepness (a -> 0 is the even slab: span -> (hb - ha) / H). Both differences of exponentials are
+// written as exp(-a lo) (1 - exp(-a d)) with a series for small a d, so a near 0 keeps its precision in float.
+static const float kMinSteepness = 1e-3;
+
+float OneMinusExp(float x)   // 1 - exp(-x), x >= 0
+{
+	return x < 1e-2 ? x * (1.0 - x * (0.5 - x / 6.0)) : 1.0 - exp(-x);
+}
+
+// The far tier's own profile (2026-11-23): the same exponential less its value at the top,
+//   shape(x) = (exp(-a x) - exp(-a)) / N(a)  for 0 <= x < 1, zero outside,  N(a) = (1 - exp(-a)) / a - exp(-a),
+// so the density reaches zero at the top instead of stepping down from exp(-a) of the ground's (22 % at a = 1.5):
+// seen side-on over thousands of units that step drew the layer's top as a line. The column still holds exactly W.
+// The near field used the cut profile up to 0.4.1 (BodyProfile 0, its top broken up by the billows, clumps and wisps of
+// FluffLayerTau, which the far tier does not have); since 0.4.2 it takes this one too (BodyProfile 2, the author's
+// choice after a blind judging on 2026-11-29). Span between xa and xb per unit W:
+//   ((exp(-a lo) - exp(-a hi)) / a - exp(-a) (hi - lo)) / N(a).
+// a is held to >= kFarMinSteepness: below it N is a difference of nearly equal floats (a -> 0 is the ramp 2 (1 - x)).
+static const float kFarMinSteepness = 0.05;
+
+float FarProfileNorm(float a)   // N(a)
+{
+	return OneMinusExp(a) / a - exp(-a);
+}
+
+float FarProfileSpan(float ha, float hb, float H, float a)
+{
+	a = max(a, kFarMinSteepness);
+	const float xa = saturate(ha / H);
+	const float xb = saturate(hb / H);
+	const float lo = min(xa, xb);
+	const float d = abs(xb - xa);
+	return max(exp(-a * lo) * OneMinusExp(a * d) / a - exp(-a) * d, 0.0) / FarProfileNorm(a);
+}
+
+// As ProfileDensity: the far profile's density at height h relative to the mean W / H.
+float FarProfileDensity(float h, float H, float a)
+{
+	a = max(a, kFarMinSteepness);
+	const float x = max(h / H, 0.0);
+	return x < 1.0 ? (exp(-a * x) - exp(-a)) / FarProfileNorm(a) : 0.0;
+}
+
+// BodyProfile 1 (2026-11-28 test): roxorvic's body (after roxorvic (Victor), skyrim-community-shaders fluid-field/fog-v3
+// @05e031c, GroundFogCS.hlsl FogAt line 728, GPL-3.0, used with permission) without its clumps,
+//   s(x) = (1 - smoothstep(0.2, 1, x)) lerp(1.5, 0.45, smoothstep(0, 1, x)),  x = h / H,
+// divided by its integral Z = 3591 / 5000 (0.7182; his column holds Density x top x Z, this one W). Piecewise polynomial:
+// x < 0.2 in x, above in t = (x - 0.2) / 0.8; the coefficients are the exact rationals / Z (session scratchpad
+// fogbody/work/roxpoly.py). It does not use the steepness a. RoxProfileCum(x): the share of W under x (0 at 0, 1 at 1;
+// float error under 3e-7).
+float RoxProfileCum(float x)
+{
+	x = saturate(x);
+	const float t = (x - 0.2) * 1.25;
+	return x < 0.2 ? x * (2.08855472 + x * x * (-1.46198830 + x * 0.730994152))
+	               : 0.407184628 + t * (1.54920635 + t * (-0.449122807 + t * (-1.99832916 + t * (1.74770259 + t * (0.449122807 + t * (-1.04795322 + t * 0.342188805))))));
+}
+
+// The polynomial reaches 0 at x = 1 with zero slope; in float it dips to -8.3e-7 just under 1 (x 0.99988; review 2 of
+// 52e5f0b, ProfileBodyCheck 2 found the negative extinction): held at 0.
+float RoxProfileDensityX(float x)   // relative to the mean W / H, x >= 0
+{
+	const float t = (x - 0.2) * 1.25;
+	const float d = x < 0.2 ? 2.08855472 + x * x * (-4.38596491 + x * 2.92397661)
+	                        : 1.93650794 + t * (-1.12280702 + t * (-7.49373434 + t * (8.73851295 + t * (2.80701754 + t * (-7.85964912 + t * 2.99415205)))));
+	return x < 1.0 ? max(d, 0.0) : 0.0;
+}
+
+// a_shape = BodyProfile (the low layer only, BodyShape(); the tall layer, the far pools and PlacementRules pass 0, the
+// exponential; no default, so a reader cannot drop it by accident: review of 52e5f0b): 0 the cut exponential (as before,
+// bit for bit), 1 roxorvic's soft top, 2 the far tier's profile. Each holds exactly W over [0, H].
+// One return each (early returns inside the branch drew fxc X4000).
+float ProfileSpan(float ha, float hb, float H, float a, float a_shape)
+{
+	float span;
+	[branch] if (a_shape > 1.5) {
+		span = FarProfileSpan(ha, hb, H, a);
+	} else {
+		[branch] if (a_shape > 0.5) {
+			span = abs(RoxProfileCum(hb / H) - RoxProfileCum(ha / H));
+		} else {
+			a = max(a, kMinSteepness);
+			const float xa = saturate(ha / H);
+			const float xb = saturate(hb / H);
+			span = exp(-a * min(xa, xb)) * OneMinusExp(a * abs(xb - xa)) / OneMinusExp(a);
+		}
+	}
+	return span;
+}
+
+// rho(h) H / W: the profile's density at height h relative to the mean W / H (the ground's at h <= 0, zero from H up).
+float ProfileDensity(float h, float H, float a, float a_shape)
+{
+	float rho;
+	[branch] if (a_shape > 1.5) {
+		rho = FarProfileDensity(h, H, a);
+	} else {
+		[branch] if (a_shape > 0.5) {
+			rho = RoxProfileDensityX(max(h / H, 0.0));
+		} else {
+			a = max(a, kMinSteepness);
+			const float x = max(h / H, 0.0);
+			rho = x < 1.0 ? a * exp(-a * x) / OneMinusExp(a) : 0.0;
+		}
+	}
+	return rho;
+}
+
+)"
+
 	// Shared by both passes: march one full-resolution pixel's ray to its scene depth.
 #define GROUNDFOG_MARCH_CORE R"(
 Texture2D<float>  SceneDepth : register(t0);
@@ -137,6 +264,8 @@ Texture2DArray<float> SunShadowMap : register(t13);   // the game's sun shadow m
 Texture3D<float2> NoiseVol   : register(t14);  // 32^3 R8G8_UNORM: R = ClumpNoise (4 cells), G = Noise (8 cells); read when Fluff2.x > 0.5
 Texture2D<float2> VelCols    : register(t15);  // wind velocity (units/s) for churn lift; read when Fluff2.y > 0.5
 Texture2D<float2> FogField   : register(t16);  // simulated fog (x = rho, y = delta) for settled-depth self-shadow; read when Fluff2.z > 0.5
+Texture2D<float2> NoiseCorr  : register(t18);  // FlowNoise: the bound volume's clump (R) and detail (G) correlation with itself shifted by
+                                               // uv x one period (NoiseVolume::Stats::corr), texel (i, j) at shift (i, j) / size; read when Flow.x > 0.5
 SamplerState      LinearClamp : register(s0);
 SamplerComparisonState ShadowCmp : register(s1);      // less-equal comparison, linear
 SamplerState      LinearWrap  : register(s2);  // wrapping linear sampler for NoiseVol
@@ -155,26 +284,144 @@ static const float kFluffWispDens  = 0.35;
 static const float kFluffReachMax  = 1.0 + kFluffBillow + kFluffLift + kFluffWispReach;
 static const float kStopTransmit   = 0.005;  // the march stops once this little of the scene behind is left (MarchPixel)
 
-// Two-scale 3D tiling noise (clumps 0.6 + fine detail 0.4), drifting with base wind and rising slowly.
-// Fades high-frequency detail toward 0.5 when a march step exceeds the lattice size to avoid far shimmer.
-float FluffNoise(float3 a_world, float a_stepLen)
+// Flow noise (FlowNoise 1; after roxorvic (Victor), skyrim-community-shaders fluid-field/fog-v3, GroundFogCS.hlsl
+// FlowNoise and SHEAR, GPL-3.0, used with permission): seconds between restarts of each of the two phases, the fastest
+// the flow carries the noise past the base drift (units/s), and the air's share at the layer's bottom and top (the
+// ground drags the fog). His NOISE_MEAN and NOISE_DECORRELATION are not used: GroundFog's volume has mean 0.5 per
+// channel, and its correlation depends on the shift's direction as much as its length (NoiseCorr, measured on the bound
+// volume: NoiseVolume::Stats; GPT plan review 2026-11-27).
+// The period is his 2 s scaled by the two noises' correlation lengths (his 25 units, GroundFog's value volume about 50):
+// while the two phases are the same pattern shifted by less than that, the cross-fade from one to the other moves the
+// blend back as fast as the phases move forward, and the clumps do not travel (Codex review 2026-11-27 measured 36 / 44
+// u/s for a wanted 20 / 60 at 2 s; numpy model, scratchpad flow_speed.py: at 2 s a 20 u/s flow showed as 5-15, at 4 s
+// as 20, and 50-250 u/s right at both).
+static const float  kFlowPeriod = 4.0;
+static const float  kFlowMax    = 250.0;
+static const float2 kFlowShear  = float2(0.5, 1.5);
+static const float  kCorrTexels = 32.0;   // NoiseVolume::kCorrSize
+static const float  kDetailScale = 2.3;   // FluffNoiseAt's detail read (NoiseVolume::kDetailScale)
+static const float2 kFluffClumpFade  = float2(260.0, 680.0);   // march step lengths over which FluffNoise fades the clumps ...
+static const float2 kFluffDetailFade = float2(160.0, 400.0);   // ... and the detail toward 0.5 (no far shimmer)
+
+// The mix's correlation with itself shifted horizontally by a_shift (units), with the clump and detail reads faded as
+// FluffNoiseAt fades them: each channel's correlation (NoiseCorr) weighed by its share of the mix's variance.
+float FlowCorrelation(float2 a_shift, float a_clumpFade, float a_detailFade)
+{
+	const float2 centre = 0.5 / kCorrTexels;   // texel (i, j) holds the shift (i, j) / size: its centre at + 0.5
+	float        rc = 0.0;
+	[branch] if (a_clumpFade > 0.0) rc = NoiseCorr.SampleLevel(LinearWrap, a_shift / kFluffSpanXY + centre, 0).r;
+	const bool   detailOn = a_detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);   // AutoBench "detail noise off" holds the detail at 0.5
+	float        rd = 0.0;
+	[branch] if (detailOn) rd = NoiseCorr.SampleLevel(LinearWrap, a_shift * (kDetailScale / kFluffSpanXY) + centre, 0).g;
+	const float  vc = 0.36 * Flow.z * a_clumpFade * a_clumpFade;
+	const float  vd = detailOn ? 0.16 * Flow.w * a_detailFade * a_detailFade : 0.0;
+	return (vc * rc + vd * rd) / max(vc + vd, 1e-8);
+}
+
+// The two-scale noise (clumps 0.6 + fine detail 0.4) at volume position a_p, the detail and then the clumps faded toward
+// 0.5 for long march steps (no far shimmer).
+float FluffNoiseAt(float3 a_p, float a_clumpFade, float a_detailFade)
+{
+	float c = 0.5;
+	[branch] if (a_clumpFade > 0.0) c = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p, 0).r, a_clumpFade);
+	// AutoBench "detail noise off" (Tune2.w bit 1): what the second volume read costs
+	float d = 0.5;
+	[branch] if (a_detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5)) d = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p * kDetailScale + 0.13, 0).g, a_detailFade);
+	return c * 0.6 + d * 0.4;
+}
+
+)" R"(
+// Two-scale 3D tiling noise, drifting with the base wind (FarN.xy, its travel) and rising slowly. a_vel: the air velocity
+// at the column (FluffVelocity); a_up: the height share in the plain column, h / H (the shear; not the noise top, which
+// depends on this noise).
+// FlowNoise 1: the clumps move at the air's velocity x shear x FlowNoiseSpeed (his NoiseFlow: "this many times as fast"),
+// i.e. the base drift plus a flow rel = velocity x shear x speed - base wind (the base is not counted twice; Neon plan
+// review 2026-11-27: speed applied after the subtraction ran the bottom against the wind above 2), rel capped at
+// kFlowMax: in two phases half a period apart, each restarting every kFlowPeriod, cross-faded so no restart shows, the
+// blend divided by its own spread (the phases are the pattern shifted by half the flow, with correlation rho from
+// NoiseCorr) so the contrast stays the same through the fade. Clamped to 0 - 1 (FluffTop, FluffClumps assume it; the
+// spread correction reaches 1.4 x and more where rho < 0).
+// Where the air's velocity changes across a short distance (a wake, a blast), neighbouring samples are carried by
+// different amounts and each phase shears the pattern into threads: the flow is scaled by min(1, 0.5 / (gradient x
+// speed x period x top shear)), his flowGradient guard (GroundFogCS.hlsl CellFog; he computes it indoors only, his
+// outdoor cells' velocity being smoother). Here outdoors too, and per axis as the central difference plus the second
+// difference over one velocity texel each way: a numpy model (session scratchpad) of wake-like fields (60-200 u/s swings
+// over 256-512 units) at the 4 s period put 2.7-3.6 x the plain noise's cross-gradient into the pattern without a guard,
+// 1.6-2.2 x with a one-sided difference (the scale itself then jumps near the velocity peaks), 1.1-1.3 x with this.
+// Four more VelCols reads per fluff sample while FlowNoise is on.
+float FlowGradient(float2 a_cuv, float2 a_vel)
+{
+	if (!(Fluff2.y > 0.5)) return 0.0;   // no velocity field: the air is the base wind everywhere
+	float w, h;
+	VelCols.GetDimensions(w, h);
+	const float2 du = float2(1.0 / max(w, 1.0), 1.0 / max(h, 1.0));
+	const float2 xp = VelCols.SampleLevel(LinearClamp, a_cuv + float2(du.x, 0.0), 0);
+	const float2 xm = VelCols.SampleLevel(LinearClamp, a_cuv - float2(du.x, 0.0), 0);
+	const float2 yp = VelCols.SampleLevel(LinearClamp, a_cuv + float2(0.0, du.y), 0);
+	const float2 ym = VelCols.SampleLevel(LinearClamp, a_cuv - float2(0.0, du.y), 0);
+	const float  dx = max(Field.z * du.x, 1.0), dy = max(Field.z * du.y, 1.0);   // one texel, units
+	const float  gx = length(xp - xm) / (2.0 * dx) + length(xp + xm - 2.0 * a_vel) / dx;
+	const float  gy = length(yp - ym) / (2.0 * dy) + length(yp + ym - 2.0 * a_vel) / dy;
+	return 0.5 * (gx + gy);
+}
+
+float FluffNoise(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float a_up)
 {
 	if (!(Fluff2.x > 0.5)) return 0.5;
+	const float clumpFade = 1.0 - smoothstep(kFluffClumpFade.x, kFluffClumpFade.y, a_stepLen);
+	const float detailFade = 1.0 - smoothstep(kFluffDetailFade.x, kFluffDetailFade.y, a_stepLen);
+	if (clumpFade <= 0.0 && detailFade <= 0.0) return 0.5;
 	const float3 p = float3(a_world.xy - FarN.xy, a_world.z - Misc.w * kFluffRise) / float3(kFluffSpanXY, kFluffSpanXY, kFluffSpanZ);
-	const float  clumpFade = 1.0 - smoothstep(260.0, 680.0, a_stepLen);
-	const float  detailFade = 1.0 - smoothstep(160.0, 400.0, a_stepLen);
-	const float  c = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, p, 0).r, clumpFade);
-	// AutoBench "detail noise off" (Tune2.w bit 1): what the second volume read costs
-	const float  d = fmod(Tune2.w, 2.0) > 0.5 ? 0.5 : lerp(0.5, NoiseVol.SampleLevel(LinearWrap, p * 2.3 + 0.13, 0).g, detailFade);
-	return c * 0.6 + d * 0.4;
+	[branch] if (Flow.x > 0.5) {
+		float2      rel = a_vel * (lerp(kFlowShear.x, kFlowShear.y, saturate(a_up)) * Flow.y) - Fluff3.xy;
+		rel *= min(1.0, kFlowMax / max(length(rel), 1e-3));
+		rel *= min(1.0, 0.5 / max(FlowGradient(a_cuv, a_vel) * Flow.y * kFlowPeriod * kFlowShear.y, 1e-6));
+		const float2 flow = rel * kFlowPeriod;
+		const float  time = Misc.w / kFlowPeriod;
+		const float  phaseA = frac(time), phaseB = frac(time + 0.5);
+		const float  nA = FluffNoiseAt(p - float3(flow * (phaseA / kFluffSpanXY), 0.0), clumpFade, detailFade);
+		const float  nB = FluffNoiseAt(p - float3(flow * (phaseB / kFluffSpanXY), 0.0), clumpFade, detailFade);
+		const float  w = abs(phaseA * 2.0 - 1.0);
+		const float  rho = FlowCorrelation(0.5 * flow, clumpFade, detailFade);
+		return saturate(0.5 + (lerp(nA, nB, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rho, 1e-3)));
+	}
+	return FluffNoiseAt(p, clumpFade, detailFade);
+}
+
+// Plain 3D fluff noise without FlowNoise (used by GlowSigmaAt so kGlowPS stays free of FlowGradient's 4-tap VelCols reads
+// and NoiseCorr t18; bit-for-bit identical to FluffNoise whenever FlowNoise is 0).
+float FluffNoisePlain(float3 a_world, float a_stepLen)
+{
+	if (!(Fluff2.x > 0.5)) return 0.5;
+	const float clumpFade = 1.0 - smoothstep(kFluffClumpFade.x, kFluffClumpFade.y, a_stepLen);
+	const float detailFade = 1.0 - smoothstep(kFluffDetailFade.x, kFluffDetailFade.y, a_stepLen);
+	if (clumpFade <= 0.0 && detailFade <= 0.0) return 0.5;
+	const float3 p = float3(a_world.xy - FarN.xy, a_world.z - Misc.w * kFluffRise) / float3(kFluffSpanXY, kFluffSpanXY, kFluffSpanZ);
+	return FluffNoiseAt(p, clumpFade, detailFade);
+}
+
+// The air velocity at the column (units/s), one VelCols read for the churn and the flow noise; the base wind where it is
+// not bound (or the AutoBench "churn read off" bit is set and the flow noise is off: then nothing reads it).
+float2 FluffVelocity(float2 a_cuv)
+{
+	float2 v = Fluff3.xy;
+	[branch] if (Fluff2.y > 0.5 && (!(Tune2.w > 3.5) || Flow.x > 0.5)) v = VelCols.SampleLevel(LinearClamp, a_cuv, 0);
+	return v;
+}
+
+float2 FluffVelocityPlain(float2 a_cuv)
+{
+	float2 v = Fluff3.xy;
+	[branch] if (Fluff2.y > 0.5 && !(Tune2.w > 3.5)) v = VelCols.SampleLevel(LinearClamp, a_cuv, 0);
+	return v;
 }
 
 // The air stirred beyond the base wind and its normal gusts (units/s): the plain wind and gusts alone lifted the whole
 // field's top (the absolute speed is 42-63 in ordinary weather against kFluffLiftSpd 60; reviewer 2026-11-21).
-float FluffChurn(float2 a_cuv)
+float FluffChurn(float2 a_vel)
 {
 	if (!(Fluff2.y > 0.5) || Tune2.w > 3.5) return 0.0;   // Tune2.w bit 4: AutoBench "churn read off"
-	return max(length(VelCols.SampleLevel(LinearClamp, a_cuv, 0) - Fluff3.xy) - Fluff3.z, 0.0);
+	return max(length(a_vel - Fluff3.xy) - Fluff3.z, 0.0);
 }
 
 // The fluff column (shared by the march and FogSigmaAt so both see the same fog; reviewer and Codex 2026-11-21):
@@ -183,9 +430,56 @@ float FluffChurn(float2 a_cuv)
 //   steepness), times FluffClumps, whose mean is 1 (NoiseVolume normalises each channel to a mean of 0.5);
 // - wisps over the top, fading to nothing at FluffWispTop (capped at H x kFluffReachMax, the march box's reach: past it
 //   they were cut off flat).
-float FluffTop(float a_H, float a_ground, float a_noise, float a_puff, float a_churnF)
+// TopClumps 1 (after roxorvic (Victor), skyrim-community-shaders fluid-field/fog-v3, GroundFogCS.hlsl 4w3 TOP_NOISE,
+// GPL-3.0, used with permission): the noise is held to its own 10th to 90th percentile (Flow2.yz, NoiseVolume::Stats;
+// his 0.3-0.65 are his noise's) and steepened between them (smoothstep) before the linear billow, so the top sits flat on
+// clumps and dips between them instead of following the noise evenly. Its range is the linear top's 10th to 90th
+// percentile (0.78 - 1.22 H at puff 1), and the fog summed over H to H x kFluffReachMax is about TopClumps 0's (e2), but
+// the steepening lifts the noise between the window's middle ((q10 + q90) / 2) and q90 toward q90 and holds the tenth
+// above q90 at it: more tops
+// end between H and 1.22 H, none above. So in a narrow band just above the plain top (about 1.10 - 1.15 H) TopClumps 1
+// still puts somewhat more fog than 0: 1.2 - 1.4 x per height, about 1.1 - 1.2 x on a level sightline with the eye at
+// 1.10 - 1.20 H (review 2026-11-28, offline). A narrower window would cut that only by narrowing the top's range with
+// it: left as is. Not his full +-BILLOW: his body fades to nothing over the top's upper 80 %
+// (GroundFogCS.hlsl FogAt, TOP_SOFTNESS 0.8), this stretched profile keeps about 0.45 x the column's mean density (x the
+// clumps, up to 1.7) up to the top, and the noise is read at each sample's own height, so the tenth of the samples his
+// span puts at 1.45 H filled 1.1 - 1.45 H everywhere: 1.7 - 2.6 x the fog over the plain top (RaymarchCheck e2), a bright
+// wash over the far trees and the sky wherever the eye was near the top (in game 2026-11-28, Riverwood).
+// a_share (FluffSpreadShare): the faded noise's spread over the full mix's, which Flow2.yz are measured on; the window
+// narrows round 0.5 with it, so a long march step's faded noise keeps the faded linear top's range (with the full window
+// the steepening alone gave 1.27 - 1.29 x the fog over the plain top at 400-unit steps, 1.50 at 550, RaymarchCheck e2).
+// The share of the full noise mix's spread left in FluffNoise's output for a step of length a_stepLen (its clump and detail
+// fades, each channel weighed by its variance Flow.zw as FlowCorrelation does; the detail counted as faded out while
+// AutoBench holds it at 0.5). 1 at short steps, 0 where both are faded out.
+float FluffSpreadShare(float a_stepLen)
 {
-	return clamp(a_H * (1.0 + kFluffBillow * a_puff * (a_noise * 2.0 - 1.0) + kFluffLift * a_churnF), 1.0, max(Box.y - a_ground, a_H));
+	const float cf = 1.0 - smoothstep(kFluffClumpFade.x, kFluffClumpFade.y, a_stepLen);
+	const float df = fmod(Tune2.w, 2.0) > 0.5 ? 0.0 : 1.0 - smoothstep(kFluffDetailFade.x, kFluffDetailFade.y, a_stepLen);
+	const float vc = 0.36 * Flow.z, vd = 0.16 * Flow.w;
+	return sqrt((vc * cf * cf + vd * df * df) / max(vc + vd, 1e-8));
+}
+
+float FluffBillow(float a_noise, float a_stepLen)
+{
+	float billow = a_noise * 2.0 - 1.0;
+	[branch] if (Flow2.x > 1.5) {
+		// TopClumps 2 (2026-11-28 test, with a soft BodyProfile): his full +-BILLOW over the noise's 10th - 90th
+		// percentile, the mapping before 36d6062 (no share: the window is the unfaded noise's)
+		billow = smoothstep(Flow2.y, max(Flow2.z, Flow2.y + 1e-3), a_noise) * 2.0 - 1.0;
+	} else {
+		[branch] if (Flow2.x > 0.5) {
+			const float share = FluffSpreadShare(a_stepLen);
+			const float lo = 0.5 + (Flow2.y - 0.5) * share;
+			const float hi = 0.5 + (Flow2.z - 0.5) * share;
+			billow = lerp(lo, hi, smoothstep(lo, max(hi, lo + 1e-4), a_noise)) * 2.0 - 1.0;
+		}
+	}
+	return billow;
+}
+
+float FluffTopFromBillow(float a_H, float a_ground, float a_billow, float a_puff, float a_churnF)
+{
+	return clamp(a_H * (1.0 + kFluffBillow * a_puff * a_billow + kFluffLift * a_churnF), 1.0, max(Box.y - a_ground, a_H));
 }
 
 float FluffClumps(float a_up, float a_noise)
@@ -198,11 +492,21 @@ float FluffWispTop(float a_top, float a_H)
 	return max(min(a_top * (1.0 + kFluffWispReach), a_H * kFluffReachMax), a_top + 1.0);
 }
 
-// Wisp density over the top, relative to the column's mean density W / H.
+// BodyProfile ([Render] BodyProfile, Body.x): the low layer's profile shape (ProfileSpan).
+float BodyShape()
+{
+	return Body.x;
+}
+
+// Wisp density over the top, relative to the column's mean density W / H. BodyProfile 1 and 2 thin the body to nothing at
+// its top, so there the wisps fade in from 0 over the first quarter of their band (review of 52e5f0b: they started at full
+// strength over a body already at 0); profile 0's body is cut at the top and its wisps start at full strength, as before.
 float FluffWisp(float a_h, float a_top, float a_wTop, float a_noise, float a_puff, float a_churnF)
 {
 	if (a_h < a_top || a_h >= a_wTop) return 0.0;
-	return kFluffWispDens * (a_puff + a_churnF) * saturate(a_noise * 4.0 - 2.6) * (1.0 - smoothstep(a_top, a_wTop, a_h));
+	float w = kFluffWispDens * (a_puff + a_churnF) * saturate(a_noise * 4.0 - 2.6) * (1.0 - smoothstep(a_top, a_wTop, a_h));
+	[branch] if (BodyShape() > 0.5) w *= smoothstep(a_top, lerp(a_top, a_wTop, 0.25), a_h);
+	return w;
 }
 
 // Undisturbed-to-current fog multiplier (eq / rho >= 1) so self-shadowing over a thinned wake uses settled depth
@@ -289,49 +593,28 @@ float SceneDistance(int2 px)
 	return dist;
 }
 
-// Column profile (exponential decay with height, as an isothermal scale-height atmosphere): density
-//   rho(h) = rho0 exp(-a h / H)  for 0 <= h <= H, zero outside,  rho0 = W a / (H (1 - exp(-a))),
-// so the vertical integral is exactly W whatever the steepness a. Derivation:
-//   integral of exp(-a h/H) dh from ha to hb = (H/a) (exp(-a ha/H) - exp(-a hb/H)),
-// and over the whole column (0..H) that is (H/a)(1 - exp(-a)), hence rho0. The span between ha and hb per unit W is
-//   (exp(-a ha/H) - exp(-a hb/H)) / (1 - exp(-a)),  ha, hb clamped to [0, H].
-// a is held to >= kMinSteepness (a -> 0 is the even slab: span -> (hb - ha) / H). Both differences of exponentials are
-// written as exp(-a lo) (1 - exp(-a d)) with a series for small a d, so a near 0 keeps its precision in float.
-static const float kMinSteepness = 1e-3;
-
-float OneMinusExp(float x)   // 1 - exp(-x), x >= 0
+)" GROUNDFOG_PROFILE_CORE R"(
+// BillowShade's share of W over the billow for BodyProfile 1 and 2: the stretched profile's own share between the billow's
+// foot (its own height a_hBillow, not under the plain top a_H) and its top a_billowTop; 0 where the foot is at or over the
+// top. Profile 0 keeps its mean-density form in MarchPixel (its 0.4.1 output, bit for bit).
+float BillowShadeSpan(float a_hBillow, float a_billowTop, float a_H, float a_a, float a_shape)
 {
-	return x < 1e-2 ? x * (1.0 - x * (0.5 - x / 6.0)) : 1.0 - exp(-x);
+	const float hB = max(a_hBillow, a_H);
+	return a_billowTop > hB ? ProfileSpan(hB, a_billowTop, a_billowTop, a_a, a_shape) : 0.0;
 }
 
-float ProfileSpan(float ha, float hb, float H, float a)
-{
-	a = max(a, kMinSteepness);
-	const float xa = saturate(ha / H);
-	const float xb = saturate(hb / H);
-	return exp(-a * min(xa, xb)) * OneMinusExp(a * abs(xb - xa)) / OneMinusExp(a);
-}
-
-// rho(h) H / W: the profile's density at height h relative to the mean W / H (the ground factor a / (1 - exp(-a)) at
-// h <= 0, zero from H up).
-float ProfileDensity(float h, float H, float a)
-{
-	a = max(a, kMinSteepness);
-	const float x = max(h / H, 0.0);
-	return x < 1.0 ? a * exp(-a * x) / OneMinusExp(a) : 0.0;
-}
-
-// Optical depth of one column layer (height H, optical thickness W, profile steepness a) over a step whose heights
-// above the ground go from a_ha to a_hb; a_h is the step point's height (for nearly level steps). a_k scales W.
-float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k, float a_a, float a_stepLen, float a_dz)
+// Optical depth of one column layer (height H, optical thickness W, profile steepness a, shape a_shape: BodyShape() for
+// the low layer, 0 for the tall one) over a step whose heights above the ground go from a_ha to a_hb; a_h is the step
+// point's height (for nearly level steps). a_k scales W.
+float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k, float a_a, float a_stepLen, float a_dz, float a_shape)
 {
 	if (a_H < 1.0 || a_W <= 0.0 || max(a_ha, a_hb) <= 0.0 || min(a_ha, a_hb) >= a_H) return 0.0;
 	if (abs(a_dz) > 1e-3 * a_H) {
 		// metres along the ray per metre of height = stepLen / |dz|
-		return FogP.x * a_W * a_k * ProfileSpan(a_ha, a_hb, a_H, a_a) * (a_stepLen / abs(a_dz));
+		return FogP.x * a_W * a_k * ProfileSpan(a_ha, a_hb, a_H, a_a, a_shape) * (a_stepLen / abs(a_dz));
 	}
 	if (a_h < 0.0 || a_h >= a_H) return 0.0;
-	const float rho = a_W / (a_H / kUnitsPerMetre) * ProfileDensity(a_h, a_H, a_a);
+	const float rho = a_W / (a_H / kUnitsPerMetre) * ProfileDensity(a_h, a_H, a_a, a_shape);
 	return FogP.x * a_k * rho * (a_stepLen / kUnitsPerMetre);
 }
 )" R"(
@@ -339,21 +622,28 @@ float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_
 // the body over [0, top] (FluffTop: billowing with the noise, lifted where the air is stirred) is LayerTau's exact
 // integral of the plain profile stretched to the top (a_plainTop, also what the tunnel cut is measured against) times
 // FluffClumps at the step's height; the wisps over the top are returned apart (a_wisp; their own midpoint over the
-// part of the step in their band). Returns the body.
+// part of the step in their band). Returns the body. a_billowTop: the top without the churn lift (BillowShade).
 float FluffLayerTau(float3 a_world, float2 a_cuv, float a_ground, float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k,
-	float a_stepLen, float a_dz, out float a_top, out float a_wisp, out float a_plainTop)
+	float a_stepLen, float a_dz, out float a_top, out float a_wisp, out float a_plainTop, out float a_billowTop)
 {
 	a_top = a_H;
 	a_wisp = 0.0;
 	a_plainTop = 0.0;
+	a_billowTop = a_H;
 	float body = 0.0;
 	if (a_H >= 1.0 && a_W > 0.0 && max(a_ha, a_hb) > 0.0 && min(a_ha, a_hb) < a_H * kFluffReachMax) {
-		const float noise = FluffNoise(a_world, a_stepLen);
-		const float churnF = saturate(FluffChurn(a_cuv) / kFluffLiftSpd);
+		const float2 vel = FluffVelocity(a_cuv);
+		const float noise = FluffNoise(a_world, a_stepLen, a_cuv, vel, saturate(a_h / a_H));
+		const float churnF = saturate(FluffChurn(vel) / kFluffLiftSpd);
 		const float puff = saturate(a_H / max(Fluff.z, 1.0));
-		const float top = FluffTop(a_H, a_ground, noise, puff, churnF);
+		const float billow = FluffBillow(noise, a_stepLen);
+		const float top = FluffTopFromBillow(a_H, a_ground, billow, puff, churnF);
 		a_top = top;
-		a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz);
+		a_billowTop = top;
+		[branch] if (Flow2.w > 0.0 && Fluff.y > 0.0) {
+			a_billowTop = min(FluffTopFromBillow(a_H, a_ground, billow, puff, 0.0), top);
+		}
+		a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
 		const bool  sloped = abs(a_dz) > 1e-3 * top;
 		const float hB = sloped ? clamp(0.5 * (a_ha + a_hb), 0.0, top) : a_h;
 		body = a_plainTop * FluffClumps(saturate(hB / top), noise);
@@ -548,9 +838,9 @@ float TubeEdgeShare(float3 a_p, float a_e, float a_amt, float a_detail)
 }
 
 // One layer's optical depth over the part of the step [a_ta, a_tb] inside the tubes; the step's heights go from a_ha to
-// a_hb linearly, the layer's column a_H, a_W, a_k, a_a (the same LayerTau as the step's own tau, over each sub-interval;
-// with the edge noise on, over parts of it about kTubePartLen long, each times its TubeEdgeShare).
-float TubeCut(float a_tau, float a_ta, float a_tb, float a_ha, float a_hb, float a_H, float a_W, float a_k, float a_a, float a_stepLen)
+// a_hb linearly, the layer's column a_H, a_W, a_k, a_a, a_shape (the same LayerTau as the step's own tau, over each
+// sub-interval; with the edge noise on, over parts of it about kTubePartLen long, each times its TubeEdgeShare).
+float TubeCut(float a_tau, float a_ta, float a_tb, float a_ha, float a_hb, float a_H, float a_W, float a_k, float a_a, float a_stepLen, float a_shape)
 {
 	float cut = 0.0;
 	const float amt = Misc.z;
@@ -564,7 +854,7 @@ float TubeCut(float a_tau, float a_ta, float a_tb, float a_ha, float a_hb, float
 			const float f1 = (u1 - a_ta) / (a_tb - a_ta);
 			const float h0 = lerp(a_ha, a_hb, f0);
 			const float h1 = lerp(a_ha, a_hb, f1);
-			cut += LayerTau(h0, h1, 0.5 * (h0 + h1), a_H, a_W, a_k, a_a, a_stepLen * (f1 - f0), (a_hb - a_ha) * (f1 - f0));
+			cut += LayerTau(h0, h1, 0.5 * (h0 + h1), a_H, a_W, a_k, a_a, a_stepLen * (f1 - f0), (a_hb - a_ha) * (f1 - f0), a_shape);
 			continue;
 		}
 		const float wallDepth = max(min(0.5 * (gTube[i].y - gTube[i].x), gTube[i].z), 1.0);
@@ -583,7 +873,7 @@ float TubeCut(float a_tau, float a_ta, float a_tb, float a_ha, float a_hb, float
 			const float f1 = (v1 - a_ta) / (a_tb - a_ta);
 			const float h0 = lerp(a_ha, a_hb, f0);
 			const float h1 = lerp(a_ha, a_hb, f1);
-			cut += share * LayerTau(h0, h1, 0.5 * (h0 + h1), a_H, a_W, a_k, a_a, a_stepLen * (f1 - f0), (a_hb - a_ha) * (f1 - f0));
+			cut += share * LayerTau(h0, h1, 0.5 * (h0 + h1), a_H, a_W, a_k, a_a, a_stepLen * (f1 - f0), (a_hb - a_ha) * (f1 - f0), a_shape);
 		}
 	}
 	}
@@ -705,6 +995,43 @@ float SceneShadowFactor(float3 rel)
 	return f;
 }
 
+// The low layer's fluff extinction per unit FogP.x at world point a_w (its column a_col at a_cuv, a_ground and a_h already
+// read, a_baseSigma = its mean density col.w W / (H / 70)): the same column as FluffLayerTau, the stretched profile x clumps
+// under the moving top, the wisps over it; 0 from H x kFluffReachMax up. FogSigmaAt reads with FlowNoise; GlowSigmaAt uses
+// LowFluffSigmaPlain so kGlowPS stays free of FlowGradient's 4-tap VelCols reads and NoiseCorr t18 (bit-for-bit equal when
+// FlowNoise is 0).
+float LowFluffSigma(float3 a_w, float2 a_cuv, float4 a_col, float a_ground, float a_h, float a_baseSigma)
+{
+	float fluffS = 0.0;
+	if (a_h < a_col.x * kFluffReachMax) {
+		const float2 vel = FluffVelocity(a_cuv);
+		const float noise = FluffNoise(a_w, 0.0, a_cuv, vel, saturate(a_h / a_col.x));
+		const float churnF = saturate(FluffChurn(vel) / kFluffLiftSpd);
+		const float puff = saturate(a_col.x / max(Fluff.z, 1.0));
+		// a point: step 0's spread share, 1 in play; under AutoBench "detail noise off" the detail is held at 0.5 here too,
+		// and the march narrows its window by the same share (review 2026-11-28: 1.0 gave the glow another top there)
+		const float top = FluffTopFromBillow(a_col.x, a_ground, FluffBillow(noise, 0.0), puff, churnF);
+		const float body = a_h < top ? a_col.w * a_col.y / (top / kUnitsPerMetre) * ProfileDensity(a_h, top, FogP.y, BodyShape()) * FluffClumps(saturate(a_h / top), noise) : 0.0;
+		fluffS = body + a_baseSigma * FluffWisp(a_h, top, FluffWispTop(top, a_col.x), noise, puff, churnF);
+	}
+	return fluffS;
+}
+
+float LowFluffSigmaPlain(float3 a_w, float2 a_cuv, float4 a_col, float a_ground, float a_h, float a_baseSigma)
+{
+	float fluffS = 0.0;
+	if (a_h < a_col.x * kFluffReachMax) {
+		const float2 vel = FluffVelocityPlain(a_cuv);
+		const float noise = FluffNoisePlain(a_w, 0.0);
+		const float churnF = saturate(FluffChurn(vel) / kFluffLiftSpd);
+		const float puff = saturate(a_col.x / max(Fluff.z, 1.0));
+		const float top = FluffTopFromBillow(a_col.x, a_ground, FluffBillow(noise, 0.0), puff, churnF);
+		const float body = a_h < top ? a_col.w * a_col.y / (top / kUnitsPerMetre) * ProfileDensity(a_h, top, FogP.y, BodyShape()) * FluffClumps(saturate(a_h / top), noise) : 0.0;
+		fluffS = body + a_baseSigma * FluffWisp(a_h, top, FluffWispTop(top, a_col.x), noise, puff, churnF);
+	}
+	return fluffS;
+}
+
 // Extinction of the field fog per metre at world point a_w (both column layers, as LayerTau reads a level step); 0 where
 // the columns do not reach or the ground is unknown.
 float FogSigmaAt(float3 a_w)
@@ -720,32 +1047,29 @@ float FogSigmaAt(float3 a_w)
 	float s = 0.0;
 	if (col.x >= 1.0 && col.y > 0.0) {
 		const float baseSigma = col.w * col.y / (col.x / kUnitsPerMetre);
-		const float plainS = baseSigma * ProfileDensity(h, col.x, FogP.y);
+		const float plainS = baseSigma * ProfileDensity(h, col.x, FogP.y, BodyShape());
 		[branch] if (Fluff.x > 0.0) {
-			const float maxReach = col.x * kFluffReachMax;
-			float       fluffS = 0.0;
-			if (h < maxReach) {
-				// the same column as FluffLayerTau: the stretched profile x clumps under the top, the wisps over it
-				const float noise = FluffNoise(a_w, 0.0);
-				const float churnF = saturate(FluffChurn(cuv) / kFluffLiftSpd);
-				const float puff = saturate(col.x / max(Fluff.z, 1.0));
-				const float top = FluffTop(col.x, ground, noise, puff, churnF);
-				const float body = h < top ? col.w * col.y / (top / kUnitsPerMetre) * ProfileDensity(h, top, FogP.y) * FluffClumps(saturate(h / top), noise) : 0.0;
-				fluffS = body + baseSigma * FluffWisp(h, top, FluffWispTop(top, col.x), noise, puff, churnF);
-			}
-			s += lerp(plainS, fluffS, Fluff.x);
+			s += lerp(plainS, LowFluffSigma(a_w, cuv, col, ground, h, baseSigma), Fluff.x);
 		} else {
 			s += plainS;
 		}
 	}
 	const float upH = up.x / col.w;
-	if (upH >= 1.0 && up.y > 0.0) s += up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness);
+	if (upH >= 1.0 && up.y > 0.0) s += up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness, 0.0);
 	return FogP.x * s;
 }
 
 // The glow's extinction at world point a_w: the plain profile of both layers (two column reads), without the fluff's 3D
 // noise and churn reads (three more per sample): the glow is a smooth halo, and the fluff body keeps the plain profile's
 // mean. AutoBench 2026-11-21: the glow cost 4.5 ms of a 6.4-7.1 ms fog draw, about 24 texture reads per light and pixel.
+// With the fluff, over the plain top the full read (FogSigmaAt: billows, wisps); over the top kGlowBlendBand of the plain
+// column it goes from the plain read to the full one (smoothstep), so the halo has no step at the top (review of 52e5f0b,
+// Neon: the plain read ended at col.x where the full one does not, a jump of 0.43 x the mean extinction with profile 0
+// and 0.41 with profile 2, ProfileBodyCheck 2). Only samples in that band pay for the full read as well; the full read is
+// the low layer's (LowFluffSigma on the column already read), the tall layer's plain read is the same in both. Without a
+// low layer (col.x < 1 or no W) or under the ground there is no blend and no fluff read (review 2 of 52e5f0b).
+static const float kGlowBlendBand = 0.25;
+
 float GlowSigmaAt(float3 a_w)
 {
 	const float2 cuv = (a_w.xy - Field.xy) / Field.z;
@@ -753,14 +1077,27 @@ float GlowSigmaAt(float3 a_w)
 	[branch] if (Field.w >= 0.5 && all(cuv >= 0.0) && all(cuv <= 1.0)) {
 		const float4 col = Columns.SampleLevel(LinearClamp, cuv, 0);
 		if (col.w >= 0.05) {
-			const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
-			const float  h = a_w.z - col.z / col.w;
-			[branch] if (Fluff.x > 0.0 && h >= col.x) {
-				s = FogSigmaAt(a_w) / max(FogP.x, 1e-6);   // over the plain top the fluff still has fog (its billows, wisps): the full read
-			} else if (h >= -1.0) {
-				if (col.x >= 1.0 && col.y > 0.0) s += col.w * col.y / (col.x / kUnitsPerMetre) * ProfileDensity(h, col.x, FogP.y);
+			const float ground = col.z / col.w;
+			const float h = a_w.z - ground;
+			[branch] if (h >= -1.0) {
+				const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
+				if (col.x >= 1.0 && col.y > 0.0 && h < col.x * kFluffReachMax) {
+					const float baseSigma = col.w * col.y / (col.x / kUnitsPerMetre);
+					// 0 under the band, 1 from the plain top up (smoothstep's own ends; col.x >= 1, so the band is not empty)
+					const float full = Fluff.x > 0.0 ? smoothstep(col.x * (1.0 - kGlowBlendBand), col.x, h) : 0.0;
+					const float plainS = baseSigma * ProfileDensity(h, col.x, FogP.y, BodyShape());
+					float       low = plainS;
+					// over the plain top the fluff still has fog (its billows, wisps): the low layer's plain fluff read
+					// (without FlowNoise so kGlowPS stays light; bit-for-bit equal to FogSigmaAt when FlowNoise is 0);
+					// under it, in the band, the blend
+					[branch] if (full > 0.0) {
+						const float f = lerp(plainS, LowFluffSigmaPlain(a_w, cuv, col, ground, h, baseSigma), Fluff.x);
+						low = full >= 1.0 ? f : lerp(plainS, f, full);
+					}
+					s += low;
+				}
 				const float upH = up.x / col.w;
-				if (upH >= 1.0 && up.y > 0.0) s += up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness);
+				if (upH >= 1.0 && up.y > 0.0) s += up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness, 0.0);
 			}
 		}
 	}
@@ -944,6 +1281,7 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 	const float  flatStep = (tExit - tEnter) / steps;
 	const float  jitter = MarchJitter(noisePos);
 	const float  a = FogP.y;
+	const float  shape = BodyShape();
 	const float3 origin = PosAdjust.xyz + eye;
 	const bool   fluffOn = Fluff.x > 0.0;
 	const bool   skyShadeOn = Fluff.y > 0.0;
@@ -978,13 +1316,14 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 		const float h = world.z - ground;
 		// Low layer and tall layer marched as two columns over the same ground, their optical depths added.
 		float       lowTop = col.x;
+		float       billowTop = col.x;   // BillowShade: the fluff top without the churn lift
 		float       tauLow;
 		if (fluffOn) {
 			float       wispT, bodyPlain;
-			float       tauB = FluffLayerTau(world, cuv, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, lowTop, wispT, bodyPlain);
+			float       tauB = FluffLayerTau(world, cuv, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, lowTop, wispT, bodyPlain, billowTop);
 			[branch] if (gTubeN > 0) {
 				// the body cut by its own (stretched) profile, the wisps by the share of the step inside the tubes
-				if (bodyPlain > 1e-6) tauB *= 1.0 - saturate(TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen) / bodyPlain);
+				if (bodyPlain > 1e-6) tauB *= 1.0 - saturate(TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen, shape) / bodyPlain);
 				// the share of the wisps' own part of the step (their height band as a span of t) inside the tubes
 				const float wTopB = FluffWispTop(lowTop, col.x);
 				float       wa = ta, wb = tb;
@@ -997,19 +1336,19 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			}
 			const float tauF = tauB + wispT;
 			if (Fluff.x < 1.0) {
-				float tauP = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz);
-				tauP -= TubeCut(tauP, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen);
+				float tauP = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
+				tauP -= TubeCut(tauP, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
 				tauLow = lerp(tauP, tauF, Fluff.x);
 			} else {
 				tauLow = tauF;
 			}
 		} else {
-			tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz);
-			tauLow -= TubeCut(tauLow, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen);
+			tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
+			tauLow -= TubeCut(tauLow, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
 		}
 		const float upH = up.x / col.w;   // H was stored x known, as the ground
-		float       tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz);
-		tauUp -= TubeCut(tauUp, ta, tb, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen);
+		float       tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz, 0.0);
+		tauUp -= TubeCut(tauUp, ta, tb, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen, 0.0);
 		const float tau = tauLow + tauUp;
 		if (tau <= 0.0) continue;
 		// Brightness = height fraction h / H in each layer (0 at the ground, 1 at its top); ColorLow and ColorHigh set the range.
@@ -1022,8 +1361,23 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			const float hRep = SunRepHeight(ha, hb, max(col.x, upH));
 			const float wSettled = col.y * SettledRatio(cuv);
 			float       tauAbove = 0.0;
-			if (col.x >= 1.0 && wSettled > 0.0) tauAbove += FogP.x * col.w * wSettled * ProfileSpan(hRep, col.x, col.x, a);
-			if (upH >= 1.0 && up.y > 0.0) tauAbove += FogP.x * up.y * ProfileSpan(hRep, upH, upH, kUpperSteepness);
+			if (col.x >= 1.0 && wSettled > 0.0) tauAbove += FogP.x * col.w * wSettled * ProfileSpan(hRep, col.x, col.x, a, shape);
+			if (upH >= 1.0 && up.y > 0.0) tauAbove += FogP.x * up.y * ProfileSpan(hRep, upH, upH, kUpperSteepness, 0.0);
+			// BillowShade (after roxorvic (Victor), skyrim-community-shaders fluid-field/fog-v3, GroundFogCS.hlsl 4x5
+			// BILLOW_SHADE, GPL-3.0, used with permission): the billow over the plain column above this point (not the churn
+			// lift: stirred fog stays as lit, his 4c), at the settled column's mean density W / H, shades it too, scaled by
+			// FluffAmount like the fluff's optical depth. Its own height, not hRep (clamped to the column: the billow's top
+			// came out as shaded as its underside; Neon plan review 2026-11-27). BodyProfile 1 and 2: the stretched profile's
+			// own share of W over the billow (review of 52e5f0b: their body thins out toward the top, which the mean density
+			// over-counted); profile 0 keeps the mean density, its 0.4.1 output.
+			[branch] if (Flow2.w > 0.0 && Fluff.x > 0.0 && col.x >= 1.0 && wSettled > 0.0) {
+				const float hBillow = clamp(0.5 * (ha + hb), 0.0, lowTop);
+				[branch] if (shape > 0.5) {
+					tauAbove += Flow2.w * Fluff.x * FogP.x * col.w * wSettled * BillowShadeSpan(hBillow, billowTop, col.x, a, shape);
+				} else {
+					tauAbove += Flow2.w * Fluff.x * FogP.x * col.w * wSettled * max(billowTop - max(hBillow, col.x), 0.0) / col.x;
+				}
+			}
 			skyShade = exp(-Fluff.y * tauAbove);
 			baseBright = skyShade;
 		}
@@ -1151,6 +1505,7 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 	const float stepLen = len / kSinkSteps;
 	const float jitter = MarchJitter(noisePos);
 	const float a = FogP.y;
+	const float shape = BodyShape();
 	float transmit = 1.0;
 	float sumBright = 0.0;
 	float sumDist = 0.0;
@@ -1176,11 +1531,11 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
 			const float  hm = lerp(ha, hb, jitter);
 			const float  dzg = hb - ha;
-			float        tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg);
-			tauLow -= TubeCut(tauLow, ta, ta + stepLen, ha, hb, col.x, col.y, col.w, a, stepLen);
+			float        tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg, shape);
+			tauLow -= TubeCut(tauLow, ta, ta + stepLen, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
 			const float  upH = up.x / col.w;
-			float        tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg);
-			tauUp -= TubeCut(tauUp, ta, ta + stepLen, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen);
+			float        tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg, 0.0);
+			tauUp -= TubeCut(tauUp, ta, ta + stepLen, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen, 0.0);
 			const float  tau = tauLow + tauUp;
 			if (tau > 0.0) {
 				const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
@@ -1361,6 +1716,7 @@ float4 CoverMarch(int2 px, float2 noisePos)
 	const float stepLen = len / kCoverSteps;
 	const float jitter = MarchJitter(noisePos);
 	const float a = FogP.y;
+	const float shape = BodyShape();
 	float transmit = 1.0;
 	float sumBright = 0.0;
 	float sumDist = 0.0;
@@ -1380,11 +1736,11 @@ float4 CoverMarch(int2 px, float2 noisePos)
 			const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
 			const float  hm = lerp(ha, hb, jitter);
 			const float  dzg = hb - ha;
-			float        tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg);
-			tauLow -= TubeCut(tauLow, ta, ta + stepLen, ha, hb, col.x, col.y, col.w, a, stepLen);
+			float        tauLow = LayerTau(ha, hb, hm, col.x, col.y, col.w, a, stepLen, dzg, shape);
+			tauLow -= TubeCut(tauLow, ta, ta + stepLen, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
 			const float  upH = up.x / col.w;
-			float        tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg);
-			tauUp -= TubeCut(tauUp, ta, ta + stepLen, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen);
+			float        tauUp = LayerTau(ha, hb, hm, upH, up.y, 1.0, kUpperSteepness, stepLen, dzg, 0.0);
+			tauUp -= TubeCut(tauUp, ta, ta + stepLen, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen, 0.0);
 			const float  tau = tauLow + tauUp;
 			if (tau > 0.0) {
 				const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
@@ -1434,20 +1790,31 @@ float main(VSOut i) : SV_TARGET
 )";
 
 	// Shared by the composite pass and the probe: upsample the low-res march for one full-res pixel, and its colour.
-#define GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COVER_CONST R"(
+#define GROUNDFOG_COMPOSITE_M GROUNDFOG_COVER_CONST R"(
 // CompositeSplit (2026-11-22): 0 = the one composite pass; 1 = its light pass (pixels with matching taps; the rest
 // discarded, left unmarked in the stencil; no MarchPixel or LocalGlowFog compiled in); 2 = its full pass for the rest.
 #ifndef GROUNDFOG_SPLIT_PASS
 #define GROUNDFOG_SPLIT_PASS 0
+#endif
+#ifndef GROUNDFOG_FAR_HALF
+#define GROUNDFOG_FAR_HALF 0
 #endif
 Texture2D<float4> MarchTex   : register(t2);   // fog, brightness, mean distance, scene distance
 // LocalLightHalfRes (LightInfo.w; 2026-11-22): the lights' glow from kGlowPS, one value per march texel. CompositeM
 // upsamples it with the weights it gives the fog taps and leaves it in gGlowUp for CompositeOut. AutoBench 2026-11-22:
 // the glow cost 2.2 ms of a 4.25 ms fog draw, all of it in the composite, at full resolution.
 Texture2D<float4> GlowTex    : register(t17);
+// FarFogHalfRes (Body.y; 2026-11-30): far layer + far pools from kFarFogPS per march texel:
+// FarTex = float4(aG * cG, aG) premultiplied; FarLitTex = aG * saturate(brightG) for SunShadow backlit glow.
+Texture2D<float4> FarTex     : register(t19);
+Texture2D<float>  FarLitTex  : register(t20);
 static float3 gGlowUp = float3(0.0, 0.0, 0.0);
+static float4 gFarUp = float4(0.0, 0.0, 0.0, 0.0);
+static float  gFarLitUp = 0.0;
 static bool   gSplitNoMatch = false;   // CompositeSplit's light pass: no tap matched (a discard inside CompositeM drew fxc "internal error: invalid access of unbound variable")
 static float  gGlowOwn = 1.0;     // the share of the pixel's glow CompositeOut computes itself, as before: 1 until CompositeM found matching taps
+static float  gFarOwn = 1.0;      // the share of far fog CompositeOut computes at full resolution (1 = disabled / no strict-match tap)
+static const float kFarEdgeTol = 0.06;    // max 6 % relative depth tolerance for far-fog upsampling (plus exact SkyPixel class match)
 
 // Thin low things at a distance lie inside the fog (user 2026-11-14: the fog should cover the far grass's movement;
 // plan r12 step 2, the cover part of design B r09). From LowRes.w units out (ini [Render] ThinFogStart; 0 = off, and
@@ -1725,13 +2092,21 @@ float4 CompositeM(int2 full, float2 noisePos)
 	// Thin low things (ThinShare): a share k takes the fog of the taps at the surface behind, weighted as the loop
 	// below weights the taps at this pixel's own distance. Skipped whole while ThinFogStart is 0.
 	const bool glowTex = LightInfo.x > 0.5 && LightInfo.w > 0.5;
+	const bool farTex = Body.y > 0.5;
+	// Match SkyPixel(full) exactly (raw depth clear value, not dist >= 1e8, so finite far planes never mix sky and land).
+	const float myDepthRaw = SceneDepth.Load(int3(full, 0));
+	const bool  mySky = DepthP.y < 0.0 ? myDepthRaw >= 1.0 - 1e-7 : myDepthRaw <= 1e-7;
 	float3 sumG = 0.0;   // the glow of the taps at this pixel's distance
+	float4 sumFar = 0.0;
+	float  sumFarLit = 0.0;
+	float  wsumFar = 0.0;
 	float  k = 0.0;
 	float  dBehind = myDist;
 	float  sumB = 0.0;
 	float2 yzB = 0.0;
 	float  wB = 0.0;
 	float  wfB = 0.0;
+#if GROUNDFOG_SPLIT_PASS == 0   // CompositeSplit runs only when ThinFogStart is 0 (FogRenderer.cpp)
 	if (LowRes.w > 0.0 && myDist < 1e8) {
 		k = ThinShare(full, myDist, base, dBehind);
 		if (k > 0.0) {
@@ -1750,6 +2125,7 @@ float4 CompositeM(int2 full, float2 noisePos)
 			if (!(wB > 1e-5)) k = 0.0;   // nothing was marched at that distance: as before
 		}
 	}
+#endif
 	float  sumFog = 0.0;
 	float2 sumYZ = 0.0;
 	float  wsum = 0.0;
@@ -1762,6 +2138,7 @@ float4 CompositeM(int2 full, float2 noisePos)
 	const bool  tent = Tune.y > 0.5;
 	const int2  wbase = tent ? int2(floor(lowPos + 0.5)) : base;
 	const float edgeTol = Fluff.w > 0.0 ? Fluff.w : 0.15;
+	const float farTol = min(edgeTol, kFarEdgeTol);
 	[unroll] for (int y = -1; y <= 1; ++y) {
 		[unroll] for (int x = -1; x <= 1; ++x) {
 			const int2   c = clamp(wbase + int2(x, y), int2(0, 0), int2(LowRes.xy) - 1);
@@ -1770,9 +2147,24 @@ float4 CompositeM(int2 full, float2 noisePos)
 			if (!(rel <= edgeTol)) continue;
 			const float2 off = float2(c) - lowPos;
 			const float2 tw = saturate(1.0 - abs(float2(wbase + int2(x, y)) - lowPos) / 1.5);
-			const float  w = tent ? (1.0 - rel / edgeTol) * (tw.x * tw.y) : (1.0 - rel / edgeTol) / (1.0 + dot(off, off));
+			const float  spatial = tent ? (tw.x * tw.y) : 1.0 / (1.0 + dot(off, off));
+			const float  w = (1.0 - rel / edgeTol) * spatial;
 			sumFog += mm.x * w;
 			[branch] if (glowTex) sumG += GlowTex.Load(int3(c, 0)).rgb * w;   // by w, not by fog: the glow is light added, not a property of the fog amount
+			[branch] if (farTex) {
+				// FarLitTex encodes tapSky in its sign: sky texels store -(lit + 1.0) < 0, land texels store lit >= 0.
+				const float rawLit = FarLitTex.Load(int3(c, 0));
+				const bool  tapSky = rawLit < 0.0;
+				if (tapSky == mySky && (mySky || rel <= farTol)) {
+					const float wf = mySky ? spatial : (1.0 - rel / farTol) * spatial;
+					if (wf > 0.0) {
+						const float tapLit = tapSky ? max(-rawLit - 1.0, 0.0) : rawLit;
+						sumFar += FarTex.Load(int3(c, 0)) * wf;
+						sumFarLit += tapLit * wf;
+						wsumFar += wf;
+					}
+				}
+			}
 			sumYZ += mm.yz * (w * mm.x);
 			wsum += w;
 			wfog += w * mm.x;
@@ -1789,7 +2181,7 @@ float4 CompositeM(int2 full, float2 noisePos)
 		// taps that match this pixel's distance amount to fewer than about Tune.x equal ones (N_eff = (sum w)^2 / sum w^2),
 		// one low-res texel's value shows as a 4x4 block and jumps with it from frame to frame. Such pixels take their own
 		// full-resolution ray, faded in over N_eff from Tune.x down to Tune.x - 1 so the switch itself does not flicker.
-#if GROUNDFOG_SPLIT_PASS != 1   // the split runs with OwnRayTaps 0 only
+#if GROUNDFOG_SPLIT_PASS == 0   // the split runs with OwnRayTaps 0 only
 		if (Tune.x > 0.0 && k < 0.999) {
 			const float nEff = wsum * wsum / max(wsq, 1e-12);
 			const float own = 1.0 - smoothstep(Tune.x - 1.0, Tune.x, nEff);
@@ -1815,6 +2207,10 @@ float4 CompositeM(int2 full, float2 noisePos)
 	}
 	gGlowOwn = wsum > 1e-5 ? ownGlow : 1.0;   // where the fog takes the pixel's own ray (no tap matched, or OwnRayTaps' share), so does the glow
 	gGlowUp = wsum > 1e-5 ? sumG / wsum : float3(0.0, 0.0, 0.0);
+	gFarOwn = (farTex && wsum > 1e-5 && wsumFar > 1e-5) ? ownGlow : 1.0;
+	gFarUp = wsumFar > 1e-5 ? sumFar / wsumFar : float4(0.0, 0.0, 0.0, 0.0);
+	gFarLitUp = wsumFar > 1e-5 ? sumFarLit / wsumFar : 0.0;
+#if GROUNDFOG_SPLIT_PASS == 0
 	if (k > 0.0) {
 		const float4 b = float4(sumB / wB, wfB > 1e-6 ? yzB / wfB : float2(0.0, dBehind), dBehind);
 		const float  wo = (1.0 - k) * m.x;   // brightness and fog distance weighted by fog amount, as in the loop
@@ -1823,8 +2219,9 @@ float4 CompositeM(int2 full, float2 noisePos)
 		m.x = lerp(m.x, b.x, k);
 		m.w = lerp(myDist, dBehind, k);   // CompositeOut runs the far layer, far pools and height fog to here
 	}
-	// GrassCover (ColorLow.w; 0 = off, skipped whole); the split runs with it off
-#if GROUNDFOG_SPLIT_PASS == 1
+#endif
+	// GrassCover (ColorLow.w; 0 = off, skipped whole); both split passes run with it off
+#if GROUNDFOG_SPLIT_PASS != 0
 #elif GROUNDFOG_COVER_MASK
 	if (ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverMask(full, myDist, lowPos, base, m);
 #else
@@ -1833,12 +2230,18 @@ float4 CompositeM(int2 full, float2 noisePos)
 	// ini DebugView (diagnosis only): every pixel marches its own ray at full resolution, no upsampling; 2 = 64 steps,
 	// 3 = RaymarchSteps (Box.w). DebugView 0 minus 3 is the upsampling's share of a difference, 3 minus 2 the step
 	// count's. Taken here at the end: as an early return at the top it drew fxc warning X4000 (review 2026-11-14).
-#if GROUNDFOG_SPLIT_PASS != 1   // the split runs with DebugView 0 only
+#if GROUNDFOG_SPLIT_PASS == 0   // both split passes run with DebugView 0 only
 	if (FogP.w > 1.5 && FogP.w < 3.5) m = MarchPixel(full, noisePos, FogP.w > 2.5 ? (int)Box.w : 64);
 #endif
 	return m;
 }
+)"
 
+// Shared by the composite pass, kFarFogPS, and kProbeCS: FogColour, far tier (FarLayerTau, FarPoolTau), height fog, SkyPixel.
+#define GROUNDFOG_FAR_CORE R"(
+#ifndef GROUNDFOG_FAR_HALF
+#define GROUNDFOG_FAR_HALF 0
+#endif
 float3 FogColour(float4 m)
 {
 	float3 colour = lerp(ColorLow.rgb, ColorHigh.rgb, saturate(m.y));
@@ -1847,6 +2250,7 @@ float3 FogColour(float4 m)
 	return lerp(colour, lerp(DistColorNear.rgb, DistColorFar.rgb, f), f);
 }
 
+#if !GROUNDFOG_FAR_HALF
 // ---- far tier: the ground layer beyond the wind field; its patches and the share it takes over from the field ----
 uint FarHash(uint2 p)
 {
@@ -2017,38 +2421,8 @@ float FarCentre(float t)
 	return t < 0.05 ? 0.5 - t / 12.0 : 1.0 / t - exp(-t) / (1.0 - exp(-t));
 }
 
-// The far tier's own profile (2026-11-23): the same exponential less its value at the top,
-//   shape(x) = (exp(-a x) - exp(-a)) / N(a)  for 0 <= x < 1, zero outside,  N(a) = (1 - exp(-a)) / a - exp(-a),
-// so the density reaches zero at the top instead of stepping down from exp(-a) of the ground's (22 % at a = 1.5):
-// seen side-on over thousands of units that step drew the layer's top as a line. The column still holds exactly W.
-// The near field keeps the cut profile; its top is broken up by the billows, clumps and wisps (FluffLayerTau), which
-// the far tier does not have. Span between xa and xb per unit W:
-//   ((exp(-a lo) - exp(-a hi)) / a - exp(-a) (hi - lo)) / N(a).
-// a is held to >= kFarMinSteepness: below it N is a difference of nearly equal floats (a -> 0 is the ramp 2 (1 - x)).
-static const float kFarMinSteepness = 0.05;
+// The far tier's own profile (FarProfileSpan, FarProfileDensity, kFarMinSteepness) is in GROUNDFOG_PROFILE_CORE.
 
-float FarProfileNorm(float a)   // N(a)
-{
-	return OneMinusExp(a) / a - exp(-a);
-}
-
-float FarProfileSpan(float ha, float hb, float H, float a)
-{
-	a = max(a, kFarMinSteepness);
-	const float xa = saturate(ha / H);
-	const float xb = saturate(hb / H);
-	const float lo = min(xa, xb);
-	const float d = abs(xb - xa);
-	return max(exp(-a * lo) * OneMinusExp(a * d) / a - exp(-a) * d, 0.0) / FarProfileNorm(a);
-}
-
-// As ProfileDensity: the far profile's density at height h relative to the mean W / H.
-float FarProfileDensity(float h, float H, float a)
-{
-	a = max(a, kFarMinSteepness);
-	const float x = max(h / H, 0.0);
-	return x < 1.0 ? (exp(-a * x) - exp(-a)) / FarProfileNorm(a) : 0.0;
-}
 
 // Where along a piece's fog-bearing part its fog lies: the far profile's centre of mass, as a fraction 0..1 of that
 // part, for a piece whose height over the ground runs evenly from xa H to xb H (both within the layer). With
@@ -2177,7 +2551,8 @@ float FarLayerTau(float3 eye, float3 dir, float dist, out float a_bright, out fl
 	float gK = FarP.y;
 	float sK = 1.0;
 	if (FarGround(e.xy + dir.xy * t0, gK, sK)) {
-		[loop] for (int k = 0; k < kFarKnownSteps && tK < dist; ++k) {
+		// Pieces starting at or past kFarThin1 have 1 - smoothstep(FarThinStart(), kFarThin1, tFog) == 0, so shown == 0.
+		[loop] for (int k = 0; k < kFarKnownSteps && tK < dist && tK < kFarThin1; ++k) {
 			const float tN = min(tK + kFarStep, dist);
 			float gN, sN;
 			if (!FarGround(e.xy + dir.xy * tN, gN, sN)) {
@@ -2213,8 +2588,8 @@ float FarLayerTau(float3 eye, float3 dir, float dist, out float a_bright, out fl
 		gK = FarP.y;
 		sK = 1.0;
 	}
-	// Beyond the known land.
-	if (tK < dist) {
+	// Beyond the known land. If tK >= kFarThin1 every piece ahead has shown == 0 (distance thinning is 0 from kFarThin1).
+	if (tK < dist && tK < kFarThin1) {
 		const float len = dist - tK;
 		// Upward the continued ground is also held to kFarRiseLayers thicknesses in all: a scene point within the
 		// 5-degree reach may be the top of a far tree or wall, not land, and that reach grows with distance (500 units
@@ -2248,11 +2623,13 @@ float FarLayerTau(float3 eye, float3 dir, float dist, out float a_bright, out fl
 			int k;
 			for (k = 0; k < kFarRingSteps; ++k) {
 				const float pa = lerp(ta, tr, k / (float)kFarRingSteps);
+				if (pa >= kFarThin1) break;
 				const float pb = lerp(ta, tr, (k + 1) / (float)kFarRingSteps);
 				FarPiece(e, dir, pa, pb, g0 + slope * (pa - tK), g0 + slope * (pb - tK), keep, 0.0, tau, sumW, sumB, sumT);
 			}
 			for (k = 0; k < kFarBeyondSteps; ++k) {
 				const float pa = lerp(tr, tb, k / (float)kFarBeyondSteps);
+				if (pa >= kFarThin1) break;
 				const float pb = lerp(tr, tb, (k + 1) / (float)kFarBeyondSteps);
 				FarPiece(e, dir, pa, pb, g0 + slope * (pa - tK), g0 + slope * (pb - tK), keep, 0.0, tau, sumW, sumB, sumT);
 			}
@@ -2356,13 +2733,14 @@ float FarPoolTau(float3 eye, float3 dir, float dist, out float a_bright, out flo
 	// pools came and went as the grid recentred and the hand-over shares no longer added up).
 	const int   steps = clamp((int)ceil((t1 - t0) / kFarPoolMinPiece), kFarPoolMinSteps, kFarPoolMaxSteps);
 	const float aUp = kUpperSteepness;
-	const float rho0 = PoolF.x * ProfileDensity(0.0, 1.0, aUp);   // per metre at the ground (W / (H / 70) = PoolF.x)
+	const float rho0 = PoolF.x * ProfileDensity(0.0, 1.0, aUp, 0.0);   // per metre at the ground (W / (H / 70) = PoolF.x)
 	float tau = 0.0;
 	float sumW = 0.0;
 	float sumB = 0.0;
 	float sumT = 0.0;
 	[loop] for (int k = 0; k < steps; ++k) {
 		const float tA = lerp(t0, t1, k / (float)steps);
+		if (tA >= kFarThin1) break;   // remaining pieces have tFog >= tA >= kFarThin1, so distance thinning gives shown == 0
 		const float tB = lerp(t0, t1, (k + 1) / (float)steps);
 		const float2 xy = e.xy + dir.xy * (0.5 * (tA + tB));
 		float g, lid, fade;
@@ -2384,11 +2762,11 @@ float FarPoolTau(float3 eye, float3 dir, float dist, out float a_bright, out flo
 		float below;
 		if (dz > 1e-3) {
 			below = saturate((floorTop - min(zA, zB)) / dz);
-			if (H >= 1.0) t = FogP.x * (H / kUnitsPerMetre) * PoolF.x * ProfileSpan(zA - g, zB - g, H, aUp) * (len / dz);
+			if (H >= 1.0) t = FogP.x * (H / kUnitsPerMetre) * PoolF.x * ProfileSpan(zA - g, zB - g, H, aUp, 0.0) * (len / dz);
 		} else {
 			const float z = 0.5 * (zA + zB);
 			below = z < floorTop ? 1.0 : 0.0;
-			if (H >= 1.0 && z >= g && z < g + H) t = FogP.x * PoolF.x * ProfileDensity(z - g, H, aUp) * (len / kUnitsPerMetre);
+			if (H >= 1.0 && z >= g && z < g + H) t = FogP.x * PoolF.x * ProfileDensity(z - g, H, aUp, 0.0) * (len / kUnitsPerMetre);
 		}
 		t = (t + FogP.x * rho0 * below * (len / kUnitsPerMetre)) * share;
 		const float zMid = 0.5 * (zA + zB);
@@ -2407,7 +2785,7 @@ float FarPoolTau(float3 eye, float3 dir, float dist, out float a_bright, out flo
 		sumW += shown;
 		[branch] if (SunShadowP.x > 0.0) {
 			// profile part above zMid, plus the even part under the coarse ground up to its top (not x share, as the far layer)
-			float above = H >= 1.0 ? FogP.x * (H / kUnitsPerMetre) * PoolF.x * ProfileSpan(clamp(zMid - g, 0.0, H), H, H, aUp) : 0.0;
+			float above = H >= 1.0 ? FogP.x * (H / kUnitsPerMetre) * PoolF.x * ProfileSpan(clamp(zMid - g, 0.0, H), H, H, aUp, 0.0) : 0.0;
 			above += FogP.x * rho0 * max(floorTop - zMid, 0.0) / kUnitsPerMetre;
 			sumB += shown * SunBright(saturate((zMid - floorTop) / max(top - floorTop, 1.0)), SunTauVertical(above));
 		} else {
@@ -2422,6 +2800,7 @@ float FarPoolTau(float3 eye, float3 dir, float dist, out float a_bright, out flo
 	}
 	return -log(max(1.0 - sumW, 1e-6));   // within FarThinStart the same as tau
 }
+#endif
 
 // Optical depth of the height fog along the ray from the eye to distance `dist`: density HeightP.x * exp(-h * k)
 // with h the height above HeightP.z and k = HeightP.y. Closed form (h(t) = h0 + dir.z t):
@@ -2461,7 +2840,9 @@ bool SkyPixel(int2 full)
 	const float depthRaw = SceneDepth.Load(int3(full, 0));
 	return DepthP.y < 0.0 ? depthRaw >= 1.0 - 1e-7 : depthRaw <= 1e-7;
 }
-)" R"(
+)"
+
+#define GROUNDFOG_COMPOSITE_OUT R"(
 // Relief (ini [Render] ReliefGain = ColorHigh.w, 0 = off): CSColumn's height factor's departure s - 1 on the column grid
 // (WindSim relief, x known). The march's brightness is the height fraction h / H, so a lowered top keeps the brightness of an
 // undisturbed one; measured against the undisturbed top a trough is darker by about G (1 - s), G = 0.06 to 0.09 (design A
@@ -2479,22 +2860,60 @@ float4 CompositeOut(float4 m, int2 full)
 	PixelRay(full, eye, dir, dist);
 	// ThinFogStart: a thin low thing takes the media behind it along its own ray, so the far layer, far pools and height
 	// fog run to CompositeM's m.w (the surface behind it; dist for every other pixel, and always while the setting is 0).
+#if GROUNDFOG_SPLIT_PASS == 0
 	const float distB = (LowRes.w > 0.0 || ColorLow.w > 0.0) && m.w > dist && m.w < 1e8 ? m.w : dist;   // GrassCover likewise
-	float brightG = 0.7;
-	float meanL = dist;
-	float tauL = 0.0;
-	if (!SkyPixel(full)) tauL = FarLayerTau(eye, dir, distB, brightG, meanL);
-	// Far pools share the far layer's place in the stack (both lie on the ground beyond the field): optical depths
-	// add, brightness weighted by them.
-	float brightP, meanP;
-	const float tauP = FarPoolTau(eye, dir, distB, brightP, meanP);
-	const float tauG = tauL + tauP;
-	float meanG = meanL;   // where each one's fog lies along the ray (reviewer 2026-11-08, GPT 2026-11-13)
-	if (tauP > 0.0) {
-		brightG = (tauL * brightG + tauP * brightP) / tauG;
-		meanG = (tauL * meanL + tauP * meanP) / tauG;
+#else
+	const float distB = dist;
+#endif
+	float  aG = 0.0;
+	float3 farPremul = float3(0.0, 0.0, 0.0);
+	float  farLit = 0.0;
+#if GROUNDFOG_FAR_HALF
+	// Split A (FarFogHalfRes): far layer and far pools come from kFarFogPS; edge/unmatched pixels were discarded to Split B.
+	aG = saturate(gFarUp.a);
+	farPremul = gFarUp.rgb;
+	farLit = gFarLitUp;
+#else
+	// Full-res far fog (always in Split B and when FarFogHalfRes is off; blended by gFarOwn in single-pass CompositePS / kProbeCS).
+#if GROUNDFOG_SPLIT_PASS == 2
+	const float farOwn = 1.0;
+#else
+	const float farOwn = Body.y > 0.5 && !(FogP.w > 1.5 && FogP.w < 3.5) ? gFarOwn : 1.0;
+#endif
+	[branch] if (farOwn <= 0.0) {
+		aG = saturate(gFarUp.a);
+		farPremul = gFarUp.rgb;
+		farLit = gFarLitUp;
+	} else {
+		float brightG = 0.7;
+		float meanL = dist;
+		float tauL = 0.0;
+		if (!SkyPixel(full)) tauL = FarLayerTau(eye, dir, distB, brightG, meanL);
+		// Far pools share the far layer's place in the stack (both lie on the ground beyond the field): optical depths
+		// add, brightness weighted by them.
+		float brightP, meanP;
+		const float tauP = FarPoolTau(eye, dir, distB, brightP, meanP);
+		const float tauG = tauL + tauP;
+		float meanG = meanL;   // where each one's fog lies along the ray (reviewer 2026-11-08, GPT 2026-11-13)
+		if (tauP > 0.0) {
+			brightG = (tauL * brightG + tauP * brightP) / tauG;
+			meanG = (tauL * meanL + tauP * meanP) / tauG;
+		}
+		const float  aGFull = 1.0 - exp(-tauG);
+		const float3 cGFull = FogColour(float4(aGFull, brightG, meanG, dist));
+		const float3 premulFull = aGFull * cGFull;
+		const float  litFull = aGFull * saturate(brightG);
+		if (farOwn < 1.0) {
+			aG = lerp(saturate(gFarUp.a), aGFull, farOwn);
+			farPremul = lerp(gFarUp.rgb, premulFull, farOwn);
+			farLit = lerp(gFarLitUp, litFull, farOwn);
+		} else {
+			aG = aGFull;
+			farPremul = premulFull;
+			farLit = litFull;
+		}
 	}
-	const float aG = 1.0 - exp(-tauG);
+#endif
 	const float tauH = HeightFogTau(eye, dir, distB);
 	const float aH = 1.0 - exp(-min(tauH, 50.0));
 	const float a = 1.0 - (1.0 - aF) * (1.0 - aG) * (1.0 - aH);
@@ -2506,9 +2925,8 @@ float4 CompositeOut(float4 m, int2 full)
 		const float3 pm = PosAdjust.xyz + eye + dir * m.z;
 		cF *= clamp(1.0 + ColorHigh.w * ReliefCols.SampleLevel(LinearClamp, (pm.xy - Field.xy) / Field.z, 0), 0.7, 1.2);
 	}
-	const float3 cG = FogColour(float4(aG, brightG, meanG, dist));
 	const float3 cH = HeightFogColour(tauH, min(distB, HeightP.w));
-	float3 colour = (aF * cF + (1.0 - aF) * aG * cG + (1.0 - aF) * (1.0 - aG) * aH * cH) / a;
+	float3 colour = (aF * cF + (1.0 - aF) * farPremul + (1.0 - aF) * (1.0 - aG) * aH * cH) / a;
 	// LocalLights: the light the fog near each light scatters toward the eye (LocalGlowFog), added as light: the blend
 	// multiplies by a, so G / a adds G (if the main target is a float target: its format is logged with the scene target
 	// index; on a UNORM target a small a would clip it; capped: a nearly clear pixel cannot turn into a lamp).
@@ -2539,7 +2957,7 @@ float4 CompositeOut(float4 m, int2 full)
 		const float hg4pi = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5);
 		[branch] if (SunShadowP.x > 0.0) {
 			// SunShadow: only the sunlit share glows (the media's brightness, mixed as their colours; height fog taken as lit)
-			const float lit = (aF * saturate(m.y) + (1.0 - aF) * aG * saturate(brightG) + (1.0 - aF) * (1.0 - aG) * aH) / a;
+			const float lit = (aF * saturate(m.y) + (1.0 - aF) * farLit + (1.0 - aF) * (1.0 - aG) * aH) / a;
 			colour += SunColor.rgb * SunDir.w * min(max(hg4pi - 1.0, 0.0), 1.5) * lerp(1.0, lit, SunShadowP.y);
 		} else {
 			colour += SunColor.rgb * SunDir.w * min(max(hg4pi - 1.0, 0.0), 1.5);
@@ -2563,6 +2981,53 @@ float4 ShadowDebugOut(int2 full)
 }
 )"
 
+#define GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_M GROUNDFOG_FAR_CORE GROUNDFOG_COMPOSITE_OUT
+
+	// FarFogHalfRes (2026-11-30): far layer + far pools per march texel (MarchSourcePixel), preserving the exact sky gate
+	// (FarLayerTau skips sky; FarPoolTau runs on sky too for upward rays out of valley pools).
+	// MRT output: SV_TARGET0 = float4(aG * cG, aG) premultiplied; SV_TARGET1 = aG * saturate(brightG) for SunShadow backlit glow.
+	inline constexpr const char* kFarFogPS = GROUNDFOG_MARCH_CORE GROUNDFOG_FAR_CORE R"(
+struct FarOut
+{
+	float4 col : SV_TARGET0;
+	float  lit : SV_TARGET1;
+};
+FarOut main(VSOut i)
+{
+	const int2   px = MarchSourcePixel(i.pos.xy);
+	const float3 eye = EyeRel();
+	float3 dir;
+	float  dist;
+	PixelRay(px, eye, dir, dist);
+	const bool sky = SkyPixel(px);
+	float brightG = 0.7;
+	float meanL = dist;
+	float tauL = 0.0;
+	if (!sky) tauL = FarLayerTau(eye, dir, dist, brightG, meanL);
+	float brightP, meanP;
+	const float tauP = FarPoolTau(eye, dir, dist, brightP, meanP);
+	const float tauG = tauL + tauP;
+	float meanG = meanL;
+	if (tauP > 0.0) {
+		brightG = (tauL * brightG + tauP * brightP) / tauG;
+		meanG = (tauL * meanL + tauP * meanP) / tauG;
+	}
+	const float aG = 1.0 - exp(-tauG);
+	FarOut o;
+	float litVal = 0.0;
+	if (aG > 1e-6) {
+		const float3 cG = FogColour(float4(aG, brightG, meanG, dist));
+		o.col = float4(aG * cG, aG);
+		litVal = aG * saturate(brightG);
+	} else {
+		o.col = float4(0.0, 0.0, 0.0, 0.0);
+	}
+	// Encode SkyPixel(px) in the sign of lit (sky -> -(lit + 1.0) < 0, land -> lit >= 0) so CompositeM matches SkyPixel exactly.
+	o.lit = sky ? -(litVal + 1.0) : litVal;
+	return o;
+}
+)";
+
 	// Blur of the low-res march (ini [Render] FogBlurRadius = Tune.z, FogBlurTolerance = Tune.w; 2026-11-16 bush flicker,
 	// drawn only while the radius is above 0): each texel's fog amount is averaged with its neighbours (tent weights over
 	// (2r+1)^2 texels), brightness and fog distance weighted by fog amount as CompositeM does. The march jitter differs
@@ -2580,7 +3045,8 @@ float4 ShadowDebugOut(int2 full)
 	// the same distance rule. Those pixels are kept (1), the rest discarded; an occlusion query counts what is kept, and the
 	// renderer draws it with colour writes off. ThinFogStart's share k is not looked at (off by default).
 	inline constexpr const char* kNoMatchPS = GROUNDFOG_MARCH_CORE R"(
-Texture2D<float4> NoMatchMarch : register(t2);   // the march the composite reads: w = the scene distance it marched to
+Texture2D<float4> NoMatchMarch  : register(t2);    // the march the composite reads: w = the scene distance it marched to
+Texture2D<float>  NoMatchFarLit : register(t20);   // FarFogHalfRes: sign encodes SkyPixel of each low-res tap
 float4 main(VSOut i) : SV_TARGET
 {
 	const int2   full = int2(i.pos.xy);
@@ -2589,9 +3055,13 @@ float4 main(VSOut i) : SV_TARGET
 	const bool   tent = Tune.y > 0.5;
 	const int2   wbase = tent ? int2(floor(lowPos + 0.5)) : int2(floor(lowPos));
 	const float  edgeTol = Fluff.w > 0.0 ? Fluff.w : 0.15;
-	// CompositeM's weights and its threshold (a tap at exactly the tolerance, or at the tent's edge, weighs 0; Codex
-	// 2026-11-22: "any tap within the tolerance" missed those)
+	const bool   farTex = Body.y > 0.5;
+	const float  farTol = min(edgeTol, 0.06);
+	const float  myDepthRaw = SceneDepth.Load(int3(full, 0));
+	const bool   mySky = DepthP.y < 0.0 ? myDepthRaw >= 1.0 - 1e-7 : myDepthRaw <= 1e-7;
+	// CompositeM's weights and its threshold (including FarFogHalfRes strict sky/depth match when Body.y > 0.5)
 	float wsum = 0.0;
+	float wsumFar = 0.0;
 	[unroll] for (int y = -1; y <= 1; ++y) {
 		[unroll] for (int x = -1; x <= 1; ++x) {
 			const int2  c = clamp(wbase + int2(x, y), int2(0, 0), int2(LowRes.xy) - 1);
@@ -2599,10 +3069,17 @@ float4 main(VSOut i) : SV_TARGET
 			if (!(rel <= edgeTol)) continue;
 			const float2 off = float2(c) - lowPos;
 			const float2 tw = saturate(1.0 - abs(float2(wbase + int2(x, y)) - lowPos) / 1.5);
-			wsum += tent ? (1.0 - rel / edgeTol) * (tw.x * tw.y) : (1.0 - rel / edgeTol) / (1.0 + dot(off, off));
+			const float  spatial = tent ? (tw.x * tw.y) : 1.0 / (1.0 + dot(off, off));
+			wsum += (1.0 - rel / edgeTol) * spatial;
+			if (farTex) {
+				const bool tapSky = NoMatchFarLit.Load(int3(c, 0)) < 0.0;
+				if (tapSky == mySky && (mySky || rel <= farTol)) {
+					wsumFar += mySky ? spatial : (1.0 - rel / farTol) * spatial;
+				}
+			}
 		}
 	}
-	if (wsum > 1e-5) discard;
+	if (wsum > 1e-5 && (!farTex || wsumFar > 1e-5)) discard;
 	return float4(1.0, 1.0, 1.0, 1.0);
 }
 )";
@@ -2748,6 +3225,8 @@ float4 main(VSOut i) : SV_TARGET
 		}
 	}
 	if (sky ? !(hs.w >= 1.0e8) : !(abs(hs.w - expect) / max(expect, 1.0) <= TemporalP.y)) return c;
+	// Both current and matched history have zero fog: lo <= 0 <= hi leaves hx = 0, blend = 0, and output = c verbatim.
+	if (c.x == 0.0 && hs.x == 0.0) return c;
 	float hx = hs.x;
 	if (TemporalP.z > 0.5) {
 		float lo = c.x;
@@ -2788,12 +3267,16 @@ float4 main(VSOut i) : SV_TARGET
 #endif
 float4 main(VSOut i) : SV_TARGET
 {
-#if GROUNDFOG_SPLIT_PASS != 1
+#if GROUNDFOG_SPLIT_PASS == 0
 	if (FogP.w > 3.5 && FogP.w < 4.5) return ShadowDebugOut(int2(i.pos.xy));
 #endif
 #if GROUNDFOG_SPLIT_PASS == 1
 	const float4 m = CompositeM(int2(i.pos.xy), i.pos.xy);
+#if GROUNDFOG_FAR_HALF
+	if (gSplitNoMatch || gFarOwn > 0.5) {
+#else
 	if (gSplitNoMatch) {
+#endif
 		discard;
 		return float4(0.0, 0.0, 0.0, 0.0);   // discard alone may keep the lane running through CompositeOut (reviewer, Neon 2026-11-22)
 	}
@@ -2810,8 +3293,9 @@ float4 main(VSOut i) : SV_TARGET
 )"
 
 	inline constexpr const char* kCompositePS = GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
-	// CompositeSplit (2026-11-22): the light pass and the full pass (see GROUNDFOG_SPLIT_PASS)
+	// CompositeSplit (2026-11-22): the light pass (with and without FarFogHalfRes) and the full pass
 	inline constexpr const char* kCompositeSplitAPS = "\n#define GROUNDFOG_SPLIT_PASS 1\n" GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
+	inline constexpr const char* kCompositeSplitAFarPS = "\n#define GROUNDFOG_SPLIT_PASS 1\n#define GROUNDFOG_FAR_HALF 1\n" GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
 	inline constexpr const char* kCompositeSplitBPS = "\n#define GROUNDFOG_SPLIT_PASS 2\n" GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE GROUNDFOG_COMPOSITE_MAIN;
 
 	// Probe (ini Probe=1): one thread group of kProbeCols x kProbeRows threads, one screen point each. Phase 0 runs
@@ -2881,7 +3365,7 @@ void main(uint3 t : SV_GroupThreadID)
 	// kSunTaps taps (denser near the texel) up to the highest fog top (SunColsCB Top.x, the march box's top) or Top.y units, whichever comes
 	// first. Both layers of every texel the ray passes count, at their own ground. A sun under Sun.w (sin of the
 	// elevation) is taken as at Sun.w. The density matches LayerTau's (per world unit FogP.x x W x k x profile / H);
-	// ProfileDensity and OneMinusExp are copies of the march's (keep them identical). Output R16G16B16A16F, read by
+	// ProfileDensity and OneMinusExp are the march's (GROUNDFOG_PROFILE_CORE; Origin.w = BodyProfile). Output R16G16B16A16F, read by
 	// SunTauField. Bound at b1 (kCommon, which the compile prepends, declares RayCB at b0). Cost: texels x 4 x kSunTaps x 2
 	// loads; at half the column grid's resolution (Origin.z = 2: SunShadow cost +0.17-0.21 ms in game at full resolution, gate
 	// +0.15; 2026-11-17) 192^2 output texels, about 3.5 M.
@@ -2890,40 +3374,29 @@ void main(uint3 t : SV_GroupThreadID)
 		float grid[4];   // x = texels per side, y = texel size (world units), z = profile steepness a (low layer), w = opacity per metre
 		float sun[4];    // xyz = unit direction toward the sun, w = lowest sun slant
 		float top[4];    // x = highest fog top (world z), y = longest path (units), z = 1: undo the field's round fade (while the far layer carries the rest)
-		float origin[4]; // x, y = the grid's origin (world), as the march's Field.xy (unused by the kernel); z = column texels per output texel (0 = 1)
+		float origin[4]; // x, y = the grid's origin (world), as the march's Field.xy (unused by the kernel); z = column texels per output texel (0 = 1),
+		                 // w = BodyProfile (the low layer's profile shape, RayCB body[0])
 	};
 	static_assert(sizeof(SunColsCB) == 64);
 
-	inline constexpr const char* kSunColsCS = R"(
+	inline constexpr const char* kSunColsCS = GROUNDFOG_PROFILE_CORE R"(
 cbuffer SunColsCB : register(b1)   // b1: the plugin prepends kCommon, whose RayCB holds b0
 {
 	float4 Grid;   // x = texels per side, y = texel size, z = steepness a, w = opacity per metre
 	float4 Sun;    // xyz toward the sun, w = lowest slant
 	float4 Top;    // x = highest fog top (world z), y = longest path, z = 1 undo the round fade
-	float4 Origin;   // z = column texels per output texel (0 = 1)
+	float4 Origin;   // z = column texels per output texel (0 = 1), w = BodyProfile (the low layer's ProfileDensity shape)
 };
 Texture2D<float4>   Columns   : register(t0);   // H, W, ground z x known, known
 Texture2D<float2>   UpperCols : register(t1);   // the tall layer: H x known, W x known; unbound = none
 RWTexture2D<float4> OutSun    : register(u0);
 static const float kUpperSteepness = 1.0;   // RaymarchShaders' kUpperSteepness
-static const float kMinSteepness = 1e-3;    // RaymarchShaders' kMinSteepness
 static const int   kSunTaps = 12;
 static const int   kSunNearTaps = 8;        // of kSunTaps: over the near part of the path, the rest evenly over the far part
                                             // (8 taps with 2 far missed a quarter of the depth over rising ground; 2026-11-17)
 static const float kSunRise = 3.0;          // the near part: until the path has risen this many times the texel's top (plus kSunRiseAdd units)
 static const float kSunRiseAdd = 32.0;
 
-float OneMinusExp(float x)
-{
-	return x < 1e-2 ? x * (1.0 - x * (0.5 - x / 6.0)) : 1.0 - exp(-x);
-}
-
-float ProfileDensity(float h, float H, float a)
-{
-	a = max(a, kMinSteepness);
-	const float x = max(h / H, 0.0);
-	return x < 1.0 ? a * exp(-a * x) / OneMinusExp(a) : 0.0;
-}
 
 // Optical depth per world unit at world height z over texel q (0 off the grid, where the column is unknown and under
 // its ground: LayerTau has no fog there either; reviewer 2026-11-17). With Top.z = 1 the field's round fade (CSColumn:
@@ -2943,10 +3416,11 @@ float SunDensityAt(int2 q, float z)
 		if (!(fade > 0.0)) return 0.0;
 	}
 	float d = 0.0;
-	if (col.x >= 1.0 && col.y > 0.0) d += col.y * col.w * ProfileDensity(h, col.x, Grid.z) / col.x;
+	if (col.x >= 1.0 && col.y > 0.0) d += col.y * col.w * ProfileDensity(h, col.x, Grid.z, Origin.w) / col.x;
+
 	const float2 up = UpperCols.Load(int3(q, 0));
 	const float  upH = up.x / col.w;
-	if (upH >= 1.0 && up.y > 0.0) d += up.y * ProfileDensity(h, upH, kUpperSteepness) / upH;
+	if (upH >= 1.0 && up.y > 0.0) d += up.y * ProfileDensity(h, upH, kUpperSteepness, 0.0) / upH;
 	return Grid.w * d / max(fade, 0.1);
 }
 
@@ -3032,4 +3506,6 @@ void main(uint3 id : SV_DispatchThreadID)
 	inline constexpr const char* kCompositeCore = GROUNDFOG_MARCH_CORE GROUNDFOG_COMPOSITE_CORE;
 #undef GROUNDFOG_COMPOSITE_CORE
 #undef GROUNDFOG_MARCH_CORE
+#undef GROUNDFOG_PROFILE_CORE
+
 }

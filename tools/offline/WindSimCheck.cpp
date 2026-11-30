@@ -1295,7 +1295,7 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 {
 	const float4 p = TauCases[id.x * 2];       // ha, hb, h, H
 	const float4 q = TauCases[id.x * 2 + 1];   // W, a, step length, dz
-	TauOut[id.x] = float4(LayerTau(p.x, p.y, p.z, p.w, q.x, 1.0, q.y, q.z, q.w), 0.0, 0.0, 0.0);
+	TauOut[id.x] = float4(LayerTau(p.x, p.y, p.z, p.w, q.x, 1.0, q.y, q.z, q.w, 0.0), 0.0, 0.0, 0.0);
 }
 )";
 		const UINT         count = static_cast<UINT>(a_h.size());
@@ -2869,6 +2869,148 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 				"W ratio flat " + std::to_string(rFlat) + ", slope 0.40 " + std::to_string(rMod) + ", slope 1.00 " + std::to_string(rSteep));
 		}
 	}
+
+	// StepMulti (one ComputeGuard + one CSWall for multiple substeps, plus hoisted CSPressure loop bindings) must match
+	// repeated Step calls bit for bit on a cliff height field with gusts and a blast, and leave state untouched on count 0.
+	void TestStepMultiMatchesStep(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim, ID3D11ShaderResourceView* a_cliff)
+	{
+		WindShaders::SimCB cbs[2]{ BaseCB(), BaseCB() };
+		const WindRules::Blast blast{ kRes * kCell * 0.5f, kRes * kCell * 0.5f, 1.0f, 0.0f, 120.0f, true, false };
+		for (int i = 0; i < 2; ++i) {
+			cbs[i].wind[0] = 60.0f;
+			cbs[i].wind[1] = -25.0f;
+			cbs[i].gust[0] = 40.0f;
+			cbs[i].time[1] = 1.0f + 0.03f * static_cast<float>(i + 1);
+			cbs[i].time[2] = 60.0f * cbs[i].time[1];
+			cbs[i].time[3] = -25.0f * cbs[i].time[1];
+			cbs[i].counts[1] = 1.0f;
+			WindRules::SetBlast(cbs[i], 0, blast, 1.0f, Settings::blastDepth, Settings::blastPush, Settings::fireEvaporate);
+		}
+		a_sim.Reset(a_ctx);
+		a_sim.Step(a_ctx, cbs[0], a_cliff, 10);
+		a_sim.Step(a_ctx, cbs[1], a_cliff, 10);
+		const auto refRho = Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0);
+		const auto refVx = Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 0);
+		const auto refVy = Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 1);
+
+		a_sim.Reset(a_ctx);
+		a_sim.StepMulti(a_ctx, cbs, 2, a_cliff, 10);
+		const auto gotRho = Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0);
+		const auto gotVx = Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 0);
+		const auto gotVy = Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 1);
+
+		// Boundary: count 0 and null pointer leave the state untouched
+		a_sim.StepMulti(a_ctx, cbs, 0, a_cliff, 10);
+		a_sim.StepMulti(a_ctx, nullptr, 2, a_cliff, 10);
+		const auto afterNoop = Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0);
+
+		auto allFinite = [](const std::vector<float>& a_v) {
+			return !a_v.empty() && std::all_of(a_v.begin(), a_v.end(), [](float x) { return std::isfinite(x); });
+		};
+		const bool finiteOk = allFinite(refRho) && allFinite(gotRho) && allFinite(refVx) && allFinite(gotVx) && allFinite(refVy) && allFinite(gotVy) && allFinite(afterNoop);
+		const float minRho = finiteOk ? *std::min_element(gotRho.begin(), gotRho.end()) : 1.0f;
+		const bool sameRho = finiteOk && refRho.size() == gotRho.size() && std::memcmp(refRho.data(), gotRho.data(), refRho.size() * sizeof(float)) == 0;
+		const bool sameVx = finiteOk && refVx.size() == gotVx.size() && std::memcmp(refVx.data(), gotVx.data(), refVx.size() * sizeof(float)) == 0;
+		const bool sameVy = finiteOk && refVy.size() == gotVy.size() && std::memcmp(refVy.data(), gotVy.data(), refVy.size() * sizeof(float)) == 0;
+		const bool sameNoop = finiteOk && gotRho.size() == afterNoop.size() && std::memcmp(gotRho.data(), afterNoop.data(), gotRho.size() * sizeof(float)) == 0;
+		Check(finiteOk && minRho < 0.9f && sameRho && sameVx && sameVy && sameNoop,
+			"StepMulti matches repeated Step bit for bit (2 substeps on cliff + blast + noop boundary)",
+			"finite " + std::string(finiteOk ? "ok" : "bad") + ", minRho " + std::to_string(minRho) + ", rho " + (sameRho ? "exact" : "diff") +
+				", vx " + (sameVx ? "exact" : "diff") + ", vy " + (sameVy ? "exact" : "diff") + ", noop " + (sameNoop ? "exact" : "diff"));
+	}
+
+	// LandCache in BuildColumns: cached column matches uncached (heightRev=0) bit for bit, hits on unchanged heightRev,
+	// and invalidates on heightRev bump (same SRV updated via UpdateSubresource) and Reset.
+	void TestLandCacheMatchesUncachedAndInvalidates(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim)
+	{
+		std::vector<float> h1(kRes * kRes);
+		for (int y = 0; y < kRes; ++y) {
+			for (int x = 0; x < kRes; ++x) {
+				const float dx = static_cast<float>(x - kRes / 2);
+				const float dy = static_cast<float>(y - kRes / 2);
+				// Basin + steep cliff to exercise both LocalHollow and LocalSlopeFade, plus an unknown corner
+				float z = 0.25f * (dx * dx + dy * dy);
+				if (x > kRes * 2 / 3) z += 600.0f;
+				if (x < 3 && y < 3) z = -2.0e30f;
+				h1[static_cast<std::size_t>(y * kRes + x)] = z;
+			}
+		}
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = td.Height = static_cast<UINT>(kRes);
+		td.MipLevels = td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_R32_FLOAT;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA init{ h1.data(), static_cast<UINT>(kRes * sizeof(float)), 0 };
+		ID3D11Texture2D*          hTex = nullptr;
+		ID3D11ShaderResourceView* hSrv = nullptr;
+		if (FAILED(a_dev->CreateTexture2D(&td, &init, &hTex)) || FAILED(a_dev->CreateShaderResourceView(hTex, nullptr, &hSrv))) {
+			SafeRelease(hSrv);
+			SafeRelease(hTex);
+			Check(false, "LandCache test height texture", "create failed");
+			return;
+		}
+		WindShaders::SimCB cb = BaseCB();
+		// Align the height grid to the full kRes x kRes texture so basin, cliff, and unknown cells are all sampled
+		cb.heightGrid[0] = cb.grid[0];
+		cb.heightGrid[1] = cb.grid[1];
+		cb.heightGrid[2] = cb.grid[2];
+		cb.heightGrid[3] = 1.0f;
+		cb.shift[3] = static_cast<float>(kRes);
+		cb.counts[2] = 1.2f;   // wallSlope
+		a_sim.Reset(a_ctx);
+		a_sim.Step(a_ctx, cb, hSrv, 4);
+		const std::array<float, 4> cp{ 250.0f, 300.0f, 0.45f, 1.0f };   // hollowGain=0.45, slopeAttenuation=1.0
+		const std::array<float, 4> pp{ 1.0f, 0.0f, 1.0f, 0.0f };
+		const std::array<float, 4> sp{ 0.0f, 0.0f, 0.0f, 0.0f };
+		const std::array<float, 4> pg{ 0.0f, 0.0f, 0.0f, 0.0f };
+		const std::array<float, 4> lk{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+		// 1) Uncached reference (heightRev = 0): read all 4 column channels (H, W, Z, known)
+		a_sim.BuildColumns(a_ctx, hSrv, 300.0f, 1.0f, 0.0f, 0.0f, nullptr, pp, sp, pg, lk, nullptr, pg, cp, 0);
+		std::array<std::vector<float>, 4> refCh{};
+		for (int ch = 0; ch < 4; ++ch) refCh[static_cast<std::size_t>(ch)] = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, ch);
+
+		// 2) Cached miss (heightRev = 1) then hit (heightRev = 1)
+		const auto hits0 = a_sim.LandCacheHits();
+		const auto miss0 = a_sim.LandCacheMisses();
+		a_sim.BuildColumns(a_ctx, hSrv, 300.0f, 1.0f, 0.0f, 0.0f, nullptr, pp, sp, pg, lk, nullptr, pg, cp, 1);
+		const auto miss1 = a_sim.LandCacheMisses();
+		a_sim.BuildColumns(a_ctx, hSrv, 300.0f, 1.0f, 0.0f, 0.0f, nullptr, pp, sp, pg, lk, nullptr, pg, cp, 1);
+		const auto hits1 = a_sim.LandCacheHits();
+		bool exactHit = true;
+		for (int ch = 0; ch < 4; ++ch) {
+			const auto hitCh = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, ch);
+			const auto& r = refCh[static_cast<std::size_t>(ch)];
+			if (r.empty() || r.size() != hitCh.size() || std::memcmp(r.data(), hitCh.data(), r.size() * sizeof(float)) != 0) exactHit = false;
+		}
+		// Unknown corner (0, 0) must restore ground = 0 and known = 0 (not sentinel -2e30)
+		const bool unknownRestored = !refCh[2].empty() && refCh[2][0] == 0.0f && refCh[3][0] == 0.0f;
+
+		// 3) Same SRV updated in place + heightRev = 2 -> must invalidate and reflect +100 ground shift
+		for (auto& v : h1) {
+			if (v > -1.0e29f) v += 100.0f;
+		}
+		a_ctx->UpdateSubresource(hTex, 0, nullptr, h1.data(), static_cast<UINT>(kRes * sizeof(float)), 0);
+		a_sim.BuildColumns(a_ctx, hSrv, 300.0f, 1.0f, 0.0f, 0.0f, nullptr, pp, sp, pg, lk, nullptr, pg, cp, 2);
+		const auto miss2 = a_sim.LandCacheMisses();
+		const auto newZ = Read32(a_dev, a_ctx, a_sim.ColumnTexture(), 4, 2);
+		const std::size_t mid = static_cast<std::size_t>((kRes / 2) * kRes + (kRes / 2));
+		const float dz = (!newZ.empty() && !refCh[2].empty()) ? (newZ[mid] - refCh[2][mid]) : 0.0f;
+
+		// 4) Reset must invalidate even when heightRev stays 2
+		a_sim.Reset(a_ctx);
+		a_sim.BuildColumns(a_ctx, hSrv, 300.0f, 1.0f, 0.0f, 0.0f, nullptr, pp, sp, pg, lk, nullptr, pg, cp, 2);
+		const auto miss3 = a_sim.LandCacheMisses();
+
+		const bool ok = exactHit && unknownRestored && (miss1 == miss0 + 1) && (hits1 == hits0 + 1) && (miss2 == miss1 + 1) && (miss3 == miss2 + 1) && std::abs(dz - 100.0f) < 1.0f;
+		Check(ok, "LandCache matches uncached BuildColumns (H/W/Z/known + unknown->0) and invalidates on heightRev / Reset",
+			"exact4 " + std::string(exactHit ? "yes" : "no") + ", unknown0 " + (unknownRestored ? "yes" : "no") +
+				", hits +" + std::to_string(hits1 - hits0) + ", misses +" + std::to_string(miss3 - miss0) + ", dz " + std::to_string(dz));
+		SafeRelease(hSrv);
+		SafeRelease(hTex);
+	}
 }
 
 int WaivedSamplingFailures() { return g_samplingFails; }   // for the last line of FogShaderCheck
@@ -2915,6 +3057,8 @@ int RunWindSimChecks()
 		TestWakePathSum(dev, ctx, sim, flat);
 		TestWakeFront(dev, ctx, sim, flat);
 		TestTerrainHuggingAndBanks(dev, ctx, sim, flat);
+		TestStepMultiMatchesStep(dev, ctx, sim, cliff);
+		TestLandCacheMatchesUncachedAndInvalidates(dev, ctx, sim);
 		SafeRelease(flat);
 		SafeRelease(cliff);
 		SafeRelease(flatTex);

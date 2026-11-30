@@ -67,7 +67,7 @@ Offline tools in `tools/offline` (none of them needs the game):
   columns; `RaymarchShaders.h` is the march and the composite; `PlacementRules.h`, `RegionRules.h`,
   `WorldspaceRules.h`, `WeatherRules.h` and `FogConditions.h` decide where and when fog forms; `Hooks.cpp` and
   `CallScan.cpp` find the draw points.
-- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 33 files) as shipped.
+- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 37 files) as shipped.
 - `extern/CommonLibSSE-NG` submodule (alandtse/CommonLibVR, v16.1.0).
 
 ## License
@@ -89,8 +89,10 @@ as well. Version 0.1.0 of the mod was built against the older MIT-licensed Commo
   (Light Limit Fix) and reads the sun's shadow maps, which GroundFog follows.
 - roxorvic (Victor), Ground Fog in his Community Shaders fork (skyrim-community-shaders, branch fluid-field/fog-v3,
   GPL-3.0): the formulas for the fog's sun shading, the light glow, the large fog banks and fires clearing the fog,
-  and since 0.4.0 the fog's shape in depth (billowing top, clumps, wisps, sky self-shading), the air pushed by
-  projectiles and the scene shadows on the fog. Used with permission.
+  since 0.4.0 the fog's shape in depth (billowing top, clumps, wisps, sky self-shading), the air pushed by
+  projectiles and the scene shadows on the fog, and since 0.4.2 optional flow noise (`FlowNoise`), billow shading
+  (`BillowShade`), alternate 3D noise (`NoiseType`), full-range top clumps (`TopClumps`), and soft-top profile option
+  (`BodyProfile = 1`). Used with permission.
 - NearMidnightNow, Dynamic Terrain Deformation (GPL-3.0): its heat-source detection (fire-spell hazards and held
   torches) is used for fire spells and torches clearing the fog, with permission; earlier a reference for projectile
   impact and terrain height lookups.

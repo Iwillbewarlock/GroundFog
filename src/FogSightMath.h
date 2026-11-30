@@ -26,6 +26,7 @@ namespace FogSight
 		int   res{ 0 };                           // texels a side
 		float sigma{ 0.0f };                      // FogP.x: opacity x the weather factor, per metre
 		float steepness{ 3.0f };                  // FogP.y: the low layer's profile
+		int   bodyProfile{ 2 };                   // Body.x: the low layer's profile shape (ProfileSpan; Settings::bodyProfile's default)
 		float upperSteepness{ 1.0f };             // the tall layer's
 		std::uint32_t      worldspace{ 0 };       // form id where it was copied
 		double             time{ 0.0 };           // seconds (steady clock) at the copy
@@ -35,16 +36,47 @@ namespace FogSight
 
 	inline float OneMinusExp(float x) { return x < 1e-2f ? x * (1.0f - x * (0.5f - x / 6.0f)) : 1.0f - std::exp(-x); }
 
-	inline float ProfileSpan(float ha, float hb, float H, float a)
+	// The shader's other two low-layer shapes (GROUNDFOG_PROFILE_CORE; BodyProfile 2 and 1).
+	inline constexpr float kFarMinSteepness = 0.05f;
+	inline float FarProfileNorm(float a) { return OneMinusExp(a) / a - std::exp(-a); }
+	inline float RoxProfileCum(float x)
 	{
+		x = std::clamp(x, 0.0f, 1.0f);
+		if (x < 0.2f) return x * (2.08855472f + x * x * (-1.46198830f + x * 0.730994152f));
+		const float t = (x - 0.2f) * 1.25f;
+		return 0.407184628f + t * (1.54920635f + t * (-0.449122807f + t * (-1.99832916f + t * (1.74770259f + t * (0.449122807f + t * (-1.04795322f + t * 0.342188805f))))));
+	}
+	inline float RoxProfileDensityX(float x)
+	{
+		if (x >= 1.0f) return 0.0f;
+		if (x < 0.2f) return 2.08855472f + x * x * (-4.38596491f + x * 2.92397661f);
+		const float t = (x - 0.2f) * 1.25f;   // held at 0 as the shader's (float dips to -8.3e-7 just under 1)
+		return std::max(1.93650794f + t * (-1.12280702f + t * (-7.49373434f + t * (8.73851295f + t * (2.80701754f + t * (-7.85964912f + t * 2.99415205f))))), 0.0f);
+	}
+
+	inline float ProfileSpan(float ha, float hb, float H, float a, int a_shape)
+	{
+		if (a_shape == 1) return std::fabs(RoxProfileCum(hb / H) - RoxProfileCum(ha / H));
+		if (a_shape == 2) {
+			a = std::max(a, kFarMinSteepness);
+			const float xa = std::clamp(ha / H, 0.0f, 1.0f), xb = std::clamp(hb / H, 0.0f, 1.0f);
+			const float lo = std::min(xa, xb), d = std::fabs(xb - xa);
+			return std::max(std::exp(-a * lo) * OneMinusExp(a * d) / a - std::exp(-a) * d, 0.0f) / FarProfileNorm(a);
+		}
 		a = std::max(a, kMinSteepness);
 		const float xa = std::clamp(ha / H, 0.0f, 1.0f);
 		const float xb = std::clamp(hb / H, 0.0f, 1.0f);
 		return std::exp(-a * std::min(xa, xb)) * OneMinusExp(a * std::fabs(xb - xa)) / OneMinusExp(a);
 	}
 
-	inline float ProfileDensity(float h, float H, float a)
+	inline float ProfileDensity(float h, float H, float a, int a_shape)
 	{
+		if (a_shape == 1) return RoxProfileDensityX(std::max(h / H, 0.0f));
+		if (a_shape == 2) {
+			a = std::max(a, kFarMinSteepness);
+			const float x = std::max(h / H, 0.0f);
+			return x < 1.0f ? (std::exp(-a * x) - std::exp(-a)) / FarProfileNorm(a) : 0.0f;
+		}
 		a = std::max(a, kMinSteepness);
 		const float x = std::max(h / H, 0.0f);
 		return x < 1.0f ? a * std::exp(-a * x) / OneMinusExp(a) : 0.0f;
@@ -52,14 +84,14 @@ namespace FogSight
 
 	// The shader's LayerTau: optical depth of one layer (height H, optical thickness W in metres of fog, profile a) over
 	// a step a_len long whose heights over the ground go from a_ha to a_hb (a_h at its middle), a_sigma per metre.
-	inline float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k, float a_a, float a_len, float a_dz, float a_sigma)
+	inline float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k, float a_a, float a_len, float a_dz, float a_sigma, int a_shape)
 	{
 		if (a_H < 1.0f || a_W <= 0.0f || std::max(a_ha, a_hb) <= 0.0f || std::min(a_ha, a_hb) >= a_H) return 0.0f;
 		if (std::fabs(a_dz) > 1e-3f * a_H) {
-			return a_sigma * a_W * a_k * ProfileSpan(a_ha, a_hb, a_H, a_a) * (a_len / std::fabs(a_dz));
+			return a_sigma * a_W * a_k * ProfileSpan(a_ha, a_hb, a_H, a_a, a_shape) * (a_len / std::fabs(a_dz));
 		}
 		if (a_h < 0.0f || a_h >= a_H) return 0.0f;
-		const float rho = a_W / (a_H / kUnitsPerMetre) * ProfileDensity(a_h, a_H, a_a);
+		const float rho = a_W / (a_H / kUnitsPerMetre) * ProfileDensity(a_h, a_H, a_a, a_shape);
 		return a_sigma * a_k * rho * (a_len / kUnitsPerMetre);
 	}
 
@@ -118,8 +150,9 @@ namespace FogSight
 			if (!Sample(a_s, a_s.up, 2, a_from[0] + d[0] * t, a_from[1] + d[1] * t, up)) continue;
 			const float ground = col[2] / col[3];
 			const float ha = a_from[2] + d[2] * (t0 + i * dt) - ground, hb = ha + dz, h = a_from[2] + d[2] * t - ground;
-			tau += LayerTau(ha, hb, h, col[0], col[1], col[3], a_s.steepness, stepLen, dz, a_s.sigma);
-			tau += LayerTau(ha, hb, h, up[0] / col[3], up[1], 1.0f, a_s.upperSteepness, stepLen, dz, a_s.sigma);
+			tau += LayerTau(ha, hb, h, col[0], col[1], col[3], a_s.steepness, stepLen, dz, a_s.sigma, a_s.bodyProfile);
+
+			tau += LayerTau(ha, hb, h, up[0] / col[3], up[1], 1.0f, a_s.upperSteepness, stepLen, dz, a_s.sigma, 0);   // the tall layer: the exponential
 		}
 		return std::isfinite(tau) ? tau : 0.0f;
 	}

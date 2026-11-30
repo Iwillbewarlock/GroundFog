@@ -26,6 +26,7 @@
 #include "RegionRules.h"
 #include "EditorID.h"
 #include "FogSight.h"
+#include "IndoorProbe.h"
 
 namespace FogRenderer
 {
@@ -78,6 +79,30 @@ namespace FogRenderer
 		ID3D11SamplerState*       g_wrapSampler{ nullptr };
 		ID3D11Texture3D*          g_noiseTex{ nullptr };
 		ID3D11ShaderResourceView* g_noiseSrv{ nullptr };
+		// [Render] NoiseType, FlowNoise, TopClumps (roxorvic fog-v3 port, 2026-11-27): per noise kind (0 = the value volume in
+		// g_noiseTex, 1 = Perlin-Worley) its statistics and correlation table (NoiseVolume::Stats, NoiseCorr t18) and, for
+		// kind 1, its volume. Built on a worker thread the first time a setting asks for them; render thread only.
+		struct NoiseKind
+		{
+			ID3D11Texture3D*          tex{ nullptr };   // kind 1 only (kind 0's is g_noiseTex)
+			ID3D11ShaderResourceView* srv{ nullptr };
+			ID3D11Texture2D*          corrTex{ nullptr };
+			ID3D11ShaderResourceView* corrSrv{ nullptr };
+			NoiseVolume::Stats        stats;
+			bool                      haveStats{ false };
+			bool                      failed{ false };
+			bool                      corrFailed{ false };
+			bool                      jobNeedVol{ false };
+			bool                      jobNeedStats{ false };
+			bool                      jobNeedCorr{ false };
+			std::future<std::pair<NoiseVolume::Volume, NoiseVolume::Stats>> job;
+			std::chrono::steady_clock::time_point started{};
+		};
+		NoiseKind g_noiseKinds[2];
+		// The noise kind bound this frame: NoiseType 1 once its volume is in, else the value volume.
+		int BoundNoiseKind() { return Settings::noiseType == 1 && g_noiseKinds[1].srv ? 1 : 0; }
+		ID3D11ShaderResourceView* BoundNoiseSrv() { return BoundNoiseKind() == 1 ? g_noiseKinds[1].srv : g_noiseSrv; }
+		ID3D11ShaderResourceView* BoundNoiseCorr() { return g_noiseKinds[BoundNoiseKind()].corrSrv; }
 		ID3D11VertexShader*       g_rayVs{ nullptr };
 		ID3D11PixelShader*        g_rayMarch{ nullptr };
 		ID3D11PixelShader*        g_rayComposite{ nullptr };
@@ -105,6 +130,7 @@ namespace FogRenderer
 		// depth-stencil target at the main target's size (its stencil marks the pixels the light pass drew) and the two
 		// stencil states. Made on first use; any failure leaves the one pass for the session (logged once).
 		ID3D11PixelShader*        g_splitPsA{ nullptr };
+		ID3D11PixelShader*        g_splitPsAFar{ nullptr };
 		ID3D11PixelShader*        g_splitPsB{ nullptr };
 		ID3D11DepthStencilState*  g_splitMark{ nullptr };   // stencil ALWAYS, REPLACE with 1
 		ID3D11DepthStencilState*  g_splitTest{ nullptr };   // stencil EQUAL 0, no writes
@@ -124,6 +150,23 @@ namespace FogRenderer
 		bool                      g_glowThisFrame{ false };   // the glow target holds this frame's glow (the composite and the probe read it)
 		bool                      g_glowOffLogged{ false };   // "the setting is on but the path is off" was logged
 		std::uint64_t             g_glowFrames{ 0 };          // frames the half-resolution glow pass ran (AutoBench skips its phase when 0)
+		// [Render] FarFogHalfRes (2026-11-30): far layer + far pools at march resolution (kFarFogPS, MRT: RT0 premul RGBA16F, RT1 lit R16F)
+		ID3D11PixelShader*        g_rayFar{ nullptr };
+		bool                      g_rayFarFailed{ false };
+		ID3D11Texture2D*          g_farTex{ nullptr };
+		ID3D11RenderTargetView*   g_farRtv{ nullptr };
+		ID3D11ShaderResourceView* g_farSrv{ nullptr };
+		ID3D11Texture2D*          g_farLitTex{ nullptr };
+		ID3D11RenderTargetView*   g_farLitRtv{ nullptr };
+		ID3D11ShaderResourceView* g_farLitSrv{ nullptr };
+		UINT                      g_farW{ 0 };
+		UINT                      g_farH{ 0 };
+		bool                      g_farThisFrame{ false };
+		bool                      g_farOffLogged{ false };
+		std::uint64_t             g_farFrames{ 0 };
+		std::uint64_t             g_heightTexRev{ 0 };        // bumped whenever g_heightTex is recreated or updated on the GPU
+		std::uint64_t             g_landCacheHitsBase{ 0 };
+		std::uint64_t             g_landCacheMissesBase{ 0 };
 		ID3D11Texture2D*          g_blurTex{ nullptr };
 		ID3D11RenderTargetView*   g_blurRtv{ nullptr };
 		ID3D11ShaderResourceView* g_blurSrv{ nullptr };
@@ -146,6 +189,11 @@ namespace FogRenderer
 		ID3D11ShaderResourceView*  g_sunSrv{ nullptr };
 		ID3D11UnorderedAccessView* g_sunUav{ nullptr };
 		UINT                       g_sunRes{ 0 };
+		bool                       g_sunValid{ false };
+		std::uint64_t              g_sunColRev{ 0 };
+		ID3D11ShaderResourceView*  g_sunColSrv{ nullptr };
+		ID3D11ShaderResourceView*  g_sunUpperSrv{ nullptr };
+		RaymarchShaders::SunColsCB g_sunLastCb{};
 		bool                       g_sunFailed{ false };   // the kernel did not compile: SunShadow stays off, logged once
 		bool                       g_sunDirOk{ false };    // FillGlow found this frame's sun direction
 		bool                       g_sunTexLogged{ false };
@@ -198,11 +246,11 @@ namespace FogRenderer
 		GpuTimer                  g_windTimer;   // wind + fog field step and the column build
 		GpuTimer                  g_benchTimer;      // AutoBench: the fog draw, reset at each phase
 		GpuTimer                  g_benchWindTimer;  // AutoBench: the wind step, reset at each phase
-		GpuTimer                  g_passTimer[5];    // AutoBench: the march, the temporal blend, the blur, the composite, the glow pass
+		GpuTimer                  g_passTimer[6];    // AutoBench: march, temporal, blur, composite, glow pass, far pass
 		constexpr std::uint32_t   kBenchNoTag = 0xFFFFFFFFu;
 		bool                      g_benchActive{ false };   // an AutoBench cycle runs or waits for its last results
 		std::uint32_t             g_benchTag{ kBenchNoTag };   // this frame's AutoBench tag: phase x 2 + (1 = the B frame)
-		std::vector<GpuTimer::Sample> g_benchSamples[7];   // fog draw, wind step, then the five passes
+		std::vector<GpuTimer::Sample> g_benchSamples[8];   // fog draw, wind step, then the six passes
 		std::chrono::steady_clock::time_point g_lastGpuLog{};
 		WindField::Stats                      g_windBase{};   // the [WIND] line's counts start here (kept current while the profiler is off)
 		// EnableProfiler=1: time this plugin holds the game's render thread (its driver calls included, the GPU's work not).
@@ -217,6 +265,12 @@ namespace FogRenderer
 		};
 		CpuStat g_cpuDraw;      // one Draw call that got as far as the terrain work
 		CpuStat g_cpuTerrain;   // the height queries inside it
+		CpuStat g_cpuPlace;     // UpdatePlacement
+		CpuStat g_cpuWind;      // WindField::Update (CPU + D3D dispatch overhead)
+		CpuStat g_cpuCols;      // WindField::BuildColumns
+		CpuStat g_cpuSight;     // FogSight::UpdateSnapshot
+		CpuStat g_cpuLights;    // FillLocalLights
+		CpuStat g_cpuRay;       // DrawRaymarchGuarded
 		struct CpuScope
 		{
 			CpuStat&                              stat;
@@ -437,6 +491,20 @@ namespace FogRenderer
 			SafeRelease(g_wrapSampler);
 			SafeRelease(g_noiseSrv);
 			SafeRelease(g_noiseTex);
+			for (auto& k : g_noiseKinds) {
+				if (k.job.valid()) k.job.wait();   // a worker still building: its result is dropped
+				k.job = {};
+				SafeRelease(k.srv);
+				SafeRelease(k.tex);
+				SafeRelease(k.corrSrv);
+				SafeRelease(k.corrTex);
+				k.haveStats = false;
+				k.failed = false;
+				k.corrFailed = false;
+				k.jobNeedVol = false;
+				k.jobNeedStats = false;
+				k.jobNeedCorr = false;
+			}
 			SafeRelease(g_rayVs);
 			SafeRelease(g_rayMarch);
 			SafeRelease(g_rayComposite);
@@ -453,6 +521,7 @@ namespace FogRenderer
 			for (auto*& q : g_noMatchQuery) SafeRelease(q);
 			g_noMatchFailed = false;
 			SafeRelease(g_splitPsA);
+			SafeRelease(g_splitPsAFar);
 			SafeRelease(g_splitPsB);
 			SafeRelease(g_splitMark);
 			SafeRelease(g_splitTest);
@@ -469,6 +538,17 @@ namespace FogRenderer
 			SafeRelease(g_glowTex);
 			g_glowW = g_glowH = 0;
 			g_glowThisFrame = false;
+			SafeRelease(g_rayFar);
+			g_rayFarFailed = false;
+			SafeRelease(g_farSrv);
+			SafeRelease(g_farRtv);
+			SafeRelease(g_farTex);
+			SafeRelease(g_farLitSrv);
+			SafeRelease(g_farLitRtv);
+			SafeRelease(g_farLitTex);
+			g_farW = g_farH = 0;
+			g_farThisFrame = false;
+			g_farOffLogged = false;
 			SafeRelease(g_blurSrv);
 			SafeRelease(g_blurRtv);
 			SafeRelease(g_blurTex);
@@ -521,6 +601,10 @@ namespace FogRenderer
 			SafeRelease(g_sunSrv);
 			SafeRelease(g_sunTex);
 			g_sunRes = 0;
+			g_sunValid = false;
+			g_sunColRev = 0;
+			g_sunColSrv = nullptr;
+			g_sunUpperSrv = nullptr;
 			g_sunFailed = false;
 			g_sunTexLogged = false;
 			g_timer.Release();
@@ -641,7 +725,7 @@ namespace FogRenderer
 			for (auto& t : g_passTimer) t.Create(a_device);
 			g_benchTimer.SetSink(&g_benchSamples[0]);
 			g_benchWindTimer.SetSink(&g_benchSamples[1]);
-			for (int i = 0; i < 5; ++i) g_passTimer[i].SetSink(&g_benchSamples[2 + i]);
+			for (int i = 0; i < 6; ++i) g_passTimer[i].SetSink(&g_benchSamples[2 + i]);
 			logger::info("fog pass resources ready");
 			return true;
 		}
@@ -707,6 +791,7 @@ namespace FogRenderer
 				return false;
 			}
 			g_heightSize = a_size;
+			++g_heightTexRev;
 			return true;
 		}
 
@@ -740,26 +825,46 @@ namespace FogRenderer
 		// ColorManagement.hlsli SRGBToWorking), each colour on its own before any mixing. 0 = the colours as given.
 		float ToWorking(float a_c)
 		{
+			if (!std::isfinite(a_c) || a_c <= 0.0f) {
+				return 0.0f;
+			}
 			const int space = Settings::colorSpace >= 0 ? Settings::colorSpace : WeatherFog::AutoColorSpace();
 			if (space != 1) {
 				return a_c;
 			}
-			const float u = std::fabs(a_c);
-			const float lin = u <= 0.04045f ? u / 12.92f : std::pow((u + 0.055f) / 1.055f, 2.4f);
-			return std::copysign(lin, a_c);
+			return a_c <= 0.04045f ? a_c / 12.92f : std::pow((a_c + 0.055f) / 1.055f, 2.4f);
+		}
+
+		RE::NiColor SanitizeColour(const RE::NiColor& a_c, bool* a_bad = nullptr)
+		{
+			auto clean = [&](float a_v) {
+				if (!std::isfinite(a_v) || a_v < 0.0f) {
+					if (a_bad) *a_bad = true;
+					return 0.0f;
+				}
+				return std::min(a_v, 64.0f);
+			};
+			return { clean(a_c.red), clean(a_c.green), clean(a_c.blue) };
 		}
 
 		RE::NiColor ToWorking(const RE::NiColor& a_c) { return { ToWorking(a_c.red), ToWorking(a_c.green), ToWorking(a_c.blue) }; }
 
 		void CopyColour(float (&a_out)[4], const RE::NiColor& a_c, float a_scale)
 		{
-			a_out[0] = a_c.red * a_scale;
-			a_out[1] = a_c.green * a_scale;
-			a_out[2] = a_c.blue * a_scale;
+			auto clean = [](float a_v) { return std::isfinite(a_v) && a_v > 0.0f ? a_v : 0.0f; };
+			a_out[0] = clean(a_c.red * a_scale);
+			a_out[1] = clean(a_c.green * a_scale);
+			a_out[2] = clean(a_c.blue * a_scale);
 			a_out[3] = 1.0f;
 		}
 
 		std::array<float, 2> g_lightLog{};   // sun elevation (degrees), sun weight in the fog colour: for the state line
+		std::array<float, 3> g_lightAmbLog{};   // raw ambient RGB for diagnostics
+		std::array<float, 3> g_lightSunLog{};   // raw sunlight RGB for diagnostics
+		std::array<float, 3> g_lightOutLog{};   // final fogColor RGB for diagnostics
+		float                g_lightGainLog{ 1.0f };
+		RE::FormID           g_lightClampLoggedWeather{ 0 };
+		bool                 g_lightBadLogged{ false };
 		std::array<float, 3> g_sunShadowLog{};   // SunShadow in effect this frame: strength, blend, 1 if SunCols was built (state line)
 
 		// Sun elevation in degrees (0 when unknown) and how much of a day it is (0 at night, 1 by day). The sun's light
@@ -804,30 +909,60 @@ namespace FogRenderer
 			// by its share of the light at this sun height where it reaches the layer. Brightness is kept as it was
 			// tuned in game: the luminance of ambient x 0.65 + sunlight x 0.35 (light adds linearly, so the colours
 			// are converted to the working space first).
-			const auto  ambient = ToWorking(sky->skyColor[Color::kAmbient]);
-			const auto  sun = ToWorking(sky->skyColor[Color::kSunlight]);
+			bool        badAmb = false;
+			bool        badSun = false;
+			const auto& rawAmb = sky->skyColor[Color::kAmbient];
+			const auto& rawSun = sky->skyColor[Color::kSunlight];
+			const auto  ambient = ToWorking(SanitizeColour(rawAmb, &badAmb));
+			const auto  sun = ToWorking(SanitizeColour(rawSun, &badSun));
+			const bool  badColour = badAmb || badSun;
 			constexpr float kBrightSun = 0.35f;
 			const FogLight::Rgb skyRgb{ ambient.red, ambient.green, ambient.blue };
 			const FogLight::Rgb sunRgb{ sun.red, sun.green, sun.blue };
 			const float luminance = FogLight::Luminance(skyRgb) * (1.0f - kBrightSun) + FogLight::Luminance(sunRgb) * kBrightSun;
+			// Pass a negative marker to FogLight::Colour when a raw channel was negative/non-finite so its chroma falls back to neutral grey.
+			const FogLight::Rgb skyIn = badAmb ? FogLight::Rgb{ -1.0f, 0.0f, 0.0f } : skyRgb;
+			const FogLight::Rgb sunIn = badSun ? FogLight::Rgb{ -1.0f, 0.0f, 0.0f } : sunRgb;
 			float       elevation = 0.0f;
 			float       day = 0.0f;
 			SunHeight(elevation, day);
 			const float weight = FogLight::SunWeight(elevation, day, Settings::sunMix);
-			const auto  rgb = FogLight::Colour(skyRgb, sunRgb, weight, luminance);
+			const int   space = Settings::colorSpace >= 0 ? Settings::colorSpace : WeatherFog::AutoColorSpace();
+			const float maxGain = space == 1 ? FogLight::kMaxChromaGainLinear : FogLight::kMaxChromaGain;
+			float       gainMain = 1.0f;
+			float       gainShade = 1.0f;
+			const auto  rgb = FogLight::Colour(skyIn, sunIn, weight, luminance, &gainMain, maxGain);
 			g_lightLog = { elevation, weight };
+			g_lightAmbLog = { rawAmb.red, rawAmb.green, rawAmb.blue };
+			g_lightSunLog = { rawSun.red, rawSun.green, rawSun.blue };
 			CopyColour(a_cb.fogColor, RE::NiColor{ rgb[0], rgb[1], rgb[2] }, Settings::brightness);
+			g_lightOutLog = { a_cb.fogColor[0], a_cb.fogColor[1], a_cb.fogColor[2] };
 			// SunShadow's shaded colour: the sky's hue, darker by the sun's share (ShadeBrightness at its full share)
-			const auto shade = FogLight::Colour(skyRgb, sunRgb, 0.0f, luminance * (1.0f - weight * (1.0f - Settings::shadeBrightness)));
+			const auto shade = FogLight::Colour(skyIn, sunIn, 0.0f, luminance * (1.0f - weight * (1.0f - Settings::shadeBrightness)), &gainShade, maxGain);
 			CopyColour(a_cb.fogShade, RE::NiColor{ shade[0], shade[1], shade[2] }, Settings::brightness);
 			a_cb.fogShade[3] = FogLight::SunReach(elevation) * std::clamp(day, 0.0f, 1.0f);
-			CopyColour(a_cb.distFogColorNear, ToWorking(sky->skyColor[Color::kFogNear]), 1.0f);
-			CopyColour(a_cb.distFogColorFar, ToWorking(sky->skyColor[Color::kFogFar]), 1.0f);
+			g_lightGainLog = std::max(gainMain, gainShade);
+			const RE::FormID wid = sky->currentWeather ? sky->currentWeather->GetFormID() : 0;
+			if (badColour && !g_lightBadLogged) {
+				g_lightBadLogged = true;
+				logger::warn("[Render] fog light sanitized bad weather colour (weather {:08X}, ColorSpace {}): raw ambient ({:.3f},{:.3f},{:.3f}), raw sun ({:.3f},{:.3f},{:.3f}) -> fog ({:.3f},{:.3f},{:.3f})",
+					wid, space, rawAmb.red, rawAmb.green, rawAmb.blue, rawSun.red, rawSun.green, rawSun.blue,
+					a_cb.fogColor[0], a_cb.fogColor[1], a_cb.fogColor[2]);
+			} else if (g_lightGainLog > maxGain * 1.5f && wid != g_lightClampLoggedWeather) {
+				g_lightClampLoggedWeather = wid;
+				logger::info("[Render] fog light chroma clamped (weather {:08X}, ColorSpace {}, gain {:.1f} > {:.1f}): raw ambient ({:.3f},{:.3f},{:.3f}), raw sun ({:.3f},{:.3f},{:.3f}) -> fog ({:.3f},{:.3f},{:.3f})",
+					wid, space, g_lightGainLog, maxGain, rawAmb.red, rawAmb.green, rawAmb.blue, rawSun.red, rawSun.green, rawSun.blue,
+					a_cb.fogColor[0], a_cb.fogColor[1], a_cb.fogColor[2]);
+			}
+			CopyColour(a_cb.distFogColorNear, ToWorking(SanitizeColour(sky->skyColor[Color::kFogNear])), 1.0f);
+			CopyColour(a_cb.distFogColorFar, ToWorking(SanitizeColour(sky->skyColor[Color::kFogFar])), 1.0f);
 			// GameFogScale stretches the weathers' fog distances; undo what was applied to the current weather so our
 			// colour ramp keeps the record's own (weathers another mod changed are not scaled, GameFog::ScaleFor = 1).
 			const float scale = std::max(GameFog::ScaleFor(sky->currentWeather), 0.01f);
-			a_cb.distFog[0] = sky->fogNear / scale;
-			a_cb.distFog[1] = std::max(sky->fogFar, sky->fogNear + 1.0f) / scale;
+			const float rawNear = std::isfinite(sky->fogNear) ? sky->fogNear : 0.0f;
+			const float rawFar = std::isfinite(sky->fogFar) ? sky->fogFar : rawNear + 1.0f;
+			a_cb.distFog[0] = rawNear / scale;
+			a_cb.distFog[1] = std::max(rawFar, rawNear + 1.0f) / scale;
 			a_cb.distFog[2] = Settings::fogPower;
 			a_cb.distFog[3] = Settings::fogMax;
 		}
@@ -891,10 +1026,14 @@ namespace FogRenderer
 			}
 			if (!g_splitPsA) {
 				ID3DBlob*  a = Compile(RaymarchShaders::kCompositeSplitAPS, "ps_5_0");
+				ID3DBlob*  af = Compile(RaymarchShaders::kCompositeSplitAFarPS, "ps_5_0");
 				ID3DBlob*  b = Compile(RaymarchShaders::kCompositeSplitBPS, "ps_5_0");
-				const bool ok = a && b && SUCCEEDED(a_device->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &g_splitPsA)) &&
+				const bool ok = a && af && b &&
+				                SUCCEEDED(a_device->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &g_splitPsA)) &&
+				                SUCCEEDED(a_device->CreatePixelShader(af->GetBufferPointer(), af->GetBufferSize(), nullptr, &g_splitPsAFar)) &&
 				                SUCCEEDED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_splitPsB));
 				SafeRelease(a);
+				SafeRelease(af);
 				SafeRelease(b);
 				D3D11_DEPTH_STENCIL_DESC d{};
 				d.DepthEnable = FALSE;
@@ -910,6 +1049,7 @@ namespace FogRenderer
 				t.BackFace = t.FrontFace;
 				if (!ok || FAILED(a_device->CreateDepthStencilState(&d, &g_splitMark)) || FAILED(a_device->CreateDepthStencilState(&t, &g_splitTest))) {
 					SafeRelease(g_splitPsA);
+					SafeRelease(g_splitPsAFar);
 					SafeRelease(g_splitPsB);
 					SafeRelease(g_splitMark);
 					SafeRelease(g_splitTest);
@@ -978,6 +1118,59 @@ namespace FogRenderer
 			}
 			g_glowW = a_w;
 			g_glowH = a_h;
+			return true;
+		}
+
+		bool EnsureFarFog(ID3D11Device* a_device, UINT a_w, UINT a_h)
+		{
+			if (g_rayFarFailed) {
+				return false;
+			}
+			if (!g_rayFar) {
+				ID3DBlob* b = Compile(RaymarchShaders::kFarFogPS, "ps_5_0");
+				if (!b || FAILED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_rayFar))) {
+					SafeRelease(g_rayFar);
+					g_rayFarFailed = true;
+					logger::warn("the half-resolution far-fog shader is not available; far fog stays at full resolution");
+				}
+				SafeRelease(b);
+				if (!g_rayFar) {
+					return false;
+				}
+			}
+			if (g_farTex && g_farLitTex && g_farW == a_w && g_farH == a_h) {
+				return true;
+			}
+			SafeRelease(g_farSrv);
+			SafeRelease(g_farRtv);
+			SafeRelease(g_farTex);
+			SafeRelease(g_farLitSrv);
+			SafeRelease(g_farLitRtv);
+			SafeRelease(g_farLitTex);
+			g_farW = g_farH = 0;
+			D3D11_TEXTURE2D_DESC desc{};
+			desc.Width = a_w;
+			desc.Height = a_h;
+			desc.MipLevels = desc.ArraySize = 1;
+			desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			desc.SampleDesc.Count = 1;
+			desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+			D3D11_TEXTURE2D_DESC litDesc = desc;
+			litDesc.Format = DXGI_FORMAT_R16_FLOAT;
+			if (FAILED(a_device->CreateTexture2D(&desc, nullptr, &g_farTex)) || FAILED(a_device->CreateRenderTargetView(g_farTex, nullptr, &g_farRtv)) ||
+				FAILED(a_device->CreateShaderResourceView(g_farTex, nullptr, &g_farSrv)) || FAILED(a_device->CreateTexture2D(&litDesc, nullptr, &g_farLitTex)) ||
+				FAILED(a_device->CreateRenderTargetView(g_farLitTex, nullptr, &g_farLitRtv)) ||
+				FAILED(a_device->CreateShaderResourceView(g_farLitTex, nullptr, &g_farLitSrv))) {
+				SafeRelease(g_farSrv);
+				SafeRelease(g_farRtv);
+				SafeRelease(g_farTex);
+				SafeRelease(g_farLitSrv);
+				SafeRelease(g_farLitRtv);
+				SafeRelease(g_farLitTex);
+				return false;
+			}
+			g_farW = a_w;
+			g_farH = a_h;
 			return true;
 		}
 
@@ -1346,7 +1539,7 @@ namespace FogRenderer
 			ID3D11SamplerState*       savedSamp[2]{};
 			a_ctx->CSGetShaderResources(12, 5, savedExtra);
 			a_ctx->CSGetSamplers(1, 2, savedSamp);
-			ID3D11ShaderResourceView* extraIn[5]{ g_sunSrv, g_shadowSrv, g_noiseSrv, WindField::VelSrv(), WindField::FogSrv() };
+			ID3D11ShaderResourceView* extraIn[5]{ g_sunSrv, g_shadowSrv, BoundNoiseSrv(), WindField::VelSrv(), WindField::FogSrv() };
 			ID3D11SamplerState*       sampIn[2]{ g_shadowCmp, g_wrapSampler };
 			a_ctx->CSSetShaderResources(12, 5, extraIn);
 			a_ctx->CSSetSamplers(1, 2, sampIn);
@@ -1354,7 +1547,20 @@ namespace FogRenderer
 			a_ctx->CSGetShaderResources(17, 1, &savedGlow);
 			ID3D11ShaderResourceView* glowIn = g_glowThisFrame ? g_glowSrv : nullptr;
 			a_ctx->CSSetShaderResources(17, 1, &glowIn);
+			ID3D11ShaderResourceView* savedCorr = nullptr;   // t18: NoiseCorr (FlowNoise), so the probe's fog is the screen's
+			a_ctx->CSGetShaderResources(18, 1, &savedCorr);
+			ID3D11ShaderResourceView* corrIn = BoundNoiseCorr();
+			a_ctx->CSSetShaderResources(18, 1, &corrIn);
+			ID3D11ShaderResourceView* savedFar[2]{};   // t19..t20: FarTex / FarLitTex (FarFogHalfRes), so probe b+5 matches the screen
+			a_ctx->CSGetShaderResources(19, 2, savedFar);
+			ID3D11ShaderResourceView* farIn[2]{ g_farThisFrame ? g_farSrv : nullptr, g_farThisFrame ? g_farLitSrv : nullptr };
+			a_ctx->CSSetShaderResources(19, 2, farIn);
 			a_ctx->Dispatch(1, 1, 1);
+			a_ctx->CSSetShaderResources(19, 2, savedFar);
+			SafeRelease(savedFar[0]);
+			SafeRelease(savedFar[1]);
+			a_ctx->CSSetShaderResources(18, 1, &savedCorr);
+			SafeRelease(savedCorr);
 			a_ctx->CSSetShaderResources(17, 1, &savedGlow);
 			SafeRelease(savedGlow);
 			a_ctx->CSSetShaderResources(12, 5, savedExtra);
@@ -2087,8 +2293,10 @@ namespace FogRenderer
 				g_condSky.hour, g_condSky.month, g_condSky.windSpeed, g_condSky.pleasant ? " clear" : g_condSky.snow ? " snow" : g_condSky.rainy ? " rain" : g_condSky.cloudy ? " cloudy" : "",
 				g_cond.time, g_cond.wind, g_cond.global, g_cond.air, g_cond.cold, g_condSky.survivalCold >= 0.0f ? std::format(" (survival {:.2f})", g_condSky.survivalCold) : std::string(),
 				g_placeCounts[0], g_placeCounts[1], g_placeCounts[2], g_placeCounts[3], g_placeCounts[4], g_placeCounts[5], g_placeCounts[6], g_placeMean) +
-			       std::format(" | toward sun ({:.2f}, {:.2f}, {:.2f}) glow {:.2f} | sun {:.1f} deg, weight in the fog colour {:.2f}", g_glowLog[0],
-					   g_glowLog[1], g_glowLog[2], g_glowLog[3], g_lightLog[0], g_lightLog[1]) +
+			       std::format(" | toward sun ({:.2f}, {:.2f}, {:.2f}) glow {:.2f} | sun {:.1f} deg, weight {:.2f}, gain {:.1f}, raw amb ({:.2f},{:.2f},{:.2f}) sun ({:.2f},{:.2f},{:.2f}) -> fog ({:.2f},{:.2f},{:.2f})",
+					   g_glowLog[0], g_glowLog[1], g_glowLog[2], g_glowLog[3], g_lightLog[0], g_lightLog[1], g_lightGainLog,
+					   g_lightAmbLog[0], g_lightAmbLog[1], g_lightAmbLog[2], g_lightSunLog[0], g_lightSunLog[1], g_lightSunLog[2],
+					   g_lightOutLog[0], g_lightOutLog[1], g_lightOutLog[2]) +
 			       std::format(" | SunShadow in effect {:.2f} blend {:.2f} sun depths {}", g_sunShadowLog[0], g_sunShadowLog[1], g_sunShadowLog[2] > 0.5f ? "built" : "none");
 		}
 
@@ -2220,7 +2428,11 @@ namespace FogRenderer
 		// a_daylight: how far the sun reaches the layer x day (0 - 1, FrameParams fogShade.w)
 		void FillLocalLights(RaymarchShaders::RayCB& a_rc, float a_daylight)
 		{
+			CpuScope cpuLights{ g_cpuLights, Settings::profiler, true };
 			a_rc.lightInfo[0] = 0.0f;
+			if (!(Settings::localLightStrength > 0.0f)) {
+				return;
+			}
 			const int want = std::clamp(Settings::localLights, 0, RaymarchShaders::kMaxLocalLights);
 			auto*     ssn = want > 0 ? RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0] : nullptr;
 			if (!ssn) {
@@ -2299,10 +2511,12 @@ namespace FogRenderer
 				const auto& d = ni->GetLightRuntimeData();
 				const float fade = d.fade * a_bs->lodDimmer;
 				const float radius = d.radius.x;
-				if (!(fade > 1e-4f) || !(radius > 1.0f) || !std::isfinite(radius)) return;
-				const auto  w = ToWorking(d.diffuse);
-				if (!((w.red + w.green + w.blue) * fade > 1e-4f)) return;
+				if (!std::isfinite(fade) || !(fade > 1e-4f) || !(radius > 1.0f) || !std::isfinite(radius)) return;
+				const auto  w = ToWorking(SanitizeColour(d.diffuse));
+				const float rOut = w.red * fade, gOut = w.green * fade, bOut = w.blue * fade;
+				if (!std::isfinite(rOut) || !std::isfinite(gOut) || !std::isfinite(bOut) || !(rOut + gOut + bOut > 1e-4f)) return;
 				const auto& t = ni->world.translate;
+				if (!std::isfinite(t.x) || !std::isfinite(t.y) || !std::isfinite(t.z)) return;
 				// The shader weighs each light by the fog where its light meets the ray (RaymarchShaders LocalGlowFog,
 				// 2026-11-20); here only lights whose glow cannot reach the field fog are left out, by the same bounds the shader
 				// has: its lowest reach (3 R x reach under it) over the march box's top, or its glow wholly outside the field's
@@ -2375,22 +2589,11 @@ namespace FogRenderer
 		bool BuildSunCols(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, const RaymarchShaders::RayCB& a_rc)
 		{
 			ID3D11ShaderResourceView* const colSrv = WindField::ColumnSrv();
-			if (g_sunFailed || !colSrv) {
+			const int                       colResInt = WindField::ColumnResolution();
+			if (g_sunFailed || !colSrv || colResInt <= 0) {
 				return false;
 			}
-			ID3D11Resource* res = nullptr;
-			colSrv->GetResource(&res);
-			ID3D11Texture2D* colTex = nullptr;
-			if (res) {
-				res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&colTex));
-				res->Release();
-			}
-			if (!colTex) {
-				return false;
-			}
-			D3D11_TEXTURE2D_DESC cd{};
-			colTex->GetDesc(&cd);
-			colTex->Release();
+			const UINT colRes = static_cast<UINT>(colResInt);
 			if (!g_sunCs) {
 				ID3DBlob* b = Compile(RaymarchShaders::kSunColsCS, "cs_5_0");
 				D3D11_BUFFER_DESC bd{ sizeof(RaymarchShaders::SunColsCB), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
@@ -2406,12 +2609,13 @@ namespace FogRenderer
 				}
 			}
 			constexpr UINT kSunScale = 2;   // column texels per SunCols texel (see kSunColsCS)
-			const UINT     outRes = (cd.Width + kSunScale - 1) / kSunScale;
-			if (!g_sunTex || g_sunRes != cd.Width) {
+			const UINT     outRes = (colRes + kSunScale - 1) / kSunScale;
+			if (!g_sunTex || g_sunRes != colRes) {
 				SafeRelease(g_sunUav);
 				SafeRelease(g_sunSrv);
 				SafeRelease(g_sunTex);
 				g_sunRes = 0;
+				g_sunValid = false;
 				D3D11_TEXTURE2D_DESC td{};
 				td.Width = td.Height = outRes;
 				td.MipLevels = td.ArraySize = 1;
@@ -2423,14 +2627,14 @@ namespace FogRenderer
 					FAILED(a_device->CreateUnorderedAccessView(g_sunTex, nullptr, &g_sunUav))) {
 					if (!g_sunTexLogged) {
 						g_sunTexLogged = true;   // tried again every frame, logged once
-						logger::error("[Render] SunShadow: the {0}x{0} sun depth texture could not be made; SunShadow is off until it can", cd.Width);
+						logger::error("[Render] SunShadow: the {0}x{0} sun depth texture could not be made; SunShadow is off until it can", colRes);
 					}
 					SafeRelease(g_sunUav);
 					SafeRelease(g_sunSrv);
 					SafeRelease(g_sunTex);
 					return false;
 				}
-				g_sunRes = cd.Width;
+				g_sunRes = colRes;
 			}
 			RaymarchShaders::SunColsCB cb{};
 			cb.grid[0] = static_cast<float>(g_sunRes);
@@ -2445,19 +2649,34 @@ namespace FogRenderer
 			cb.top[1] = 4096.0f;   // about 2.5 x the layer's slant length at the lowest slant; beyond that the ray has left the fog
 			cb.top[2] = a_rc.farFog[0] > 0.0f ? 1.0f : 0.0f;   // the columns hold W x the round fade: undo it where the far layer carries the rest (Codex review 2026-11-17)
 			cb.origin[2] = static_cast<float>(kSunScale);
+			cb.origin[3] = a_rc.body[0];
+
+			ID3D11ShaderResourceView* const upperSrv = WindField::UpperSrv();
+			const std::uint64_t             colRev = WindField::ColumnRevision();
+			if (g_sunValid && g_sunSrv && colRev != 0 && colRev == g_sunColRev && colSrv == g_sunColSrv && upperSrv == g_sunUpperSrv &&
+				std::memcmp(&cb, &g_sunLastCb, sizeof(cb)) == 0) {
+				return true;
+			}
+
 			D3D11_MAPPED_SUBRESOURCE m{};
 			if (FAILED(a_ctx->Map(g_sunCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+				g_sunValid = false;
 				return false;
 			}
 			std::memcpy(m.pData, &cb, sizeof(cb));
 			a_ctx->Unmap(g_sunCb, 0);
 			const ComputeGuard guard(a_ctx);
-			ID3D11ShaderResourceView* in[2]{ colSrv, WindField::UpperSrv() };
+			ID3D11ShaderResourceView* in[2]{ colSrv, upperSrv };
 			a_ctx->CSSetShader(g_sunCs, nullptr, 0);
 			a_ctx->CSSetConstantBuffers(1, 1, &g_sunCb);   // b1 (kSunColsCS)
 			a_ctx->CSSetShaderResources(0, 2, in);
 			a_ctx->CSSetUnorderedAccessViews(0, 1, &g_sunUav, nullptr);
 			a_ctx->Dispatch((outRes + 7) / 8, (outRes + 7) / 8, 1);
+			g_sunValid = true;
+			g_sunColRev = colRev;
+			g_sunColSrv = colSrv;
+			g_sunUpperSrv = upperSrv;
+			g_sunLastCb = cb;
 			return true;
 		}
 
@@ -2497,7 +2716,7 @@ namespace FogRenderer
 			const float day = smooth(5.0f, 7.0f, hour) * (1.0f - smooth(18.5f, 20.5f, hour));
 			const float up = smooth(-0.02f, 0.12f, sz);
 			using Color = RE::TESWeather::ColorTypes;
-			const auto sun = ToWorking(sky->skyColor[Color::kSunlight]);
+			const auto sun = ToWorking(SanitizeColour(sky->skyColor[Color::kSunlight]));
 			// No sun glow in an "always" worldspace: those are places without a sun to light the fog (Blackreach, Soul Cairn).
 			a_rc.sunDir[3] = g_regionRule.kind == WorldspaceRules::Kind::kAlways ? 0.0f : Settings::glowStrength * day * up;
 			a_rc.sunColor[0] = sun.red;
@@ -2510,9 +2729,94 @@ namespace FogRenderer
 		// Raymarch draw under its own state guard. Returns false if nothing was drawn.
 		// Limit: uses the whole target as the scene area, so dynamic resolution / upscaling (scene drawn into part
 		// of the texture) misplaces the fog; upgrade path: read the game's dynamic-resolution ratios.
+		// Starts or collects the noise kinds' worker builds the settings ask for (NoiseType 1: the Perlin-Worley volume and its
+		// statistics; FlowNoise or TopClumps: the bound kind's statistics). Until a build is in, the old volume stays bound and
+		// the features that need statistics stay off. Render thread.
+		void UpdateNoiseKinds(ID3D11Device* a_device)
+		{
+			// AutoBench too: its "flow noise on" and "top clumps on" phases need them from their first frame (Neon code review).
+			// The 32^2 x 1024 correlation table is only built when FlowNoise (or AutoBench) asks for it, so NoiseType 1 or
+			// TopClumps alone skips the ~2.1M-sample correlation pass.
+			const bool wantStats = Settings::flowNoise != 0 || Settings::topClumps != 0 || Settings::autoBench != 0;
+			const bool wantCorr = Settings::flowNoise != 0 || Settings::autoBench != 0;
+			for (int kind = 0; kind < 2; ++kind) {
+				NoiseKind& k = g_noiseKinds[kind];
+				if (k.failed) continue;
+				const bool active = kind == 1 ? Settings::noiseType == 1 : g_noiseSrv != nullptr;
+				const bool needVol = kind == 1 && active && !k.srv;
+				const bool needStats = active && wantStats && !k.haveStats;
+				const bool needCorr = active && wantCorr && !k.corrSrv && !k.corrFailed;
+				if (!needVol && !needStats && !needCorr && !k.job.valid()) continue;
+				if (!k.job.valid()) {
+					const bool buildVol = needVol;
+					const bool buildStats = needStats || needCorr;
+					const bool buildCorr = needCorr;
+					k.jobNeedVol = buildVol;
+					k.jobNeedStats = buildStats;
+					k.jobNeedCorr = buildCorr;
+					k.started = std::chrono::steady_clock::now();
+					try {   // no thread or no memory for it: never into the render hook (Neon code review, round 2)
+						k.job = std::async(std::launch::async, [kind, buildVol, buildStats, buildCorr] {
+							NoiseVolume::Volume v = kind == 1 ? NoiseVolume::BuildPerlinWorley() : NoiseVolume::BuildValue();
+							NoiseVolume::Stats  s;
+							if (buildStats) s = NoiseVolume::Measure(v, buildCorr);
+							if (!buildVol) v.rg.clear();
+							return std::pair{ std::move(v), std::move(s) };
+						});
+					} catch (const std::exception& e) {
+						if (buildVol || (buildStats && !k.haveStats)) k.failed = true;
+						else k.corrFailed = true;
+						logger::warn("noise kind {}: the worker could not start ({}); {} stays off", kind, e.what(),
+							buildVol ? "NoiseType 1" : buildCorr && !needStats ? "FlowNoise" : "FlowNoise and TopClumps");
+					}
+					continue;
+				}
+				if (k.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+				std::pair<NoiseVolume::Volume, NoiseVolume::Stats> built;
+				try {
+					built = k.job.get();
+				} catch (const std::exception& e) {   // out of memory on the worker: never into the render hook (Neon code review)
+					if (k.jobNeedVol || (k.jobNeedStats && !k.haveStats)) k.failed = true;
+					else k.corrFailed = true;
+					logger::warn("noise kind {}: the worker build failed ({}); {} stays off", kind, e.what(),
+						k.jobNeedVol ? "NoiseType 1" : k.jobNeedCorr && k.haveStats ? "FlowNoise" : "FlowNoise and TopClumps");
+					continue;
+				}
+				auto& [vol, stats] = built;
+				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - k.started).count();
+				if (k.jobNeedVol && !NoiseVolume::CreateTexture(a_device, vol, k.tex, k.srv)) {
+					k.failed = true;
+					SafeRelease(k.srv);
+					SafeRelease(k.tex);
+					logger::warn("noise kind {}: texture creation failed (volume); NoiseType 1 stays off", kind);
+					continue;
+				}
+				if (k.jobNeedStats) {
+					k.stats = std::move(stats);
+					k.haveStats = true;
+				}
+				if (k.jobNeedCorr && !NoiseVolume::CreateCorrTexture(a_device, k.stats, k.corrTex, k.corrSrv)) {
+					k.corrFailed = true;
+					SafeRelease(k.corrSrv);
+					SafeRelease(k.corrTex);
+					logger::warn("noise kind {}: texture creation failed (correlation table); FlowNoise stays off", kind);
+					continue;
+				}
+				if (k.jobNeedStats) {
+					logger::info("noise kind {} ({}): built in {} ms on a worker thread (corr {}); mix mean {:.3f}, spread {:.3f}, 10th / 90th percentile {:.3f} / {:.3f}, "
+								 "{:.1f} % over the wisp onset; channel variance {:.4f} / {:.4f}",
+						kind, kind == 1 ? "Perlin-Worley 64^3" : "value 32^3", ms, k.jobNeedCorr ? "on" : "deferred", k.stats.mean, k.stats.spread, k.stats.q10, k.stats.q90,
+						100.0f * k.stats.overWisp, k.stats.var[0], k.stats.var[1]);
+				} else {
+					logger::info("noise kind {} ({}): volume built in {} ms on a worker thread (stats deferred)", kind, kind == 1 ? "Perlin-Worley 64^3" : "value 32^3", ms);
+				}
+			}
+		}
+
 		bool DrawRaymarchGuarded(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, RE::BSGraphics::RenderTargetData& a_main,
 			RE::BSGraphics::DepthStencilData& a_depth, const FrameParams& a_cb, const D3D11_VIEWPORT& a_vp)
 		{
+			UpdateNoiseKinds(a_device);
 			if (!g_rayVs || !g_rayMarch || !g_rayComposite || !g_rayCb) {
 				LogNoDraw(NoDraw::kResources, "the raymarch shaders or their constant buffer are missing");
 				return false;
@@ -2540,18 +2844,11 @@ namespace FogRenderer
 				LogNoDraw(NoDraw::kMatrix, "the camera matrix cannot be inverted");
 				return false;
 			}
-			// Vertical range of the fog box from the known ground heights.
-			float lo = 1e30f;
-			float hi = -1e30f;
-			for (const float h : Terrain::Heights()) {
-				if (Terrain::IsKnown(h)) {
-					lo = std::min(lo, h);
-					hi = std::max(hi, h);
-				}
-			}
-			if (lo > hi) {
+			// Vertical range of the fog box from the known ground heights (cached in Terrain until Heights changes).
+			float lo = 0.0f;
+			float hi = 0.0f;
+			if (!Terrain::HeightRange(lo, hi)) {
 				fieldOk = false;
-				lo = hi = 0.0f;
 			}
 			if (!fieldOk && !farTiers) {
 				LogNoDraw(NoDraw::kNothing, "no wind field or no known ground (normal for the first frames after a load, or with "
@@ -2575,7 +2872,20 @@ namespace FogRenderer
 			rc.fluff[1] = Settings::skySelfShade;
 			rc.fluff[2] = Settings::thickness;
 			rc.fluff[3] = Settings::edgeTolerance;
-			rc.fluff2[0] = (g_noiseSrv && g_wrapSampler) ? 1.0f : 0.0f;
+			rc.fluff2[0] = (BoundNoiseSrv() && g_wrapSampler) ? 1.0f : 0.0f;
+			{
+				// roxorvic fog-v3 port: FlowNoise, TopClumps, BillowShade (each 0 = as before); the statistics of the bound volume
+				const NoiseKind& nk = g_noiseKinds[BoundNoiseKind()];
+				const bool       stats = nk.haveStats && rc.fluff2[0] > 0.5f;
+				rc.flow[0] = Settings::flowNoise && stats && nk.corrSrv ? 1.0f : 0.0f;
+				rc.flow[1] = Settings::flowNoiseSpeed;
+				rc.flow[2] = stats ? nk.stats.var[0] : 0.0f;
+				rc.flow[3] = stats ? nk.stats.var[1] : 0.0f;
+				rc.flow2[0] = Settings::topClumps && stats ? static_cast<float>(Settings::topClumps) : 0.0f;
+				rc.flow2[1] = stats ? nk.stats.q10 : 0.25f;
+				rc.flow2[2] = stats ? nk.stats.q90 : 0.75f;
+				rc.flow2[3] = Settings::billowShade;
+			}
 			rc.fluff2[1] = WindField::VelSrv() ? 1.0f : 0.0f;
 			rc.fluff2[2] = WindField::FogSrv() ? 1.0f : 0.0f;
 			WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
@@ -2585,6 +2895,7 @@ namespace FogRenderer
 			rc.box[3] = static_cast<float>(Settings::raymarchSteps);
 			rc.fog[0] = Settings::opacity * g_weatherFactor;
 			rc.fog[1] = Settings::profileSteepness;
+			rc.body[0] = static_cast<float>(Settings::bodyProfile);
 			rc.fog[2] = static_cast<float>(Settings::fixedNoisePhase >= 0 ? static_cast<std::uint64_t>(Settings::fixedNoisePhase) : g_frame % 64);
 			rc.fog[3] = static_cast<float>(Settings::debugView);   // 1 magenta where the near fog is, 2 / 3 every pixel marches its own ray at 64 / RaymarchSteps (CompositeM)
 			rc.depth[0] = a_cb.depthParams[0];
@@ -2830,6 +3141,15 @@ namespace FogRenderer
 					g_rayGlowFailed ? "its shader did not compile" : "ThinFogStart or GrassCover is on");
 			}
 			rc.lightInfo[3] = g_glowThisFrame ? 1.0f : 0.0f;
+			// FarFogHalfRes: far layer + far pools at march resolution (edges/sky mismatches stay full resolution in Split B or single pass)
+			const bool farWanted = Settings::farFogHalfRes != 0 && (rc.farFog[0] > 0.0f || rc.poolFar[0] > 0.0f);
+			g_farThisFrame = farWanted && !glowBlocked && !(Settings::debugView == 2 || Settings::debugView == 3) && EnsureFarFog(a_device, lowW, lowH);
+			if (farWanted && (glowBlocked || g_rayFarFailed) && !g_farOffLogged) {
+				g_farOffLogged = true;
+				logger::info("FarFogHalfRes is 1 but far fog is computed per screen pixel: {}",
+					g_rayFarFailed ? "its shader did not compile" : "ThinFogStart or GrassCover is on");
+			}
+			rc.body[1] = g_farThisFrame ? 1.0f : 0.0f;
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			if (FAILED(a_ctx->Map(g_rayCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
 				LogNoDraw(NoDraw::kMap, "the raymarch constant buffer could not be written");
@@ -2869,9 +3189,17 @@ namespace FogRenderer
 			if (fluffBound) {
 				a_ctx->PSGetShaderResources(14, 3, savedFluff);
 				a_ctx->PSGetSamplers(2, 1, &savedWrap);
-				ID3D11ShaderResourceView* fluffIn[3]{ g_noiseSrv, WindField::VelSrv(), WindField::FogSrv() };
+				ID3D11ShaderResourceView* fluffIn[3]{ BoundNoiseSrv(), WindField::VelSrv(), WindField::FogSrv() };
 				a_ctx->PSSetShaderResources(14, 3, fluffIn);
 				a_ctx->PSSetSamplers(2, 1, &g_wrapSampler);
+			}
+			// t18 (NoiseCorr) for FlowNoise, put back after the composite
+			ID3D11ShaderResourceView* savedCorr = nullptr;
+			const bool                corrBound = rc.flow[0] > 0.5f;
+			if (corrBound) {
+				a_ctx->PSGetShaderResources(18, 1, &savedCorr);
+				ID3D11ShaderResourceView* corrIn = BoundNoiseCorr();
+				a_ctx->PSSetShaderResources(18, 1, &corrIn);
 			}
 
 			// AutoBench: each pass timed on its own while a cycle runs
@@ -2961,7 +3289,26 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(4, 1, none);
 				a_ctx->OMSetRenderTargets(1, &g_lowRtv, nullptr);   // unbind the glow target before the composite reads it
 			}
-			if (passTimed) g_passTimer[4].End(a_ctx);
+			if (passTimed) {
+				g_passTimer[4].End(a_ctx);
+				g_passTimer[5].Begin(a_ctx, g_benchTag);
+			}
+			// 1d. [Render] FarFogHalfRes: far layer + far pools per march texel (MRT: RT0 premul RGB+A, RT1 SunShadow lit)
+			if (g_farThisFrame) {
+				++g_farFrames;
+				ID3D11RenderTargetView* farRtvs[2]{ g_farRtv, g_farLitRtv };
+				a_ctx->OMSetRenderTargets(2, farRtvs, nullptr);
+				a_ctx->PSSetShader(g_rayFar, nullptr, 0);
+				a_ctx->PSSetShaderResources(0, 1, &depthSrv);
+				ID3D11ShaderResourceView* farIn[2]{ rc.poolFar[0] > 0.0f ? g_coarseSrv : nullptr, landSrv };
+				a_ctx->PSSetShaderResources(5, 2, farIn);
+				a_ctx->Draw(3, 0);
+				a_ctx->PSSetShaderResources(0, 1, none);
+				a_ctx->PSSetShaderResources(5, 2, none);
+				ID3D11RenderTargetView* unbindFar[2]{ g_lowRtv, nullptr };
+				a_ctx->OMSetRenderTargets(2, unbindFar, nullptr);   // unbind both MRT slots before composite reads t19..t20
+			}
+			if (passTimed) g_passTimer[5].End(a_ctx);
 			if (cover) {
 				// GrassCover: the continuation at the march's resolution, then the ground-like flags at full resolution
 				a_ctx->OMSetRenderTargets(1, &g_coverRtv, nullptr);
@@ -3000,7 +3347,7 @@ namespace FogRenderer
 			}
 			a_ctx->OMSetBlendState(g_blend, blendFactor, 0xFFFFFFFF);
 			a_ctx->RSSetViewports(1, &a_vp);
-			a_ctx->PSSetShader(split ? g_splitPsA : g_rayComposite, nullptr, 0);
+			a_ctx->PSSetShader(split ? (g_farThisFrame ? g_splitPsAFar : g_splitPsA) : g_rayComposite, nullptr, 0);
 			ID3D11ShaderResourceView* compIn[3]{ depthSrv, WindField::ColumnSrv(), marchOut };
 			// t4 tall layer, t5 far pools, t6 land table, t7 relief (CompositeOut; read only with ReliefGain > 0)
 			ID3D11ShaderResourceView* compUpper[4]{ upperIn, rc.poolFar[0] > 0.0f ? g_coarseSrv : nullptr, landSrv, WindField::ReliefSrv() };
@@ -3011,6 +3358,12 @@ namespace FogRenderer
 			if (g_glowThisFrame) {
 				a_ctx->PSGetShaderResources(17, 1, &savedGlow);
 				a_ctx->PSSetShaderResources(17, 1, &g_glowSrv);
+			}
+			ID3D11ShaderResourceView* savedFar[2]{};
+			if (g_farThisFrame) {
+				a_ctx->PSGetShaderResources(19, 2, savedFar);
+				ID3D11ShaderResourceView* farSrvs[2]{ g_farSrv, g_farLitSrv };
+				a_ctx->PSSetShaderResources(19, 2, farSrvs);
 			}
 			ID3D11ShaderResourceView* savedCover[2]{};
 			if (cover) {
@@ -3055,6 +3408,11 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(17, 1, &savedGlow);
 				SafeRelease(savedGlow);
 			}
+			if (g_farThisFrame) {
+				a_ctx->PSSetShaderResources(19, 2, savedFar);
+				SafeRelease(savedFar[0]);
+				SafeRelease(savedFar[1]);
+			}
 			if (cover) {
 				a_ctx->PSSetShaderResources(8, 2, savedCover);
 				SafeRelease(savedCover[0]);
@@ -3075,6 +3433,10 @@ namespace FogRenderer
 				a_ctx->PSSetSamplers(2, 1, &savedWrap);
 				for (auto*& p : savedFluff) SafeRelease(p);
 				SafeRelease(savedWrap);
+			}
+			if (corrBound) {
+				a_ctx->PSSetShaderResources(18, 1, &savedCorr);
+				SafeRelease(savedCorr);
 			}
 			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut)) {
 				a_ctx->CopyResource(g_probeStaging[probeSlot], g_probeBuf);
@@ -3138,6 +3500,7 @@ namespace FogRenderer
 			bool                   haveFirst{ false };
 			std::uint32_t          cycle{ 0 };      // in the tag's upper half: results of a dropped cycle cannot enter the next
 			std::uint64_t          glowFramesAtStart{ 0 };   // g_glowFrames when the cycle began
+			std::uint64_t          farFramesAtStart{ 0 };    // g_farFrames when the cycle began
 			std::uint64_t          splitFramesAtStart{ 0 };  // g_splitFrames when the cycle began
 			float                  lastF{ 0.0f };   // what the bench last wrote: another value there means the user changed it
 			int                    lastI{ 0 };
@@ -3153,6 +3516,7 @@ namespace FogRenderer
 				{ "local lights off", nullptr, &Settings::localLights, 0.0f, false },
 				{ "fluff and local lights off", &Settings::fluffAmount, &Settings::localLights, 0.0f, false },
 				{ "glow at full resolution", nullptr, &Settings::localLightHalfRes, 0.0f, false },
+				{ "far fog at full resolution", nullptr, &Settings::farFogHalfRes, 0.0f, false },
 				{ "18 steps", nullptr, &Settings::raymarchSteps, 18.0f, false },
 				{ "edge tolerance 0.15", &Settings::edgeTolerance, nullptr, 0.15f, false },
 				{ "composite split off", nullptr, &Settings::compositeSplit, 0.0f, false },
@@ -3170,6 +3534,10 @@ namespace FogRenderer
 				{ "detail noise off", &g_benchNoDetail, nullptr, 1.0f, false },
 				{ "early stop off", &g_benchNoStop, nullptr, 1.0f, false },
 				{ "churn read off", &g_benchNoChurn, nullptr, 1.0f, false },
+				// roxorvic fog-v3 port (2026-11-27): what each switch costs when turned on (B frames on, A frames as set)
+				{ "flow noise on", nullptr, &Settings::flowNoise, 1.0f, false },
+				{ "top clumps on", nullptr, &Settings::topClumps, 1.0f, false },
+				{ "billow shade 0.15", &Settings::billowShade, nullptr, 0.15f, false },
 			};
 			return phases;
 		}
@@ -3214,6 +3582,9 @@ namespace FogRenderer
 			if (p.i == &Settings::localLightHalfRes && g_glowFrames == g_bench.glowFramesAtStart) {
 				g_bench.skipped = true;   // the half-resolution pass has not run since the cycle began: nothing to compare
 			}
+			if (p.i == &Settings::farFogHalfRes && g_farFrames == g_bench.farFramesAtStart) {
+				g_bench.skipped = true;
+			}
 			if (p.i == &Settings::compositeSplit && !p.f && g_splitFrames == g_bench.splitFramesAtStart) {
 				g_bench.skipped = true;   // the gate kept the one pass since the cycle began (reviewer 2026-11-22)
 			}
@@ -3234,18 +3605,18 @@ namespace FogRenderer
 
 		void BenchReport()
 		{
-			static constexpr const char* kNames[7]{ "fog draw", "wind", "march", "temporal", "blur", "composite", "glow pass" };
+			static constexpr const char* kNames[8]{ "fog draw", "wind", "march", "temporal", "blur", "composite", "glow pass", "far pass" };
 			const auto& phases = BenchPhases();
 			const auto  tag0 = BenchTagOf(0, false);
-			std::size_t n[7]{};
-			double      m[7]{};
-			for (int k = 0; k < 7; ++k) m[k] = BenchMedian(g_benchSamples[k], tag0, n[k]);
+			std::size_t n[8]{};
+			double      m[8]{};
+			for (int k = 0; k < 8; ++k) m[k] = BenchMedian(g_benchSamples[k], tag0, n[k]);
 			if (n[0] == 0) {
 				logger::info("[Bench] fog draw ms: no samples (the GPU timers gave nothing); nothing measured");
 			} else {
 				logger::info("[Bench] fog draw ms, everything on, no temporal history during the measurement (medians; {} frames): fog draw {:.3f}, of it march {:.3f}, "
-							 "temporal {:.3f}, blur {:.3f}, glow pass {:.3f}, composite {:.3f} ({} / {} / {} / {} / {} frames); wind step {:.3f} ({} frames)",
-					n[0], m[0], m[2], m[3], m[4], m[6], m[5], n[2], n[3], n[4], n[6], n[5], m[1], n[1]);
+							 "temporal {:.3f}, blur {:.3f}, glow pass {:.3f}, far pass {:.3f}, composite {:.3f} ({} / {} / {} / {} / {} / {} frames); wind step {:.3f} ({} frames)",
+					n[0], m[0], m[2], m[3], m[4], m[6], m[7], m[5], n[2], n[3], n[4], n[6], n[7], n[5], m[1], n[1]);
 			}
 			for (int s = 0; s < 2; ++s) {
 				static constexpr const char* kSlot[2]{ "as set", "edge tolerance 0.15" };
@@ -3265,7 +3636,7 @@ namespace FogRenderer
 					continue;
 				}
 				std::string parts;
-				for (int k = 1; k < 7; ++k) {
+				for (int k = 1; k < 8; ++k) {
 					std::size_t na = 0, nb = 0;
 					const double a = BenchMedian(g_benchSamples[k], tagA, na), b = BenchMedian(g_benchSamples[k], tagB, nb);
 					if (na && nb) parts += std::format(" | {} {:+.3f}", kNames[k], b - a);
@@ -3306,6 +3677,7 @@ namespace FogRenderer
 				g_bench.cycle = (g_bench.cycle + 1) & 0x7FFFu;
 				logger::info("[Bench] cycle {} starts: {} phases, the settings change every frame until the report", g_bench.cycle, BenchPhases().size());
 				g_bench.glowFramesAtStart = g_glowFrames;
+				g_bench.farFramesAtStart = g_farFrames;
 				g_bench.splitFramesAtStart = g_splitFrames;
 				g_benchActive = true;
 				BenchStartPhase(0);
@@ -3545,6 +3917,7 @@ namespace FogRenderer
 		auto* cell = player->GetParentCell();
 		auto* space = player->GetWorldspace();
 		if (!cell || cell->IsInteriorCell() || !space) {
+			if (IndoorProbe::Active() && cell && cell->IsInteriorCell()) IndoorProbe::AtDrawIndoors(a_stage, rawRtIndex, cell->GetFormID());   // [Debug] IndoorProbe
 			FogSight::Clear();   // no fog on the detection lines indoors
 			++g_stats.skipNoWorld;
 			return;
@@ -3621,6 +3994,7 @@ namespace FogRenderer
 		if (Terrain::Dirty()) {
 			const auto heights = Terrain::Heights();
 			ctx->UpdateSubresource(g_heightTex, 0, nullptr, heights.data(), static_cast<UINT>(grid.size * sizeof(float)), 0);
+			++g_heightTexRev;
 			Terrain::ClearDirty();
 		}
 		if (Settings::farFog && EnsureLandTexture(device)) {
@@ -3770,28 +4144,42 @@ namespace FogRenderer
 		// Step the shared wind + fog field (own compute state guard) and build the raymarch's fog columns from it.
 		UpdateGeo();
 		UpdateConditions();
-		UpdatePlacement(device, ctx, grid);
+		{
+			CpuScope cpuPlace{ g_cpuPlace, Settings::profiler, true };
+			UpdatePlacement(device, ctx, grid);
+		}
 		const bool windTimed = Settings::profiler || Settings::selfTest || g_benchActive;
 		if (windTimed) {
 			g_windTimer.Begin(ctx);
 			g_benchWindTimer.Begin(ctx, g_benchTag);
 		}
-		const bool fieldOk = WindField::Update(device, ctx, g_heightSrv);
+		bool fieldOk = false;
+		{
+			CpuScope cpuWind{ g_cpuWind, Settings::profiler, true };
+			fieldOk = WindField::Update(device, ctx, g_heightSrv);
+		}
 		cb.fluid[0] = WindField::OriginX();
 		cb.fluid[1] = WindField::OriginY();
 		cb.fluid[2] = std::max(WindField::Extent(), 1.0f);
 		cb.fluid[3] = fieldOk && WindField::Ready() ? 1.0f : 0.0f;
 		if (fieldOk && !WindField::SkippedThisFrame()) {   // [Wind] StepEvery 2: last frame's columns stand
-			WindField::BuildColumns(ctx, g_heightSrv, PlaceUsable() ? g_placeSrv : nullptr,
-				{ g_cond.global, g_cond.cold, g_cond.wind, 0.0f },
-				{ g_cond.evaporation, Settings::placement ? Settings::placeSteamHeight : 0.0f, Settings::placeSteamDensity,
-					Settings::placement ? PoolDensityNow() : 0.0f },
-				g_placeGrid, { Settings::wispAmount, GeoNearNow(), Settings::surfaceResponse, Settings::bankAmount }, CoarseUsable() ? g_coarseSrv : nullptr, g_coarseGrid,
-				{ Settings::coarseTolerance, 2.0f * Settings::placePoolMaxDepth, Settings::placement ? Settings::placeHollowGain : 0.0f,
-					Settings::placement ? Settings::placeSlopeAttenuation : 0.0f });
+			{
+				CpuScope cpuCols{ g_cpuCols, Settings::profiler, true };
+				WindField::BuildColumns(ctx, g_heightSrv, PlaceUsable() ? g_placeSrv : nullptr,
+					{ g_cond.global, g_cond.cold, g_cond.wind, 0.0f },
+					{ g_cond.evaporation, Settings::placement ? Settings::placeSteamHeight : 0.0f, Settings::placeSteamDensity,
+						Settings::placement ? PoolDensityNow() : 0.0f },
+					g_placeGrid, { Settings::wispAmount, GeoNearNow(), Settings::surfaceResponse, Settings::bankAmount }, CoarseUsable() ? g_coarseSrv : nullptr, g_coarseGrid,
+					{ Settings::coarseTolerance, 2.0f * Settings::placePoolMaxDepth, Settings::placement ? Settings::placeHollowGain : 0.0f,
+						Settings::placement ? Settings::placeSlopeAttenuation : 0.0f },
+					g_heightTexRev);
+			}
 			// FogSight (log-only probe): a CPU copy of this frame's columns for the detection threads
-			FogSight::UpdateSnapshot(ctx, WindField::ColumnTexture(), WindField::UpperTexture(), WindField::OriginX(), WindField::OriginY(), WindField::Extent(),
-				Settings::opacity * g_weatherFactor, Settings::profileSteepness, space->GetFormID());
+			{
+				CpuScope cpuSight{ g_cpuSight, Settings::profiler, true };
+				FogSight::UpdateSnapshot(ctx, WindField::ColumnTexture(), WindField::UpperTexture(), WindField::OriginX(), WindField::OriginY(), WindField::Extent(),
+					Settings::opacity * g_weatherFactor, Settings::profileSteepness, space->GetFormID());
+			}
 		}
 		if (windTimed) {
 			g_windTimer.End(ctx);
@@ -3806,9 +4194,20 @@ namespace FogRenderer
 				g_lastGpuLog = nowGpu;
 				g_cpuDraw.Reset();
 				g_cpuTerrain.Reset();
+				g_cpuPlace.Reset();
+				g_cpuWind.Reset();
+				g_cpuCols.Reset();
+				g_cpuSight.Reset();
+				g_cpuLights.Reset();
+				g_cpuRay.Reset();
+				double f0 = 0.0, h0 = 0.0;
+				std::uint32_t fn0 = 0, hn0 = 0;
+				WindField::ConsumeScanTimes(f0, h0, fn0, hn0);
 				g_timer.ResetStats();
 				g_windTimer.ResetStats();
 				g_windBase = WindField::GetStats();
+				g_landCacheHitsBase = WindField::LandCacheHits();
+				g_landCacheMissesBase = WindField::LandCacheMisses();
 			}
 			if (nowGpu - g_lastGpuLog >= std::chrono::seconds(10)) {
 				g_lastGpuLog = nowGpu;
@@ -3819,20 +4218,43 @@ namespace FogRenderer
 				logger::info("[CPU] draw call avg {:.3f} ms max {:.3f} ms ({} calls) | of which height queries avg {:.3f} ms max {:.3f} ms",
 					g_cpuDraw.Average(), g_cpuDraw.max, g_cpuDraw.n, g_cpuTerrain.Average(), g_cpuTerrain.max);
 				{
+					double fMax = 0.0, hMax = 0.0;
+					std::uint32_t fN = 0, hN = 0;
+					WindField::ConsumeScanTimes(fMax, hMax, fN, hN);
+					const double other = std::max(0.0, g_cpuDraw.Average() - (g_cpuTerrain.Average() + g_cpuPlace.Average() + g_cpuWind.Average() +
+						g_cpuCols.Average() + g_cpuSight.Average() + g_cpuRay.Average()));
+					logger::info("[CPU-PARTS] place {:.3f}/{:.3f} | wind {:.3f}/{:.3f} | cols {:.3f}/{:.3f} | sight {:.3f}/{:.3f} | ray {:.3f}/{:.3f} (lights {:.3f}/{:.3f}) | other {:.3f} | scans fire max {:.2f} ({}) hazard max {:.2f} ({}) ms",
+						g_cpuPlace.Average(), g_cpuPlace.max, g_cpuWind.Average(), g_cpuWind.max, g_cpuCols.Average(), g_cpuCols.max,
+						g_cpuSight.Average(), g_cpuSight.max, g_cpuRay.Average(), g_cpuRay.max, g_cpuLights.Average(), g_cpuLights.max,
+						other, fMax, fN, hMax, hN);
+				}
+				{
 					// 0.4.1: how many frames took two wind steps (the wind timer alone cannot tell; GPT plan review 2026-11-27)
 					const auto& now = WindField::GetStats();
-					logger::info("[WIND] frames stepped {} (of them two steps {}), steps {}, frames skipped by StepEvery {} | SingleStepFps {:.0f}, LowSpec {}",
+					const auto  lcH = WindField::LandCacheHits();
+					const auto  lcM = WindField::LandCacheMisses();
+					logger::info("[WIND] frames stepped {} (of them two steps {}), steps {}, frames skipped by StepEvery {} | landCache hit {} miss {} | SingleStepFps {:.0f}, LowSpec {}",
 						now.steps - g_windBase.steps, now.twoStepFrames - g_windBase.twoStepFrames, now.substeps - g_windBase.substeps,
-						now.skippedFrames - g_windBase.skippedFrames, Settings::windSingleStepFps, Settings::lowSpec);
+						now.skippedFrames - g_windBase.skippedFrames, lcH - g_landCacheHitsBase, lcM - g_landCacheMissesBase, Settings::windSingleStepFps, Settings::lowSpec);
 					g_windBase = now;
+					g_landCacheHitsBase = lcH;
+					g_landCacheMissesBase = lcM;
 				}
 				g_cpuDraw.Reset();
 				g_cpuTerrain.Reset();
+				g_cpuPlace.Reset();
+				g_cpuWind.Reset();
+				g_cpuCols.Reset();
+				g_cpuSight.Reset();
+				g_cpuLights.Reset();
+				g_cpuRay.Reset();
 				g_timer.ResetStats();
 				g_windTimer.ResetStats();
 			}
 		} else {
 			g_windBase = WindField::GetStats();   // the first [WIND] line after the profiler is turned on counts from here (Neon review 2026-11-27)
+			g_landCacheHitsBase = WindField::LandCacheHits();
+			g_landCacheMissesBase = WindField::LandCacheMisses();
 			g_lastGpuLog = {};                    // and its 10 s start when it is turned on
 		}
 		g_stats.viewportW = vp.Width;
@@ -3851,7 +4273,11 @@ namespace FogRenderer
 
 		// The screen raymarch is the only fog draw: when it cannot draw, no fog this frame (the reason is logged once).
 		UpdateSweep(player);
-		const bool drawn = DrawRaymarchGuarded(device, ctx, main, depth, cb, vp);
+		bool drawn = false;
+		{
+			CpuScope cpuRay{ g_cpuRay, Settings::profiler, true };
+			drawn = DrawRaymarchGuarded(device, ctx, main, depth, cb, vp);
+		}
 
 		if (Settings::selfTest) {
 			StateGuard::Snapshot after{};

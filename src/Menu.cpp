@@ -156,8 +156,8 @@ namespace Menu
 				Float({ "Brightness", "밝기" }, "Render", "Brightness", Settings::brightness, 0.0f, 3.0f, "%.2f",
 					{ "Overall brightness of the fog.", "안개 전체의 밝기." });
 				Float({ "Profile steepness", "바닥 쏠림" }, "Render", "ProfileSteepness", Settings::profileSteepness, 0.0f, 10.0f, "%.1f",
-					{ "Higher keeps more of the fog near the ground; 0 = even with height.",
-						"높을수록 안개가 바닥 가까이에 몰립니다. 0 = 높이와 상관없이 고르게." });
+					{ "Higher keeps more of the fog near the ground. With BodyProfile 2 (the default) 0 = thinning in a straight line to nothing at the top; with BodyProfile 0, 0 = even with height.",
+						"높을수록 안개가 바닥 가까이에 몰립니다. BodyProfile 2(기본값)에서 0 = 꼭대기까지 일정하게 옅어져 0이 됨, BodyProfile 0에서 0 = 높이와 상관없이 고르게." });
 				Float({ "Large banks", "큰 안개 덩어리" }, "Render", "BankAmount", Settings::bankAmount, 0.0f, 1.0f, "%.2f",
 					{ "The fog lies thicker in some places and thinner in others over hundreds of metres (0 = off).",
 						"수백 m에 걸쳐 안개가 어떤 곳은 짙게, 어떤 곳은 옅게 깔립니다 (0 = 끔)." });
@@ -271,6 +271,9 @@ namespace Menu
 				FlagInt({ "Light glow at half resolution", "광원 빛 절반 해상도" }, "Render", "LocalLightHalfRes", Settings::localLightHalfRes,
 					{ "On: the lights' glow is computed at the fog's own (lower) resolution, much cheaper. Off: per screen pixel, as before.",
 						"켬: 광원 빛을 안개와 같은 낮은 해상도로 계산해 훨씬 가볍습니다. 끔: 화면 점마다 계산(예전 방식)." });
+				FlagInt({ "Far fog at half resolution", "원거리 안개 절반 해상도" }, "Render", "FarFogHalfRes", Settings::farFogHalfRes,
+					{ "On: the far ground layer and far pools are computed at the fog's lower resolution (edges stay full resolution). Off: per screen pixel.",
+						"켬: 먼 지면 안개와 먼 웅덩이를 안개와 같은 낮은 해상도로 계산합니다(경계는 원래 해상도 유지). 끔: 화면 점마다 계산." });
 				Flag({ "Spell lights", "마법 빛" }, "Render", "LocalLightSpells", Settings::localLightSpells,
 					{ "On: spells and staffs held ready light the fog round them. Off: only torches and fires do.",
 						"켬: 손에 든 마법과 지팡이의 빛도 주변 안개를 비춤. 끔: 횃불과 불만 비춤." });

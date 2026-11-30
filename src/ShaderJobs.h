@@ -23,12 +23,14 @@ namespace ShaderJobs
 		add(RaymarchShaders::kMarchPS, "ps_5_0");
 		add(RaymarchShaders::kCompositePS, "ps_5_0");
 		add(RaymarchShaders::kCompositeSplitAPS, "ps_5_0");
+		add(RaymarchShaders::kCompositeSplitAFarPS, "ps_5_0");
 		add(RaymarchShaders::kCompositeSplitBPS, "ps_5_0");
 		add(RaymarchShaders::kProbeCS, "cs_5_0");
 		add(RaymarchShaders::kCoverPS, "ps_5_0");
 		add(RaymarchShaders::kCoverFlagPS, "ps_5_0");
 		add(RaymarchShaders::kBlurPS, "ps_5_0");
 		add(RaymarchShaders::kGlowPS, "ps_5_0");
+		add(RaymarchShaders::kFarFogPS, "ps_5_0");
 		add(RaymarchShaders::kNoMatchPS, "ps_5_0");
 		add(RaymarchShaders::kTemporalPS, "ps_5_0");
 		add(RaymarchShaders::kSunColsCS, "cs_5_0");

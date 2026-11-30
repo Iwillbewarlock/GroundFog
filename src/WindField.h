@@ -50,9 +50,14 @@ namespace WindField
 		std::array<float, 4> a_placeParams = { 1.0f, 0.0f, 1.0f, 0.0f }, std::array<float, 4> a_steamParams = { 0.0f, 0.0f, 0.0f, 0.0f },
 		std::array<float, 4> a_placeGrid = { 0.0f, 0.0f, 0.0f, 0.0f }, std::array<float, 4> a_look = { 0.0f, 0.0f, 0.0f, 0.0f },
 		ID3D11ShaderResourceView* a_coarse = nullptr, std::array<float, 4> a_coarseGrid = { 0.0f, 0.0f, 0.0f, 0.0f },
-		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f });
+		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f }, std::uint64_t a_heightRev = 0);
+	std::uint64_t             LandCacheHits();
+	std::uint64_t             LandCacheMisses();
 	ID3D11ShaderResourceView* ColumnSrv();
 	ID3D11ShaderResourceView* UpperSrv();   // the tall layer (steam, pooled fog) next to ColumnSrv
+	// Bumped whenever ColumnSrv or UpperSrv is written, cleared, or recreated (0 until ready).
+	std::uint64_t             ColumnRevision();
+	int                       ColumnResolution();   // side length in texels (0 until ready)
 	ID3D11Texture2D*          ColumnTexture();   // the two maps' textures, for FogSight's CPU copy (nullptr until ready)
 	ID3D11Texture2D*          UpperTexture();
 	ID3D11ShaderResourceView* ReliefSrv();   // the column height factor - 1 (relief shading) next to ColumnSrv
@@ -76,4 +81,6 @@ namespace WindField
 	float                     SimTime();   // seconds the field has run (the column noise clock)
 
 	const Stats& GetStats();
+	// Profiler: read and reset fire/hazard reference scan peak times and counts since the last call.
+	void         ConsumeScanTimes(double& a_fireMaxMs, double& a_hazardMaxMs, std::uint32_t& a_fireCount, std::uint32_t& a_hazardCount);
 }

@@ -177,6 +177,7 @@ namespace Settings
 		ReadBool(L"General", L"EnableProfiler", profiler);
 		ReadInt(L"Debug", L"AutoBench", autoBench, 0, 1);
 		ReadInt(L"Debug", L"FogSightProbe", fogSightProbe, 0, 1);
+		ReadInt(L"Debug", L"IndoorProbe", indoorProbe, 0, 2);
 		ReadInt(L"Gameplay", L"FogSight", fogSight, 0, 1);
 		ReadFloat(L"Gameplay", L"FogSightStrength", fogSightStrength, 0.0f, 1.0f);
 		int stage = static_cast<int>(drawStage);
@@ -225,8 +226,15 @@ namespace Settings
 		ReadFloat(L"Render", L"BankDensity", bankDensity, 0.0f, 1.0f);
 		ReadFloat(L"Render", L"FluffAmount", fluffAmount, 0.0f, 1.0f);
 		ReadFloat(L"Render", L"SkySelfShade", skySelfShade, 0.0f, 4.0f);
+		ReadInt(L"Render", L"FlowNoise", flowNoise, 0, 1);
+		ReadFloat(L"Render", L"FlowNoiseSpeed", flowNoiseSpeed, 0.0f, 8.0f);
+		ReadFloat(L"Render", L"BillowShade", billowShade, 0.0f, 1.0f);
+		ReadInt(L"Render", L"TopClumps", topClumps, 0, 2);
+		ReadInt(L"Render", L"BodyProfile", bodyProfile, 0, 2);
+		ReadInt(L"Render", L"NoiseType", noiseType, 0, 1);
 		ReadFloat(L"Render", L"EdgeTolerance", edgeTolerance, 0.0f, 0.3f);
 		ReadInt(L"Render", L"CompositeSplit", compositeSplit, 0, 1);
+		ReadInt(L"Render", L"FarFogHalfRes", farFogHalfRes, 0, 1);
 		ReadFloat(L"Render", L"ThinFogStart", thinFogStart, 0.0f, 3000.0f);
 		ReadFloat(L"Render", L"GrassCover", grassCover, 0.0f, 3000.0f);
 		ReadFloat(L"Render", L"ReliefGain", reliefGain, 0.0f, 0.3f);
@@ -494,9 +502,11 @@ namespace Settings
 		logger::info("settings: Render OwnRayTaps={} UpsampleKernel={} FogBlurRadius={} FogBlurTolerance={} TemporalBlend={} TemporalTolerance={} TemporalClamp={} NoisePattern={} DepthPick={} SunShadow={} ShadeBrightness={} LocalLights={} LocalLightStrength={} LocalLightReach={} LocalLightSpells={} BankAmount={} BankDensity={} SceneShadow={} FluffAmount={} SkySelfShade={} EdgeTolerance={}",
 			ownRayTaps, upsampleKernel, fogBlurRadius, fogBlurTolerance, temporalBlend, temporalTolerance, temporalClamp, noisePattern, depthPick, sunShadow, shadeBrightness,
 			localLights, localLightStrength, localLightReach, localLightSpells, bankAmount, bankDensity, sceneShadow, fluffAmount, skySelfShade, edgeTolerance);
-		logger::info("settings: Render LocalLightHalfRes={} CompositeSplit={}; Wind StepEvery={}; Gameplay FogSight={} FogSightStrength={}; Debug FogSightProbe={} AutoBench={}", localLightHalfRes, compositeSplit, windStepEvery, fogSight,
+		logger::info("settings: Render LocalLightHalfRes={} CompositeSplit={} FarFogHalfRes={}; Wind StepEvery={}; Gameplay FogSight={} FogSightStrength={}; Debug FogSightProbe={} AutoBench={}", localLightHalfRes, compositeSplit, farFogHalfRes, windStepEvery, fogSight,
 			fogSightStrength, fogSightProbe, autoBench);
-		logger::info("settings: General LowSpec={}; Wind SingleStepFps={}", lowSpec, windSingleStepFps);
+		logger::info("settings: General LowSpec={}; Wind SingleStepFps={}; Debug IndoorProbe={}", lowSpec, windSingleStepFps, indoorProbe);
+		logger::info("settings: Render FlowNoise={} FlowNoiseSpeed={} BillowShade={} TopClumps={} NoiseType={} BodyProfile={}", flowNoise, flowNoiseSpeed, billowShade, topClumps,
+			noiseType, bodyProfile);
 		logger::info("settings: HeightResolution={} RecenterDistance={} HeightRetriesPerFrame={}",
 			heightResolution, recenterDistance, heightRetriesPerFrame);
 		logger::info("settings: FarFog Enable={} NoiseAmount={} Pools={}; PoolMinVisibility={}", farFog, farFogNoiseAmount, farPools, placePoolMinVisibility);

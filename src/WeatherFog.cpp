@@ -2,17 +2,22 @@
 
 #include "WeatherFog.h"
 
+#include "CsLinearRules.h"
 #include "EditorID.h"
 #include "GameFog.h"
 #include "Settings.h"
 #include "WeatherRules.h"
 
 #include <charconv>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+
+#include <winver.h>
 
 namespace WeatherFog
 {
@@ -53,52 +58,6 @@ namespace WeatherFog
 		std::filesystem::path CsSettings() { return CsDir() / L"SettingsUser.json"; }
 		std::filesystem::path CsDefault() { return CsDir() / L"SettingsDefault.json"; }
 
-		// The JSON object that follows `"section"`. A small scan, not a JSON parser: enough for CS's flat settings
-		// blocks; returns false when the section is missing.
-		bool JsonBlock(const std::string& a_text, std::string_view a_section, std::string& a_block)
-		{
-			const auto s = a_text.find("\"" + std::string(a_section) + "\"");
-			if (s == std::string::npos) {
-				return false;
-			}
-			const auto open = a_text.find('{', s);
-			if (open == std::string::npos) {
-				return false;
-			}
-			int         depth = 0;
-			std::size_t close = open;
-			for (; close < a_text.size(); ++close) {
-				if (a_text[close] == '{') ++depth;
-				if (a_text[close] == '}' && --depth == 0) break;
-			}
-			a_block = a_text.substr(open, close - open);
-			return true;
-		}
-
-		// Finds `"key": value` inside a section; returns false when the section or key is missing.
-		bool JsonNumberIn(const std::string& a_text, std::string_view a_section, std::string_view a_key, double& a_out)
-		{
-			std::string block;
-			if (!JsonBlock(a_text, a_section, block)) {
-				return false;
-			}
-			const auto        k = block.find("\"" + std::string(a_key) + "\"");
-			if (k == std::string::npos) {
-				return false;
-			}
-			const auto colon = block.find(':', k);
-			if (colon == std::string::npos) {
-				return false;
-			}
-			std::size_t p = colon + 1;
-			while (p < block.size() && (block[p] == ' ' || block[p] == '\t' || block[p] == '\r' || block[p] == '\n')) ++p;
-			if (block.compare(p, 4, "true") == 0) { a_out = 1.0; return true; }
-			if (block.compare(p, 5, "false") == 0) { a_out = 0.0; return true; }
-			char* end = nullptr;
-			a_out = std::strtod(block.c_str() + p, &end);
-			return end != block.c_str() + p;
-		}
-
 		void DetectRenderer()
 		{
 			const bool cs = GetModuleHandleW(L"CommunityShaders.dll") != nullptr;
@@ -119,18 +78,6 @@ namespace WeatherFog
 			std::stringstream ss;
 			ss << file.rdbuf();
 			return ss.str();
-		}
-
-		// A value from CS's settings as CS merges them (State.cpp Load): a section in SettingsUser replaces the whole
-		// SettingsDefault section, and a key missing from the section CS uses takes the feature's struct default
-		// (a_fallback). Limit: CS's override packs and .user overrides are not read (upgrade path: read CS's
-		// Overrides folder in its order).
-		double CsValue(const std::string& a_default, const std::string& a_user, std::string_view a_section, std::string_view a_key, double a_fallback)
-		{
-			std::string block;
-			const std::string& source = JsonBlock(a_user, a_section, block) ? a_user : a_default;
-			double v = a_fallback;
-			return JsonNumberIn(source, a_section, a_key, v) ? v : a_fallback;
 		}
 
 		// CS height fog density relative to the ini reference, when CS draws the fog; and whether CS Linear Lighting is on.
@@ -155,6 +102,169 @@ namespace WeatherFog
 			return found;
 		}
 
+		// A module's file version from its own version resource (no path, no second open of the file): 1.9.0.0 for CS 1.9,
+		// 2.0.0.0 for Bottled Shaders 2.0.3, 2.13-2.19 for Open Shaders. Only a label and a fallback: the same DLL name and
+		// overlapping versions for all, so the DLL's strings tell the builds apart (CsLinearRules.h).
+		std::pair<int, std::string> ModuleVersion(HMODULE a_module)
+		{
+			const std::pair<int, std::string> unknown{ -1, "unknown" };
+			constexpr ULONG_PTR               kVersionType = 16;   // RT_VERSION
+			const auto    id = reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(VS_VERSION_INFO));
+			const HRSRC   found = a_module ? FindResourceW(a_module, id, reinterpret_cast<LPCWSTR>(kVersionType)) : nullptr;
+			const HGLOBAL loaded = found ? LoadResource(a_module, found) : nullptr;
+			const void*   bytes = loaded ? LockResource(loaded) : nullptr;
+			const DWORD   size = found ? SizeofResource(a_module, found) : 0;
+			// VerQueryValueW takes no length and trusts the block: it must hold the root header (wLength, wValueLength,
+			// wType), the key L"VS_VERSION_INFO" and a VS_FIXEDFILEINFO, and its own length must fit what is there.
+			constexpr wchar_t kKey[] = L"VS_VERSION_INFO";   // with its terminating zero
+			constexpr DWORD   kKeyOffset = 3 * sizeof(WORD);
+			constexpr DWORD   kValueOffset = 40;   // the key's end (6 + 32 bytes) rounded up to a DWORD boundary
+			constexpr DWORD   kLeast = kValueOffset + sizeof(VS_FIXEDFILEINFO);
+			if (!bytes || size < kLeast) {
+				return unknown;
+			}
+			// VerQueryValueW may write into the block it is given: a copy, never the loaded image.
+			std::vector<std::byte> copy(static_cast<const std::byte*>(bytes), static_cast<const std::byte*>(bytes) + size);
+			WORD                   header[3]{};   // wLength, wValueLength, wType
+			std::memcpy(header, copy.data(), sizeof(header));
+			if (header[0] < kLeast || header[0] > size || header[1] < sizeof(VS_FIXEDFILEINFO) ||
+				std::memcmp(copy.data() + kKeyOffset, kKey, sizeof(kKey)) != 0) {
+				return unknown;
+			}
+			VS_FIXEDFILEINFO* info = nullptr;
+			UINT              length = 0;
+			if (!VerQueryValueW(copy.data(), L"\\", reinterpret_cast<void**>(&info), &length) || !info || length < sizeof(VS_FIXEDFILEINFO) ||
+				reinterpret_cast<const std::byte*>(info) < copy.data() ||
+				reinterpret_cast<const std::byte*>(info) + sizeof(VS_FIXEDFILEINFO) > copy.data() + copy.size() || info->dwSignature != VS_FFI_SIGNATURE) {
+				return unknown;
+			}
+			const int major = HIWORD(info->dwFileVersionMS);
+			return { major, std::format("{}.{}.{}.{}", major, LOWORD(info->dwFileVersionMS), HIWORD(info->dwFileVersionLS),
+								LOWORD(info->dwFileVersionLS)) };
+		}
+
+		// Searches a loaded image section by section for the strings CsLinearRules tells the CS builds by. Reads only
+		// committed, readable pages inside each section's size and the image's size; a section split into regions of
+		// different protection is searched in its readable runs. Not searched (searched false) when the image cannot be
+		// walked.
+		CsLinearRules::DllStrings ModuleStrings(HMODULE a_module)
+		{
+			CsLinearRules::DllStrings found;
+			if (!a_module) {
+				return found;
+			}
+			constexpr DWORD kReadable =
+				PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+			const auto* base = reinterpret_cast<const std::uint8_t*>(a_module);
+			// The headers are read only inside the readable region they start.
+			MEMORY_BASIC_INFORMATION head{};
+			if (VirtualQuery(base, &head, sizeof(head)) != sizeof(head) || head.State != MEM_COMMIT || (head.Protect & kReadable) == 0 ||
+				(head.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+				return {};
+			}
+			const std::size_t headRegion = static_cast<std::size_t>(static_cast<const std::uint8_t*>(head.BaseAddress) + head.RegionSize - base);
+			const auto*       dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+			if (headRegion < sizeof(IMAGE_DOS_HEADER) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+				static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) > headRegion) {
+				return {};
+			}
+			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+			if (nt->Signature != IMAGE_NT_SIGNATURE) {
+				return {};
+			}
+			const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+			const std::size_t headersEnd = static_cast<std::size_t>(dos->e_lfanew) + offsetof(IMAGE_NT_HEADERS, OptionalHeader) +
+			                               nt->FileHeader.SizeOfOptionalHeader + nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
+			if (headersEnd > headRegion || headersEnd > imageSize) {
+				return {};
+			}
+			const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+			for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+				const std::size_t start = section->VirtualAddress;
+				const std::size_t size = section->Misc.VirtualSize != 0 ? section->Misc.VirtualSize : section->SizeOfRawData;
+				if (start >= imageSize || size == 0) {
+					continue;
+				}
+				const std::size_t end = std::min(start + size, imageSize);
+				const auto search = [&](std::size_t a_from, std::size_t a_to) {
+					CsLinearRules::SearchDllBytes(std::string_view(reinterpret_cast<const char*>(base + a_from), a_to - a_from), found);
+				};
+				std::size_t run = start;   // start of the current readable run
+				for (std::size_t p = start; p < end;) {
+					MEMORY_BASIC_INFORMATION mbi{};
+					if (VirtualQuery(base + p, &mbi, sizeof(mbi)) != sizeof(mbi)) {
+						return {};
+					}
+					const auto        regionEnd = static_cast<std::size_t>(static_cast<const std::uint8_t*>(mbi.BaseAddress) + mbi.RegionSize - base);
+					const std::size_t next = std::min(regionEnd, end);
+					if (next <= p) {
+						return {};
+					}
+					const bool readable = mbi.State == MEM_COMMIT && (mbi.Protect & kReadable) != 0 && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+					if (!readable) {
+						if (p > run) {
+							search(run, p);
+						}
+						run = next;
+					}
+					p = next;
+				}
+				if (end > run) {
+					search(run, end);
+				}
+			}
+			return found;
+		}
+
+		const std::pair<int, std::string>& CsVersion()
+		{
+			static const std::pair<int, std::string> version = ModuleVersion(GetModuleHandleW(L"CommunityShaders.dll"));
+			return version;
+		}
+
+		// Searched once, at the first read; the loaded DLL does not change while the game runs.
+		const CsLinearRules::DllStrings& CsDllStrings()
+		{
+			static const CsLinearRules::DllStrings strings = [] {
+				const auto s = ModuleStrings(GetModuleHandleW(L"CommunityShaders.dll"));
+				if (s.searched) {
+					logger::info("weather fog: CommunityShaders.dll {}: \"{}\" {}, \"{}\" {}, \"{}\" {}", CsVersion().second, CsLinearRules::kModeString,
+						s.mode ? "found" : "not found", CsLinearRules::kSwitchString, s.linearSwitch ? "found" : "not found",
+						CsLinearRules::kWithE11String, s.withEffects11 ? "found" : "not found");
+				} else {
+					logger::info("weather fog: CommunityShaders.dll {} could not be searched", CsVersion().second);
+				}
+				return s;
+			}();
+			return strings;
+		}
+
+		// What CS's Effects 11 preset search finds (it scans once, at boot: Effects11.cpp SetupResources), read once,
+		// with SettingsUser.json as at the first read (CS reads Presets.activePackId once, at boot).
+		CsLinearRules::File CsEffects11Preset(std::string_view a_user)
+		{
+			static const CsLinearRules::File preset = [&] {
+				const std::filesystem::path data = CsDir().parent_path().parent_path().parent_path();
+				const auto disk = CsLinearRules::ReadPresetDisk(CsDir(), data, data.parent_path(), a_user, CsLinearRules::SkipsCodePagePaths(CsDllStrings()));
+				const auto  found = CsLinearRules::Effects11Preset(disk);
+				const char* text = found == CsLinearRules::File::kMissing ? "none" :
+				                   found == CsLinearRules::File::kUnknown ? "unknown (a preset pack that may hold one, or a read error)" :
+				                   disk.activeLibraryPreset               ? "found (the library preset Presets.activePackId names)" :
+				                                                            "found";
+				logger::info("weather fog: CS Effects 11 preset on disk: {}", text);
+				return found;
+			}();
+			return preset;
+		}
+
+		// A CS feature's ini (Data/Shaders/Features): without it CS does not load the feature (Feature.cpp Load).
+		CsLinearRules::File CsFeatureIni(const wchar_t* a_name)
+		{
+			std::error_code ec;
+			const bool      found = std::filesystem::exists(CsDir().parent_path().parent_path().parent_path() / L"Shaders" / L"Features" / a_name, ec);
+			return ec ? CsLinearRules::File::kUnknown : found ? CsLinearRules::File::kPresent : CsLinearRules::File::kMissing;
+		}
+
 		void ReadCommunityShaders()
 		{
 			float csFactor = 1.0f;
@@ -166,16 +276,35 @@ namespace WeatherFog
 			}
 			const std::string def = ReadText(CsDefault());
 			const std::string user = ReadText(CsSettings());
+			// Linear Lighting: the rule follows the CS build (CsLinearRules.h); CS 1.9 and Open Shaders are read as before.
+			CsLinearRules::Input in;
+			in.user = user;
+			in.def = def;
+			in.dllStrings = CsDllStrings();
+			in.versionMajor = CsVersion().first;
+			in.versionText = CsVersion().second;
+			in.postProcessingIni = CsFeatureIni(L"PostProcessing.ini");
+			in.linearLightingIni = CsFeatureIni(L"LinearLighting.ini");
+			in.effects11Ini = CsFeatureIni(L"Effects11.ini");
+			in.effects11Preset = CsEffects11Preset(user);
+			const auto ll = CsLinearRules::Decide(in);
+			const bool llOn = ll.on;
+			colorSpace = llOn ? 1 : 0;
+			logger::info("weather fog: CS Linear Lighting {} ({}{}{})", llOn ? "on" : "off", ll.reason, ll.assumed.empty() ? "" : "; assumed: ", ll.assumed);
+			if (static bool said = false; !said && llOn && CsPreExposes()) {
+				said = true;
+				logger::warn("weather fog: this Community Shaders build pre-exposes the scene (PreExposure.hlsli found) and Linear "
+							 "Lighting is on: the fog's brightness is not matched to it yet and may look too bright or too dark");
+			}
 			if (def.empty() && user.empty()) {
-				logger::info("weather fog: CS settings not readable ({}, {}); CS link off", PathText(CsDefault()), PathText(CsSettings()));
+				logger::info("weather fog: CS settings not readable ({}, {}); CS height fog link off (Linear Lighting as above)", PathText(CsDefault()),
+					PathText(CsSettings()));
 				g_csFactor = csFactor;
 				g_autoColorSpace = colorSpace;
 				return;
 			}
-			// Fallbacks are CS's struct defaults (LinearLighting.h, ExponentialHeightFog.h; boot list: not disabled).
-			const bool   llDisabledAtBoot = CsValue(def, user, "Disable at Boot", "LinearLighting", 0.0) != 0.0;
-			const bool   llOn = !llDisabledAtBoot && CsValue(def, user, "Linear Lighting", "enableLinearLighting", 0.0) != 0.0;
-			colorSpace = llOn ? 1 : 0;
+			// Fallbacks are CS's struct defaults (ExponentialHeightFog.h; boot list: not disabled).
+			using CsLinearRules::CsValue;
 			const bool   ehfDisabledAtBoot = CsValue(def, user, "Disable at Boot", "ExponentialHeightFog", 0.0) != 0.0;
 			const bool   ehfOn = !ehfDisabledAtBoot && CsValue(def, user, "Exponential Height Fog", "enabled", 0.0) != 0.0;
 			const double density = CsValue(def, user, "Exponential Height Fog", "fogDensity", 0.005);
@@ -185,13 +314,8 @@ namespace WeatherFog
 			}
 			g_csFactor = csFactor;
 			g_autoColorSpace = colorSpace;
-			logger::info("weather fog: CS Linear Lighting {}, height fog {} (density {:.4f}, vanilla fog {}), CS factor {:.2f}",
-				llOn ? "on" : "off", ehfOn ? "on" : "off", density, noVanilla != 0.0 ? "off" : "on", csFactor);
-			if (static bool said = false; !said && llOn && CsPreExposes()) {
-				said = true;
-				logger::warn("weather fog: this Community Shaders build pre-exposes the scene (PreExposure.hlsli found) and Linear "
-							 "Lighting is on: the fog's brightness is not matched to it yet and may look too bright or too dark");
-			}
+			logger::info("weather fog: CS height fog {} (density {:.4f}, vanilla fog {}), CS factor {:.2f}", ehfOn ? "on" : "off", density,
+				noVanilla != 0.0 ? "off" : "on", csFactor);
 		}
 
 		WeatherRules::Params MakeParams()

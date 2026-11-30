@@ -9,6 +9,7 @@
 #include <d3d11.h>
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -35,12 +36,17 @@ public:
 	// One frame. a_heights may be null (no walls). a_pressureIterations Jacobi steps from a zero guess.
 	void Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
 		int a_pressureIterations);
+	// Multiple substeps in one frame with one ComputeGuard and one CSWall pass (a_heights and wallSlope stay unchanged across substeps).
+	void StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_cbs, int a_count, ID3D11ShaderResourceView* a_heights,
+		int a_pressureIterations);
 
 	[[nodiscard]] ID3D11ShaderResourceView* VelSrv() const { return _vel[_velCur].srv; }
 	[[nodiscard]] ID3D11ShaderResourceView* FogSrv() const { return _fog[_fogCur].srv; }
 	[[nodiscard]] ID3D11Texture2D*          FogTexture() const { return _fog[_fogCur].tex; }   // RG32F: x = rho, y = delta
 	[[nodiscard]] ID3D11ShaderResourceView* ColumnSrv() const { return _column.srv; }
 	[[nodiscard]] ID3D11Texture2D*          ColumnTexture() const { return _column.tex; }
+	// Bumped on every Create, Release, Reset, and BuildColumns so callers can detect column / upper changes.
+	[[nodiscard]] std::uint64_t             ColumnRevision() const { return _colRevision; }
 	// The tall layer (steam, pooled fog): H, W per texel, same grid as the columns.
 	[[nodiscard]] ID3D11ShaderResourceView* UpperSrv() const { return _upper.srv; }
 	[[nodiscard]] ID3D11Texture2D*          UpperTexture() const { return _upper.tex; }
@@ -59,7 +65,10 @@ public:
 		std::array<float, 4> a_look = { 0.0f, 0.0f, 0.0f, 0.0f },          // LookP: wisp amount, region value (RegionRules), height response (SurfaceResponse)
 		ID3D11ShaderResourceView* a_coarse = nullptr,                        // coarse pools (ground, depth), RG32F
 		std::array<float, 4> a_coarseGrid = { 0.0f, 0.0f, 0.0f, 0.0f },    // CoarseG: origin x, y, cell, size
-		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f }); // CoarseP: ground tolerance, depth limit
+		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f },  // CoarseP: ground tolerance, depth limit
+		std::uint64_t a_heightRev = 0);                                     // GPU height-texture revision (0 = always rebuild land cache)
+	[[nodiscard]] std::uint64_t LandCacheHits() const { return _landCacheHits; }
+	[[nodiscard]] std::uint64_t LandCacheMisses() const { return _landCacheMisses; }
 	// BankDensity (PlaceCB FluffP.x) for the next BuildColumns: 0 = the banks scale the height only (as before), 1 = W too.
 	void SetBankDensity(float a_value) { _bankDensity = a_value; }
 	// Projectile grooves CSColumn applies from the next BuildColumns on (StreakTracker.h); count 0 = none.
@@ -86,8 +95,21 @@ private:
 		kPressure,
 		kSubtract,
 		kAdvectFog,
+		kLandCache,
 		kColumn,
 		kKernelCount
+	};
+
+	struct LandCacheKey
+	{
+		ID3D11ShaderResourceView* heights{ nullptr };
+		std::uint64_t             heightRev{ 0 };
+		int                       res{ 0 };
+		std::array<float, 4>      grid{};
+		std::array<float, 4>      heightGrid{};
+		float                     heightSize{ 0.0f };
+		float                     wallSlope{ 0.0f };
+		bool operator==(const LandCacheKey&) const = default;
 	};
 
 	bool CreateTarget(ID3D11Device* a_device, DXGI_FORMAT a_format, Target& a_out);
@@ -108,8 +130,13 @@ private:
 	Target              _curl{};
 	Target              _wall{};
 	Target              _column{};
-	Target              _upper{};   // R32G32: tall layer H, W
-	Target              _relief{};  // R16: column height factor - 1 (CSColumn OutRelief)
+	Target              _upper{};      // R32G32: tall layer H, W
+	Target              _relief{};     // R16: column height factor - 1 (CSColumn OutRelief)
+	Target              _landCache{};  // R32G32B32A32: cached ground/known, hollow, flat, wallFade (CSLandCache -> CSColumn)
+	LandCacheKey        _landKey{};
+	bool                _landCacheValid{ false };
+	std::uint64_t       _landCacheHits{ 0 };
+	std::uint64_t       _landCacheMisses{ 0 };
 	int                 _velCur{ 0 };
 	int                 _fogCur{ 0 };
 	int                 _pressureCur{ 0 };
@@ -118,4 +145,5 @@ private:
 	bool                _ready{ false };
 	WindShaders::SimCB  _lastCb{};
 	float               _bankDensity{ 0.0f };
+	std::uint64_t       _colRevision{ 0 };
 };

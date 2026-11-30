@@ -32,6 +32,10 @@ namespace Settings
 	// calculation without changing it and log the pairs that include the player with the fog between them ("[FogSight]"
 	// lines), and write the hooked code beside the log. 0 = nothing hooked, no cost.
 	inline int       fogSightProbe{ 0 };
+	// [Debug] IndoorProbe (step 0 of the indoor fog, PLAN-indoor-1a.md Part A): 1 = log measurements of interior cells ("[Indoor]"
+	// lines) and write one dump per cell beside the log (GroundFogIndoor); draws nothing new. 2 = the same and hides the authored mist
+	// (culls each mist reference's root 3D, never Disable) for the save test of plan B4. Read at game start; 0 = nothing runs.
+	inline int       indoorProbe{ 0 };
 	// Fog sight ([Gameplay] FogSight, off by default; the hook is installed at game start when this or the probe is 1, and
 	// from then on both this and the strength follow the ini in play): an actor
 	// seen through the fog is seen in less light, by the fog on the line between the two, so sneaking through fog works as
@@ -113,6 +117,29 @@ namespace Settings
 	// [Render] SkySelfShade (2026-11-20, after roxorvic's fog-v3 SELF_SHADING = 1.65): 0 = off; above 0 = deep fog shades
 	// itself from sky light above using the undisturbed (settled) depth so wakes do not glow brighter than surrounding fog.
 	inline float     skySelfShade{ 1.65f };
+	// roxorvic fog-v3 port (2026-11-27, PLAN-roxorvic.md; every default keeps the old picture):
+	// [Render] FlowNoise: 0 = the 3D clumps slide with the base wind (as before); 1 = they move with the local air (velocity x
+	// shear x FlowNoiseSpeed), two phases half a period apart, faster at the layer's top than at its bottom (his FlowNoise, SHEAR).
+	inline int       flowNoise{ 0 };
+	// [Render] FlowNoiseSpeed: how fast the local air carries the clumps with FlowNoise 1 (his NoiseFlow slider, 1).
+	inline float     flowNoiseSpeed{ 1.0f };
+	// [Render] BillowShade: 0 = off; above 0 = a billow over the plain column shades the fog under it from the sky (his
+	// 4x5 BILLOW_SHADE 0.15). Needs SkySelfShade and FluffAmount above 0.
+	inline float     billowShade{ 0.0f };
+	// [Render] TopClumps: 0 = the top follows the noise linearly (as before); 1 = it sits flat on clumps and dips between
+	// them, within the linear top's own 10th to 90th percentile (his 4w3 TOP_NOISE window, not his full billow: FluffTop).
+	// The fog over the plain top in all is about as with 0, but just above it (about 1.10 - 1.15 H) somewhat more.
+	// 2 = his full billow over that window (the mapping before 36d6062; meant for the soft BodyProfiles).
+	inline int       topClumps{ 0 };
+	// [Render] BodyProfile: the low layer's height profile, each holding the column's W exactly (RaymarchShaders
+	// ProfileSpan): 2 (the default since 0.4.2, the author's choice of 2026-11-29 after a blind judging) = the far tier's
+	// profile (the exponential less its value at the top: reaches 0 there); 0 = the exponential cut at the top (the 0.4.1
+	// look); 1 = roxorvic's soft top (fades to nothing over the top's upper 80 %, ignores ProfileSteepness).
+	inline int       bodyProfile{ 2 };
+
+	// [Render] NoiseType: 0 = 32^3 value noise (as before); 1 = 64^3 Perlin-Worley clumps with Worley detail (his EnsureNoise),
+	// built on a worker thread the first time it is asked for.
+	inline int       noiseType{ 0 };
 	// [Render] EdgeTolerance (2026-11-20): relative depth tolerance for CompositeM's 3x3 upsample (0 = legacy 0.15; lower
 	// cuts fog bleeding over rock and actor silhouettes). 0.06 leaves about twice the pixels with no matching tap (0.85 %
 	// against 0.40 % at 0.15); with CompositeSplit on that costs about 0.09 ms (run n 2026-11-22; 0.2-0.3 ms without the
@@ -122,6 +149,9 @@ namespace Settings
 	// for pixels with matching taps (marks them in a stencil buffer of our own) and the full pass only for the rest. 0 = one
 	// pass as before.
 	inline int       compositeSplit{ 1 };
+	// [Render] FarFogHalfRes (2026-11-30): 1 = far layer and far pools computed at march resolution (kFarFogPS) and
+	// upsampled with up to 6 % depth match + exact SkyPixel match (edge/unmatched pixels fall back to full resolution); 0 = per screen pixel.
+	inline int       farFogHalfRes{ 1 };
 
 	// Render: wind-driven ground fog drawn by a screen raymarch through the fog columns around the player
 	inline float worldSize{ 12288.0f };  // fog field side, units (about 176 m); with simResolution 384 and heightResolution 193: 32-unit wind texels, 64-unit height cells
@@ -136,7 +166,7 @@ namespace Settings
 	inline int   colorSpace{ -1 };
 	inline float raymarchScale{ 0.5f };   // march resolution relative to the screen
 	inline int   raymarchSteps{ 24 };     // over the ray's stretch inside the fade circle (RaymarchShaders.h MarchPixel): a level ray from the field centre has 243-unit steps at WorldSize 12288
-	inline float profileSteepness{ 3.0f }; // fog density falls as exp(-a h/H) up the column (0 = even with height)
+	inline float profileSteepness{ 3.0f }; // fog density falls as exp(-a h/H) up the column (0 = even with height; BodyProfile 2: exp(-a h/H) - exp(-a))
 	// [Render] ThinFogStart, units from the eye: from here (all of it from twice this) thin low things (grass blades,
 	// bushes) take the fog of the ground right behind them (RaymarchShaders.h ThinShare). 0 = off; 600 is the value
 	// meant for release once the offline gates and a game test have passed (plan r12 step 2).

@@ -52,7 +52,41 @@ namespace FogSight
 		std::atomic<std::uint32_t> g_gen{ 0 };      // raised by Clear (any thread)
 		std::uint32_t              g_pendGen{ 0 };  // the generation the waiting copy was made in (render thread)
 		std::shared_ptr<Snapshot>  g_pendSnap;      // its buffers, kept between retries (3.5 MB at 384 x 384)
+		// Render-thread buffer pool: reuses Snapshot vectors once neither g_snap nor any detection thread holds a copy
+		// (use_count == 1 means only the pool owns it, so no other thread can acquire a reference).
+		std::array<std::shared_ptr<Snapshot>, 3> g_snapPool;
 		std::uint32_t g_worldspace{ 0 };   // of the last copy (render thread)
+
+		std::shared_ptr<Snapshot> AcquireSnap(const Snapshot& a_meta)
+		{
+			std::shared_ptr<Snapshot> out;
+			for (auto& slot : g_snapPool) {
+				if (slot && slot.use_count() == 1) {
+					std::atomic_thread_fence(std::memory_order_acquire);   // synchronize with the last detection-thread release
+					out = slot;
+					break;
+				}
+			}
+			if (!out) {
+				out = std::make_shared<Snapshot>();
+				for (auto& slot : g_snapPool) {
+					if (!slot) {
+						slot = out;
+						break;
+					}
+				}
+			}
+			// Copy all metadata via Snapshot copy while preserving the pooled vectors' heap capacity.
+			std::vector<float> col = std::move(out->col);
+			std::vector<float> up = std::move(out->up);
+			*out = a_meta;
+			out->col = std::move(col);
+			out->up = std::move(up);
+			const auto n = static_cast<std::size_t>(a_meta.res);
+			out->col.resize(n * n * 4);
+			out->up.resize(n * n * 2);
+			return out;
+		}
 
 		void ReleaseStaging()
 		{
@@ -94,9 +128,7 @@ namespace FogSight
 			}
 			// the snapshot's buffers before the Map, so a failed allocation cannot leave the textures mapped (Neon 2026-11-21)
 			if (!g_pendSnap) {
-				g_pendSnap = std::make_shared<Snapshot>(g_pend.meta);
-				g_pendSnap->col.resize(static_cast<std::size_t>(g_pend.meta.res) * g_pend.meta.res * 4);
-				g_pendSnap->up.resize(static_cast<std::size_t>(g_pend.meta.res) * g_pend.meta.res * 2);
+				g_pendSnap = AcquireSnap(g_pend.meta);
 			}
 			const auto& snap = g_pendSnap;
 			const auto  n = static_cast<std::size_t>(snap->res);
@@ -483,6 +515,8 @@ namespace FogSight
 		g_pend.meta.res = g_pend.res;
 		g_pend.meta.sigma = a_sigma;
 		g_pend.meta.steepness = a_steepness;
+		g_pend.meta.bodyProfile = Settings::bodyProfile;
+
 		g_pend.meta.upperSteepness = RaymarchShaders::kUpperSteepnessCpp;
 		g_pend.meta.worldspace = a_worldspace;
 		g_pend.meta.time = Now();

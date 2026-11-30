@@ -43,6 +43,7 @@ namespace
 		s.res = kRes;
 		s.sigma = kSigma;
 		s.steepness = 3.0f;
+		s.bodyProfile = 0;   // the cases below were written for the exponential cut (case 5 writes it out); 1 and 2 are set where tested
 		s.upperSteepness = 1.0f;
 		s.col.assign(static_cast<std::size_t>(kRes) * kRes * 4, 0.0f);
 		s.up.assign(static_cast<std::size_t>(kRes) * kRes * 2, 0.0f);
@@ -72,9 +73,9 @@ namespace
 			FogSight::Sample(a_s, a_s.up, 2, x, y, up);
 			const float h = static_cast<float>(a_from[2] + d[2] * t) - col[2] / col[3];
 			double      rho = 0.0;
-			if (col[0] >= 1.0f && col[1] > 0.0f && h >= 0.0f && h < col[0]) rho += col[3] * col[1] / (col[0] / 70.0) * FogSight::ProfileDensity(h, col[0], a_s.steepness);
+			if (col[0] >= 1.0f && col[1] > 0.0f && h >= 0.0f && h < col[0]) rho += col[3] * col[1] / (col[0] / 70.0) * FogSight::ProfileDensity(h, col[0], a_s.steepness, a_s.bodyProfile);
 			const float upH = up[0] / col[3];
-			if (upH >= 1.0f && up[1] > 0.0f && h >= 0.0f && h < upH) rho += up[1] / (upH / 70.0) * FogSight::ProfileDensity(h, upH, a_s.upperSteepness);
+			if (upH >= 1.0f && up[1] > 0.0f && h >= 0.0f && h < upH) rho += up[1] / (upH / 70.0) * FogSight::ProfileDensity(h, upH, a_s.upperSteepness, 0);
 			tau += a_s.sigma * rho * (len / kN) / 70.0;
 		}
 		return tau;
@@ -88,11 +89,11 @@ int RunFogSightChecks()
 	{   // 1. level lines through a uniform low layer and a uniform tall layer: the closed form
 		const auto   low = Flat(200.0f, 2.0f, 0.0f, 0.0f);
 		const float  a[3]{ -1000.0f, 100.0f, 50.0f }, b[3]{ 1000.0f, 100.0f, 50.0f };
-		const double wantLow = kSigma * 2.0 / (200.0 / 70.0) * FogSight::ProfileDensity(50.0f, 200.0f, 3.0f) * 2000.0 / 70.0;
+		const double wantLow = kSigma * 2.0 / (200.0 / 70.0) * FogSight::ProfileDensity(50.0f, 200.0f, 3.0f, 0) * 2000.0 / 70.0;
 		const double gotLow = FogSight::SightTau(low, a, b);
 		const auto   tall = Flat(0.0f, 0.0f, 400.0f, 1.0f);
 		const float  c[3]{ -1000.0f, 100.0f, 100.0f }, e[3]{ 1000.0f, 100.0f, 100.0f };
-		const double wantTall = kSigma * 1.0 / (400.0 / 70.0) * FogSight::ProfileDensity(100.0f, 400.0f, 1.0f) * 2000.0 / 70.0;
+		const double wantTall = kSigma * 1.0 / (400.0 / 70.0) * FogSight::ProfileDensity(100.0f, 400.0f, 1.0f, 0) * 2000.0 / 70.0;
 		const double gotTall = FogSight::SightTau(tall, c, e);
 		Check(Rel(gotLow, wantLow) < 1e-4 && Rel(gotTall, wantTall) < 1e-4 && wantLow > 0.1, "fog sight: level lines match the closed form",
 			"low layer " + F(gotLow) + " (closed form " + F(wantLow) + "), tall layer " + F(gotTall) + " (" + F(wantTall) + "), T " +
@@ -117,7 +118,57 @@ int RunFogSightChecks()
 		const float  a[3]{ -600.0f, -200.0f, 380.0f }, b[3]{ 700.0f, 300.0f, 12.0f };
 		const double got = FogSight::SightTau(s, a, b), want = FineTau(s, a, b);
 		Check(Rel(got, want) < 1e-3 && want > 0.05, "fog sight: a sloped line matches a fine sum", "tau " + F(got) + ", fine sum " + F(want) + ", relative error " + F(Rel(got, want)));
+		// BodyProfile 1 and 2 (2026-11-28): the same line against the fine sum of their own density, steepness 1.5; and the
+		// line down to the ground counts the same W-share as profile 0 straight down (each holds W)
+		std::string d;
+		bool        ok = true;
+		for (int shape = 1; shape <= 2; ++shape) {
+			auto p = s;
+			p.steepness = 1.5f;
+			p.bodyProfile = shape;
+			const double g = FogSight::SightTau(p, a, b), w = FineTau(p, a, b);
+			ok = ok && Rel(g, w) < 1e-3 && w > 0.05;
+			d += "profile " + std::to_string(shape) + ": tau " + F(g) + ", fine sum " + F(w) + "; ";
+		}
+		auto         v0 = Flat(200.0f, 2.0f, 0.0f, 0.0f), v1 = v0, v2 = v0;
+		v0.steepness = v1.steepness = v2.steepness = 1.5f;
+		v1.bodyProfile = 1;
+		v2.bodyProfile = 2;
+		const float  top[3]{ 10.0f, 20.0f, 400.0f }, down[3]{ 10.0f, 20.0f, 0.0f };
+		const double t0 = FogSight::SightTau(v0, top, down), t1 = FogSight::SightTau(v1, top, down), t2 = FogSight::SightTau(v2, top, down);
+		ok = ok && Rel(t1, t0) < 1e-4 && Rel(t2, t0) < 1e-4 && Rel(t0, kSigma * 2.0) < 1e-4;
+		Check(ok, "fog sight: BodyProfile 1 and 2 follow their own profile and keep W", d + "straight down: " + F(t0) + " / " + F(t1) + " / " + F(t2) + " (sigma x W " + F(kSigma * 2.0) + ")");
+		// Lines an actor's sightline mostly runs as (review of 52e5f0b), against the fine sum, 1e-3: level at 50 and a slight
+		// slope, 110 to 108 over 1300 units, take LayerTau's near-level branch (the midpoint density: each 1300 / 21 = 62-unit
+		// step climbs under 1e-3 x H = 0.2 units); an eye at 110 to a chest at 70 over 1319 units climbs 1.9 units a step and
+		// takes the ProfileSpan branch (review 2 of 52e5f0b: it was called near-level here before). The branch each line takes
+		// is checked from SightTau's own step (FogSightMath.h: ceil(length / kSampleSpacing) steps).
+		std::string dl;
+		bool        okl = true;
+		const float l0[3]{ -1000.0f, 40.0f, 50.0f }, l1[3]{ 1000.0f, -30.0f, 50.0f }, s0[3]{ -600.0f, -100.0f, 110.0f }, s1[3]{ 700.0f, -100.0f, 108.0f };
+		const float e0[3]{ -600.0f, -100.0f, 110.0f }, e1[3]{ 700.0f, 120.0f, 70.0f };
+		auto        stepDz = [](const float* a_a, const float* a_b) {
+            const float dx = a_b[0] - a_a[0], dy = a_b[1] - a_a[1], dz = a_b[2] - a_a[2];
+            const int   n = std::clamp(static_cast<int>(std::ceil(std::sqrt(dx * dx + dy * dy + dz * dz) / FogSight::kSampleSpacing)), 1, FogSight::kMaxSamples);
+            return std::fabs(dz) / n;
+		};
+		const float nearLimit = 1e-3f * 200.0f;
+		const bool  branches = stepDz(l0, l1) <= nearLimit && stepDz(s0, s1) <= nearLimit && stepDz(e0, e1) > nearLimit;
+		okl = okl && branches;
+		for (int shape = 1; shape <= 2; ++shape) {
+			auto p = Flat(200.0f, 2.0f, 0.0f, 0.0f);
+			p.steepness = 1.5f;
+			p.bodyProfile = shape;
+			const double gl = FogSight::SightTau(p, l0, l1), wl = FineTau(p, l0, l1), gs = FogSight::SightTau(p, s0, s1), ws = FineTau(p, s0, s1),
+						 ge = FogSight::SightTau(p, e0, e1), we = FineTau(p, e0, e1);
+			okl = okl && Rel(gl, wl) < 1e-3 && wl > 0.05 && Rel(gs, ws) < 1e-3 && ws > 0.05 && Rel(ge, we) < 1e-3 && we > 0.05;
+			dl += "profile " + std::to_string(shape) + ": level at 50 " + F(gl) + " (fine " + F(wl) + "), 110 -> 108 " + F(gs) + " (fine " + F(ws) + "), eye 110 -> chest 70 " +
+			      F(ge) + " (fine " + F(we) + "); ";
+		}
+		dl += "climb a step: level 0, 110 -> 108 " + F(stepDz(s0, s1)) + ", 110 -> 70 " + F(stepDz(e0, e1)) + " (near-level under " + F(nearLimit) + ")";
+		Check(okl, "fog sight: BodyProfile 1 and 2 on near-level lines (level at 50, 110 to 108) and a sloped sightline (eye 110 to chest 70)", dl);
 	}
+
 	{   // 4. a band of fog three texels wide across the line, and a known / unknown border: against the fine sum
 		auto band = Flat(200.0f, 0.0f, 0.0f, 0.0f);
 		for (int y = 0; y < kRes; ++y) {

@@ -9,6 +9,7 @@
 #include "GameFog.h"
 #include "FogRenderer.h"
 #include "GrassProbe.h"
+#include "IndoorProbe.h"
 #include "SelfTest.h"
 #include "Settings.h"
 
@@ -116,6 +117,7 @@ namespace Hooks
 				FogRenderer::NextFrame();  // the player view runs once per frame
 				GameFog::RunPending();     // a changed GameFogScale: written to the weather records here, on the main thread
 				GrassProbe::EndFrame();    // does nothing unless [Debug] GrassProbe installed it
+				if (IndoorProbe::Active()) IndoorProbe::Tick();   // [Debug] IndoorProbe, kept from game start
 				++g_order.waterCalls;
 				NoteEvent('W');
 				if (Settings::drawStage == Settings::DrawStage::kAfterWaterEffects) {
@@ -211,6 +213,7 @@ namespace Hooks
 	{
 		// 14 bytes per hooked call, up to 10 calls; [Debug] GrassProbe adds room for its own (GrassProbe.h).
 		SKSE::AllocTrampoline(Settings::grassProbe != 0 ? 256 + GrassProbe::kTrampolineBytes : 256);
+		IndoorProbe::Latch(Settings::indoorProbe);
 
 		const auto playerView = REL::RelocationID(35560, 36559).address();
 		const auto renderWorld = REL::RelocationID(99938, 106583).address();
