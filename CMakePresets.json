@@ -28,6 +28,12 @@
             "inherits": ["base"],
             "displayName": "Release",
             "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+        },
+        {
+            "name": "release-vr",
+            "inherits": ["base"],
+            "displayName": "Release (Skyrim VR)",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "GF_VR": "ON" }
         }
     ]
 }

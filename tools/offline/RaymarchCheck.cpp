@@ -7338,6 +7338,7 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 		ID3D11ShaderResourceView* testCoarse = nullptr;   // t5 for the probe (far pools)
 		float landGCb[4]{};       // RayCB landGrid (far layer's land table; zeros = none)
 		ID3D11ShaderResourceView* testLand = nullptr;     // t6 for the probe (far layer's land table)
+		float eyeXCb = 0.0f;      // RayCB stereo.x: where the scene area starts in the target (Skyrim VR's right eye)
 		auto setCb = [&](float a_scale) {
 			RaymarchShaders::RayCB rc{};
 			std::memcpy(rc.invViewProj, &inv, sizeof(rc.invViewProj));
@@ -7365,6 +7366,7 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 			rc.lowRes[0] = kSize * a_scale;
 			rc.lowRes[1] = kSize * a_scale;
 			rc.lowRes[2] = 1.0f / a_scale;
+			rc.stereo[0] = eyeXCb;
 			for (int c = 0; c < 3; ++c) {
 				rc.colorLow[c] = 1.0f;
 				rc.colorHigh[c] = 1.0f;
@@ -7502,6 +7504,96 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 		meanFog /= n;
 		Check(maxErr < 0.004f && meanFog > 0.05f, "composite matches its weighting",
 			"max |GPU - CPU| " + std::to_string(maxErr) + " over " + std::to_string(n) + " pixels, mean fog " + std::to_string(meanFog));
+		// Skyrim VR: the same scene as the right eye of a side-by-side target (double-wide depth and scene, the eye's
+		// area starting at x = kSize, RayCB body.z = kSize). The march must read the right half of the depth and the
+		// composite must land in the right half with the values the single-eye pass gave; the left half (near depth
+		// everywhere, i.e. another picture) must stay untouched.
+		{
+			const UINT wideW = kSize * 2;
+			D3D11_TEXTURE2D_DESC wd{};
+			wd.Width = wideW;
+			wd.Height = kSize;
+			wd.MipLevels = wd.ArraySize = 1;
+			wd.SampleDesc.Count = 1;
+			wd.Format = DXGI_FORMAT_R32_FLOAT;
+			wd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			std::vector<float> wide(static_cast<std::size_t>(wideW) * kSize, nearDepth);
+			for (UINT y = 0; y < kSize; ++y) {
+				for (UINT x = 0; x < kSize; ++x) wide[static_cast<std::size_t>(y) * wideW + kSize + x] = depthData[y * kSize + x];
+			}
+			D3D11_SUBRESOURCE_DATA    wi{ wide.data(), wideW * sizeof(float), 0 };
+			ID3D11Texture2D*          wideDepth = nullptr;
+			ID3D11ShaderResourceView* wideSrv = nullptr;
+			const bool                depthOk = SUCCEEDED(dev->CreateTexture2D(&wd, &wi, &wideDepth)) && wideDepth &&
+			                                    SUCCEEDED(dev->CreateShaderResourceView(wideDepth, nullptr, &wideSrv)) && wideSrv;
+			wd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			wd.BindFlags = D3D11_BIND_RENDER_TARGET;
+			ID3D11Texture2D*        wideScene = nullptr;
+			ID3D11RenderTargetView* wideRtv = nullptr;
+			const bool              sceneOk = SUCCEEDED(dev->CreateTexture2D(&wd, nullptr, &wideScene)) && wideScene &&
+			                                  SUCCEEDED(dev->CreateRenderTargetView(wideScene, nullptr, &wideRtv)) && wideRtv;
+			if (!depthOk || !sceneOk) {
+				Check(false, "VR right eye reads and draws its own half", "failed to allocate double-wide VR test textures");
+				SafeRelease(wideRtv);
+				SafeRelease(wideScene);
+				SafeRelease(wideSrv);
+				SafeRelease(wideDepth);
+			} else {
+				ID3D11ShaderResourceView* const flatSrv = depthSrv;
+				depthSrv = wideSrv;   // marchInto binds depthSrv
+				eyeXCb = static_cast<float>(kSize);
+				setCb(0.5f);
+				marchInto(lowRtv, lowW);
+				const auto lowRight = ReadF32(dev, ctx, lowTex, lowW, lowW, 4);
+				ctx->ClearRenderTargetView(wideRtv, black);
+				D3D11_VIEWPORT eyeVp{ static_cast<float>(kSize), 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1 };
+				ctx->RSSetViewports(1, &eyeVp);
+				ctx->OMSetRenderTargets(1, &wideRtv, nullptr);
+				ctx->OMSetBlendState(blend, black, 0xFFFFFFFF);
+				ctx->PSSetShader(comp, nullptr, 0);
+				ID3D11ShaderResourceView* compIn[3]{ wideSrv, sim.ColumnSrv(), lowSrv };
+				ctx->PSSetShaderResources(0, 3, compIn);
+				ctx->Draw(3, 0);
+				ctx->PSSetShaderResources(0, 3, none);
+				ctx->OMSetBlendState(nullptr, black, 0xFFFFFFFF);
+				depthSrv = flatSrv;
+				eyeXCb = 0.0f;
+
+				D3D11_TEXTURE2D_DESC sdsc{};
+				wideScene->GetDesc(&sdsc);
+				sdsc.Usage = D3D11_USAGE_STAGING;
+				sdsc.BindFlags = 0;
+				sdsc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+				ID3D11Texture2D* st = nullptr;
+				float            lowErr = 0.0f, eyeErr = 1.0f, leftMax = 1.0f;
+				for (std::size_t i = 0; i < low.size() && i < lowRight.size(); ++i) lowErr = std::max(lowErr, std::fabs(low[i] - lowRight[i]));
+				D3D11_MAPPED_SUBRESOURCE mm{};
+				if (SUCCEEDED(dev->CreateTexture2D(&sdsc, nullptr, &st)) && st) {
+					ctx->CopyResource(st, wideScene);
+					if (SUCCEEDED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &mm))) {
+						eyeErr = leftMax = 0.0f;
+						for (UINT y = 0; y < kSize; ++y) {
+							const auto* row = reinterpret_cast<const std::uint16_t*>(static_cast<const std::uint8_t*>(mm.pData) + y * mm.RowPitch);
+							for (UINT x = 0; x < kSize; ++x) {
+								leftMax = std::max(leftMax, std::fabs(HalfToFloat(row[x * 4])));
+								// every pixel, the ones that march their own ray included (their noise goes by the eye's own pixel)
+								eyeErr = std::max(eyeErr, std::fabs(HalfToFloat(row[(kSize + x) * 4]) - scene[y * kSize + x]));
+							}
+						}
+						ctx->Unmap(st, 0);
+					}
+				}
+				Check(lowRight.size() == low.size() && lowErr < 1e-5f && eyeErr < 1e-3f && leftMax == 0.0f,
+					"VR right eye reads and draws its own half",
+					"march vs the single-eye march max " + std::to_string(lowErr) + ", composite vs the single-eye composite max " + std::to_string(eyeErr) +
+						" over the whole eye, left half max " + std::to_string(leftMax));
+				SafeRelease(st);
+				SafeRelease(wideRtv);
+				SafeRelease(wideScene);
+				SafeRelease(wideSrv);
+				SafeRelease(wideDepth);
+			}
+		}
 		// Backlit glow: with the sun straight ahead the fog brightens (white sun, strength 0.3, g 0.6: up to 1.5 x 0.3 over
 		// the plain colour, times alpha); with the sun behind the camera it does not change.
 		{
@@ -8536,10 +8628,12 @@ void ProfileMain(uint3 id : SV_DispatchThreadID)
 			// scratchpad fogbody, BodyIdentity)
 			RaymarchShaders::RayCB rcBodyJunk = rcRef;
 			rcBodyJunk.body[1] = 7.0f;
-			rcBodyJunk.body[2] = -3.0f;
+			// stereo[0] is eyeX (VR right-eye target X offset, read by ReadSceneDepth in march); keep it 0 here
+			// body[2] is indoorMode (read by IsIndoor()); keep it 0 here
 			rcBodyJunk.body[3] = 0.5f;
+			rcBodyJunk.stereo[1] = -3.0f;
 			const auto imgBodyJunk = runMarch(rcBodyJunk, colSrv, vel0Srv, fog0Srv);
-			Check(imgRef == imgBodyJunk, "BodyProfile 0 leaves the march bit for bit whatever the rest of its slot holds", imgRef == imgBodyJunk ? "identical" : "differs");
+			Check(imgRef == imgBodyJunk, "BodyProfile 0 leaves the march bit for bit whatever the unused body slots hold", imgRef == imgBodyJunk ? "identical" : "differs");
 
 			auto meanBright = [&](const std::vector<float>& a_img) {
 				double s = 0.0;

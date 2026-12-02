@@ -29,8 +29,9 @@ the shipped ini back (the old one is kept as `GroundFog.ini.bak`).
 ## Requirements
 
 - SKSE64 and Address Library for SKSE Plugins.
-- Runtimes: built for Skyrim SE and AE through CommonLibSSE-NG. Run by the author on 1.6.1170; 1.7.104 loaded and
-  drew fog in a short test. Skyrim VR is not built from this branch.
+- Runtimes: built for Skyrim SE and AE through CommonLibSSE-NG (run by the author on 1.6.1170; 1.7.104 loaded and
+  drew fog in a short test). Skyrim VR is built from the same source with the `release-vr` preset (verified offline;
+  not yet tested on a VR headset by the author).
 - Optional: powerofthree's Tweaks, for region and worldspace names in the log and for EditorID keys in the ini.
 - Optional: SKSE Menu Framework 3, for the in-game settings page.
 - `[Gameplay] FogSight` was read from and run on 1.6.1170 only. On other runtimes it looks for the same calls and
@@ -67,7 +68,7 @@ Offline tools in `tools/offline` (none of them needs the game):
   columns; `RaymarchShaders.h` is the march and the composite; `PlacementRules.h`, `RegionRules.h`,
   `WorldspaceRules.h`, `WeatherRules.h` and `FogConditions.h` decide where and when fog forms; `Hooks.cpp` and
   `CallScan.cpp` find the draw points.
-- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 37 files) as shipped.
+- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 41 files) as shipped.
 - `extern/CommonLibSSE-NG` submodule (alandtse/CommonLibVR, v16.1.0).
 
 ## License
@@ -101,4 +102,5 @@ as well. Version 0.1.0 of the mod was built against the older MIT-licensed Commo
 - powerofthree: the `GetFormEditorID` export of po3 Tweaks, called for names when it is installed; and Enhanced
   Invisibility and Papyrus Extender (both GPL-3.0), which showed where the game computes detection: `FogSight` hooks
   the perk entry point call inside that function.
+- paweljarosz, `zelda-fog-defold` (MIT): inspiration for outdoor alternating wake eddies behind moving actors (`ActorEddies`).
 - CommonLibSSE-NG contributors.

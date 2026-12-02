@@ -52,7 +52,7 @@ namespace SelfTest
 		if (!Settings::selfTest) {
 			return;
 		}
-		const bool effectsChosen = Settings::drawStage == Settings::DrawStage::kBeforeEffects;
+		const bool effectsChosen = Settings::drawStage != Settings::DrawStage::kAfterWaterEffects;
 		ReportSite(Hooks::Effects(), effectsChosen);
 		ReportSite(Hooks::Water(), !effectsChosen);
 		Info("Community Shaders", GetModuleHandleW(L"CommunityShaders.dll") ? "loaded" : "not loaded");
@@ -75,7 +75,7 @@ namespace SelfTest
 		logger::info("[SELFTEST] ---- report after {} calls outdoors ----", worldCalls);
 		logger::info("[SELFTEST] INFO fog sight probe : {}", FogSight::Status());
 
-		const bool effectsChosen = Settings::drawStage == Settings::DrawStage::kBeforeEffects;
+		const bool effectsChosen = Settings::drawStage != Settings::DrawStage::kAfterWaterEffects;
 		const auto& site = effectsChosen ? Hooks::Effects() : Hooks::Water();
 		const auto& order = Hooks::Order();
 		const auto  stageCalls = effectsChosen ? order.effectsCalls : order.waterCalls;

@@ -5,6 +5,7 @@
 #include "WeatherFog.h"
 #include "Hooks.h"
 #include "IndoorProbe.h"
+#include "InteriorGate.h"
 #include "SelfTest.h"
 #include "WindField.h"
 #include "Settings.h"
@@ -51,6 +52,7 @@ namespace
 		case SKSE::MessagingInterface::kDataLoaded:
 			WindField::RegisterEvents();
 			if (IndoorProbe::Active()) IndoorProbe::Register();   // as kept at game start by Hooks::Install
+			if (InteriorGate::Active()) InteriorGate::Register();   // likewise ([Interior] Enable)
 			// Asked for here, written by the first frame's render hook on the main thread (GameFog::RunPending): this
 			// message can arrive on the game's loading thread. 1 = records untouched.
 			GameFog::RequestApply(Settings::gameFogScale);
@@ -63,6 +65,12 @@ namespace
 			FogRenderer::Reset();
 			WindField::Reset();
 			if (IndoorProbe::Active()) IndoorProbe::Reset();   // [Debug] IndoorProbe: a load into the same interior is measured again
+			if (InteriorGate::Active()) InteriorGate::Reset();   // and decided again
+			break;
+		case SKSE::MessagingInterface::kPostLoadGame:
+			// Again once the load is done: a Tick between kPreLoadGame and the real cell swap could have decided the old cell
+			// (same id as the loaded one) from the state before the load (code review of caff8ba). The gate only.
+			if (InteriorGate::Active()) InteriorGate::Reset();
 			break;
 		default:
 			break;
@@ -78,13 +86,28 @@ SKSEPluginInfo(
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SetupLog();
-	// Skyrim VR (runtime 1.4.x) is not supported: this build has no VR addresses. Decline before anything looks one up.
-	if (const auto runtime = a_skse->RuntimeVersion(); runtime[0] == 1 && runtime[1] == 4) {
-		logger::error("GroundFog does not support Skyrim VR (runtime {}); not loaded", runtime.string());
+	// Skyrim VR is runtime 1.4.x. Each build knows only its own game's addresses, so each declines the other game
+	// before anything looks one up.
+	const bool vrRuntime = a_skse->RuntimeVersion()[0] == 1 && a_skse->RuntimeVersion()[1] == 4;
+#if defined(EXCLUSIVE_SKYRIM_VR)
+	if (!vrRuntime) {
+		logger::error("this is the Skyrim VR build of GroundFog (runtime {} is not VR); install the SE/AE file instead. Not loaded",
+			a_skse->RuntimeVersion().string());
 		return false;
 	}
+#else
+	if (vrRuntime) {
+		logger::error("this GroundFog build does not support Skyrim VR (runtime {}); install the VR file instead. Not loaded",
+			a_skse->RuntimeVersion().string());
+		return false;
+	}
+#endif
 	SKSE::Init(a_skse, false);  // false: keep our own log set up above
+#if defined(EXCLUSIVE_SKYRIM_VR)
+	logger::info("GroundFog 0.4.2 (Skyrim VR) loading on runtime {}", a_skse->RuntimeVersion().string());
+#else
 	logger::info("GroundFog 0.4.2 loading on runtime {}", a_skse->RuntimeVersion().string());
+#endif
 
 	Settings::Load();
 	if (Settings::enable) {

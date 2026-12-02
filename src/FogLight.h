@@ -80,17 +80,51 @@ namespace FogLight
 		return t * t * (3.0f - 2.0f * t);
 	}
 
+	// Direct sunlight transmission through sky weather flags (priority: rain > snow > cloudy > pleasant).
+	// Null/missing weather preserves clear-sky behaviour (1.0); a weather with none of the four flags uses 0.5.
+	inline float WeatherSunShare(bool a_rainy, bool a_snow, bool a_cloudy, bool a_pleasant, bool a_hasWeather = true)
+	{
+		if (!a_hasWeather) return 1.0f;
+		if (a_rainy) return 0.0f;
+		if (a_snow) return 0.10f;
+		if (a_cloudy) return 0.30f;
+		if (a_pleasant) return 1.0f;
+		return 0.5f;
+	}
+
 	// Weight of the direct sun in the fog's colour: its share of the light, times how much of the layer the sun
-	// reaches, times a_day (0 at night, when the "sun" light may be the moon), times the user's a_sunMix (1 = as is).
-	inline float SunWeight(float a_elevationDeg, float a_day, float a_sunMix)
+	// reaches, times a_day (0 at night, when the "sun" light may be the moon), times the weather's direct-sun
+	// transmission (0 in rain, 0.1 in snow, 0.3 under cloud, 1 clear), times the user's a_sunMix (1 = as is).
+	inline float SunWeight(float a_elevationDeg, float a_day, float a_sunMix, float a_weatherShare = 1.0f)
 	{
 		const float reached = SunReach(a_elevationDeg);
-		return std::clamp(DirectShare(a_elevationDeg) * reached * std::clamp(a_day, 0.0f, 1.0f) * a_sunMix, 0.0f, 1.0f);
+		const float weather = std::clamp(std::isfinite(a_weatherShare) ? a_weatherShare : 1.0f, 0.0f, 1.0f);
+		return std::clamp(DirectShare(a_elevationDeg) * reached * std::clamp(a_day, 0.0f, 1.0f) * weather * a_sunMix, 0.0f, 1.0f);
+	}
+
+	namespace detail
+	{
+		inline Rgb SafeChroma(const Rgb& a_src, float a_srcLum, bool a_bad, float a_targetLum, float a_maxGain, float& a_gain)
+		{
+			constexpr float kBlack = 1e-5f;
+			if (a_bad || !(a_srcLum > kBlack)) {
+				a_gain = 1.0f;
+				return { 1.0f, 1.0f, 1.0f };
+			}
+			Rgb c{ a_src[0] / a_srcLum, a_src[1] / a_srcLum, a_src[2] / a_srcLum };
+			a_gain = a_targetLum / a_srcLum;
+			const float sGain = a_gain > a_maxGain ? (a_maxGain / a_gain) : 1.0f;
+			const float peak = std::max({ c[0], c[1], c[2] });
+			const float sPeak = peak > kMaxChromaPeak ? ((kMaxChromaPeak - 1.0f) / (peak - 1.0f)) : 1.0f;
+			const float s = std::clamp(std::min(sGain, sPeak), 0.0f, 1.0f);
+			for (std::size_t i = 0; i < 3; ++i) c[i] = 1.0f + (c[i] - 1.0f) * s;
+			return c;
+		}
 	}
 
 	// The fog's colour: the sky's and the sun's chromaticities mixed by a_sunWeight, at luminance a_luminance.
-	// A black input light (luminance ~ 0) has no chromaticity: the other light's is used, or grey when both are black.
-	// Any light with negative/non-finite channels falls back to neutral grey chroma so corrupted inputs cannot tint the fog.
+	// A black or corrupted input light falls back to neutral grey chroma while preserving the requested a_sunWeight
+	// (so rain/shade with a_sunWeight = 0 never resurrects sunlight hue when ambient is black; Codex review 2026-12-02).
 	// Optional a_outGain receives the largest luminance boost (lum / sourceLum) applied to an active light (for logs).
 	inline Rgb Colour(const Rgb& a_sky, const Rgb& a_sun, float a_sunWeight, float a_luminance, float* a_outGain = nullptr,
 		float a_maxGain = kMaxChromaGain)
@@ -105,27 +139,12 @@ namespace FogLight
 		const float     lu = Luminance(sunS);
 		float           w = std::clamp(std::isfinite(a_sunWeight) ? a_sunWeight : 0.0f, 0.0f, 1.0f);
 		if (!sunBad && !(lu > kBlack)) w = 0.0f;
-		if (!skyBad && !(ls > kBlack)) w = (lu > kBlack || sunBad) ? 1.0f : 0.0f;
 		const float maxGain = std::isfinite(a_maxGain) && a_maxGain > 0.0f ? a_maxGain : kMaxChromaGain;
 
-		auto chromaOf = [&](const Rgb& a_src, float a_srcLum, bool a_bad, float& a_gain) -> Rgb {
-			if (a_bad || !(a_srcLum > kBlack)) {
-				a_gain = 1.0f;
-				return { 1.0f, 1.0f, 1.0f };
-			}
-			Rgb c{ a_src[0] / a_srcLum, a_src[1] / a_srcLum, a_src[2] / a_srcLum };
-			a_gain = lum / a_srcLum;
-			const float sGain = a_gain > maxGain ? (maxGain / a_gain) : 1.0f;
-			const float peak = std::max({ c[0], c[1], c[2] });
-			const float sPeak = peak > kMaxChromaPeak ? ((kMaxChromaPeak - 1.0f) / (peak - 1.0f)) : 1.0f;
-			const float s = std::clamp(std::min(sGain, sPeak), 0.0f, 1.0f);
-			for (std::size_t i = 0; i < 3; ++i) c[i] = 1.0f + (c[i] - 1.0f) * s;
-			return c;
-		};
 		float     gainSky = 1.0f;
 		float     gainSun = 1.0f;
-		const Rgb skyC = chromaOf(skyS, ls, skyBad, gainSky);
-		const Rgb sunC = chromaOf(sunS, lu, sunBad, gainSun);
+		const Rgb skyC = detail::SafeChroma(skyS, ls, skyBad, lum, maxGain, gainSky);
+		const Rgb sunC = detail::SafeChroma(sunS, lu, sunBad, lum, maxGain, gainSun);
 		if (a_outGain) {
 			*a_outGain = std::max(w < 1.0f ? gainSky : 1.0f, w > 0.0f ? gainSun : 1.0f);
 		}
@@ -134,5 +153,44 @@ namespace FogLight
 			out[c] = lum * ((1.0f - w) * skyC[c] + w * sunC[c]);
 		}
 		return out;
+	}
+
+	// Optional chroma adjustments applied after Colour (order: FogColorMatch -> ColorSaturation, preserving luminance):
+	//   a_match      (0..1): blends the fog's chromaticity toward the game's near distance-fog colour (kFogNear), when valid and non-black.
+	//   a_saturation (0..1): scales chromaticity toward neutral grey (convex combination, so luminance, non-negativity and peak cap hold).
+	// Defaults (match = 0, saturation = 1) return a_color bit-identically.
+	inline Rgb ApplyColorOptions(const Rgb& a_color, const Rgb& a_fogNear, bool a_fogNearBad, float a_match, float a_saturation,
+		float a_maxGain = kMaxChromaGain)
+	{
+		const float match = std::clamp(std::isfinite(a_match) ? a_match : 0.0f, 0.0f, 1.0f);
+		const float sat = std::clamp(std::isfinite(a_saturation) ? a_saturation : 1.0f, 0.0f, 1.0f);
+		if (match <= 0.0f && sat >= 1.0f) {
+			return a_color;
+		}
+		constexpr float kBlack = 1e-5f;
+		const float     lum = Luminance(a_color);
+		if (!std::isfinite(lum) || !(lum > kBlack)) {
+			return a_color;
+		}
+		Rgb chroma{ a_color[0] / lum, a_color[1] / lum, a_color[2] / lum };
+		if (match > 0.0f && !a_fogNearBad) {
+			bool        fnBad = false;
+			const Rgb   fnS = Sanitize(a_fogNear, &fnBad);
+			const float lf = Luminance(fnS);
+			if (!fnBad && lf > kBlack) {
+				const float maxGain = std::isfinite(a_maxGain) && a_maxGain > 0.0f ? a_maxGain : kMaxChromaGain;
+				float       dummyGain = 1.0f;
+				const Rgb   fnC = detail::SafeChroma(fnS, lf, false, lum, maxGain, dummyGain);
+				for (std::size_t c = 0; c < 3; ++c) {
+					chroma[c] = chroma[c] + (fnC[c] - chroma[c]) * match;
+				}
+			}
+		}
+		if (sat < 1.0f) {
+			for (std::size_t c = 0; c < 3; ++c) {
+				chroma[c] = 1.0f + (chroma[c] - 1.0f) * sat;
+			}
+		}
+		return { lum * chroma[0], lum * chroma[1], lum * chroma[2] };
 	}
 }

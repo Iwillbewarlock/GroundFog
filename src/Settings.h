@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GateRule.h"
+
 // Values read from Data/SKSE/Plugins/GroundFog.ini at load. Defaults are the PLAN.md section 11
 // starting values (game units; 1 unit is about 1.43 cm, not verified).
 namespace Settings
@@ -7,13 +9,14 @@ namespace Settings
 	enum class DrawStage : int
 	{
 		kBeforeEffects = 0,     // just before BSShaderAccumulator::RenderEffects is called
-		kAfterWaterEffects = 1  // just after Main_RenderWaterEffects returns
+		kAfterWaterEffects = 1, // just after Main_RenderWaterEffects returns
+		kAfterEffects = 2       // just after BSShaderAccumulator::RenderEffects returns (experimental)
 	};
 
 	inline bool      enable{ true };
 	inline bool      selfTest{ false };
 	inline bool      profiler{ false };
-	inline DrawStage drawStage{ DrawStage::kBeforeEffects };
+	inline DrawStage drawStage{ DrawStage::kAfterEffects };
 	// 0 = normal. 1 = plain magenta wherever the near-field fog is (raymarch composite). 2 = every pixel marches its
 	// own ray at full resolution, 64 steps (CompositeM; diagnosis only, heavy). 3 = the same at RaymarchSteps: 0 against
 	// 3 shows what the half-resolution upsampling changes, 3 against 2 what the step count changes.
@@ -36,6 +39,16 @@ namespace Settings
 	// lines) and write one dump per cell beside the log (GroundFogIndoor); draws nothing new. 2 = the same and hides the authored mist
 	// (culls each mist reference's root 3D, never Disable) for the save test of plan B4. Read at game start; 0 = nothing runs.
 	inline int       indoorProbe{ 0 };
+	// [Interior] (indoor fog, DESIGN-indoor-1a-draw.md). Enable: latched at game start (InteriorGate::Latch); 0 = nothing runs.
+	// Style: 1 realistic cave, 2 atmospheric (optional upper haze), 3 hybrid default. ResidentialFog: rule-allowed residential/civic
+	// cells get fog; 0 = off. [InteriorCells]: Interior().cells.
+	inline bool      interiorEnable{ false };
+	inline int       interiorStyle{ 3 };
+	inline bool      interiorResidentialFog{ GateRule::kResidentialFogDefault };
+	inline float     interiorWorldSize{ 6144.0f };
+	inline float     interiorDensityScale{ 1.0f };
+	inline float     interiorHeightScale{ 1.0f };
+	inline float     interiorVanillaMistSuppression{ 0.6f };
 	// Fog sight ([Gameplay] FogSight, off by default; the hook is installed at game start when this or the probe is 1, and
 	// from then on both this and the strength follow the ini in play): an actor
 	// seen through the fog is seen in less light, by the fog on the line between the two, so sneaking through fog works as
@@ -140,6 +153,9 @@ namespace Settings
 	// [Render] NoiseType: 0 = 32^3 value noise (as before); 1 = 64^3 Perlin-Worley clumps with Worley detail (his EnsureNoise),
 	// built on a worker thread the first time it is asked for.
 	inline int       noiseType{ 0 };
+	// [Render] NoiseOneFetch (roxorvic NOISE_ONE_FETCH, 2026-12-01): 1 = bake detail octave into G channel at the same tile
+	// coordinate (12/24 cells/tile on 64^3) so FluffNoiseAt reads R+G in 1 3D fetch (halves 3D texture reads); 0 = legacy 2-fetch.
+	inline int       noiseOneFetch{ 1 };
 	// [Render] EdgeTolerance (2026-11-20): relative depth tolerance for CompositeM's 3x3 upsample (0 = legacy 0.15; lower
 	// cuts fog bleeding over rock and actor silhouettes). 0.06 leaves about twice the pixels with no matching tap (0.85 %
 	// against 0.40 % at 0.15); with CompositeSplit on that costs about 0.09 ms (run n 2026-11-22; 0.2-0.3 ms without the
@@ -159,6 +175,8 @@ namespace Settings
 	inline float opacity{ 0.18f };   // per metre; 1.4 was a white wall at eye height (Blender render 2026-11-07)
 	inline float brightness{ 1.0f };
 	inline float sunMix{ 1.0f };   // multiplies the direct sun's weight in the fog colour (FogLight.h): 1 = as the light is, 0 = sky colour only
+	inline float colorSaturation{ 1.0f };   // [Render] ColorSaturation (0..1): 1 = weather chroma as lit, 0 = neutral grey
+	inline float fogColorMatch{ 0.0f };     // [Render] FogColorMatch (0..1): blends outdoor fog chromaticity toward the game's near distance fog (kFogNear)
 	inline float fogPower{ 1.0f };
 	inline float fogMax{ 1.0f };
 	// Fog colour space: -1 = auto (linear when Community Shaders Linear Lighting is on), 0 = weather colours as given,
@@ -226,10 +244,14 @@ namespace Settings
 	// (0.15..0.35 -> 0.35) and softly feather out toward steep rock/cliff walls.
 	inline float placeSlopeAttenuation{ 1.0f };
 	inline float placeLand{ 0.7f };
+	inline bool  placeTextureBlend{ true };         // [Placement] TextureBlend: 1 = blend outdoor land fog from TESObjectLAND vertex percents
+	inline float placeTextureBlendStrength{ 1.0f }; // [Placement] TextureBlendStrength: contrast of non-marsh landscape texture families (0..2)
 	inline float placeSteamHeight{ 150.0f };   // units of steam column per unit of steam (0 = old: steam only thickens the layer)
 	inline float placeSteamDensity{ 2.0f };   // photos: hot-spring plumes turn opaque within 1-3 m
 	inline float condEvaporation{ 0.2f };
 	inline float condNightCold{ 0.13f };   // [Conditions] NightCold: FogConditions::Params::nightCold (no survival mod: added to the month's cold at night)
+	inline float condRandomDayChance{ 1.0f };   // [Conditions] RandomDayChance (0..1): share of calendar days with radiation fog (1 = every day)
+	inline bool  placeWaterAndMarshOnly{ false };   // [Placement] WaterAndMarshOnly: 1 = fog only on water, marshes and shores (excludes dry land and pools)
 	inline float placePoolRadius{ 1500.0f };   // units per closing pass (fills hollows up to 2x this wide); 0 = off
 	inline float placePoolMaxDepth{ 280.0f };
 	inline float placePoolMinVisibility{ 83.0f };   // [Placement] PoolMinVisibility: metres inside a pool at the densest (0 = no floor)
@@ -287,6 +309,9 @@ namespace Settings
 	inline float actorPushWalk{ 0.3f };      // share of actorPush a walker already gets: 0.3 x 0.35 -> the path thins to about 90 %
 	inline float actorPushMinSpeed{ 220.0f }; // units/s; the running push starts here and is full at 1.5 x; the walker's share fades in from 0.18 x to 0.36 x (about 40 to 79 at 220)
 	inline float wakeEvaporate{ 0.7f };      // [Wind] WakeEvaporate: fog evaporated in a moving body's wake, on its path: exp(-this x the push's gate), never under 0.15 x the layer by the wake alone (0 = off; 0.7 the test value, DEBUG-LEDGER.md 2026-11-14 15:xx)
+	// [Wind] ActorEddies (2026-12-01, inspired by paweljarosz/zelda-fog-defold MIT): alternating von Karman swirls shed behind
+	// walking/running actors outdoors (0 = off, 1 = default strength, up to 2).
+	inline float actorEddies{ 1.0f };
 	inline int   fogSampling{ 0 };          // [Wind] FogSampling: how CSAdvectFog reads the carried fog: 0 = bilinear (as before), 1 = Catmull-Rom held to the 4 nearest texels, on the thin side only and only in air a body drags (WindShaders.h)
 	inline float blastDepth{ 4.0f };         // divergence integrated over an impact's pulse: the fog at the centre thins to about exp(-this)
 	inline float blastDuration{ 0.6f };      // s: length of an impact's pulse
@@ -304,6 +329,9 @@ namespace Settings
 	inline float projectileSpellRadius{ 80.0f };  // units: a spell projectile's groove (fire 1.25 x)
 	inline float projectileDuration{ 2.5f };      // s until an arrow's groove has closed
 	inline float projectileFireThin{ 0.5f };      // a fire projectile also thins the fog under its path by up to this share
+	// Skyrim VR only ([Wind] VRProjectileHooks, read at game start): 0 = skip unverified projectile/explosion vtable
+	// hooks (0xBD / 0xA2); 1 = install them anyway (experimental, user opt-in). Ignored on SE/AE.
+	inline int   vrProjectileHooks{ 0 };
 	// Test option (2026-11-20): 0 = the groove from the top (V, as built), 1 = round tubes through the fog along the flights,
 	// fog left over and under them (O; the march cuts them, RaymarchShaders TubeSetup / TubeCut; design v4).
 	// ProjectileTunnelRadius = the tube's radius (fire 1.25 x); it closes over the groove's time.
@@ -332,6 +360,17 @@ namespace Settings
 	inline int   heightRetriesPerFrame{ 64 };
 
 	void Load();
+
+	// What the interior gate reads, copied under the settings lock (the ini is re-read on the render thread). Generation()
+	// counts loads: when it changed, Interior() may have.
+	struct InteriorConfig
+	{
+		bool               residentialFog{ GateRule::kResidentialFogDefault };
+		GateRule::CellList cells;
+		bool               operator==(const InteriorConfig&) const = default;
+	};
+	InteriorConfig Interior();
+	unsigned       Generation();
 
 	// Thread-safe copies of raw ini text (the ini is re-read on the render thread).
 	std::string GetString(const char* a_section, const char* a_key, const char* a_default);

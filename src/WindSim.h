@@ -24,6 +24,7 @@ public:
 	static std::vector<ShaderCache::Job> ShaderJobs(int a_fogSampling = 0);   // what Create compiles, for the background compile
 	void Release();
 	[[nodiscard]] bool Ready() const { return _ready; }
+	[[nodiscard]] bool IndoorLandReady() const { return _indoorLandReady; }
 	[[nodiscard]] int  Resolution() const { return _res; }
 	[[nodiscard]] int  FogSampling() const { return _fogSampling; }
 
@@ -34,13 +35,19 @@ public:
 	void Shift(ID3D11DeviceContext* a_ctx, int a_sx, int a_sy);
 
 	// One frame. a_heights may be null (no walls). a_pressureIterations Jacobi steps from a zero guess.
+	// In indoor mode (a_cb.pushHead[2] > 0.5), pass the 4-bit SideBits SRV as a_sideBits (bound to t10).
 	void Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
-		int a_pressureIterations);
+		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0);
 	// Multiple substeps in one frame with one ComputeGuard and one CSWall pass (a_heights and wallSlope stay unchanged across substeps).
 	void StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_cbs, int a_count, ID3D11ShaderResourceView* a_heights,
-		int a_pressureIterations);
+		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0);
+
+	// Populates _landCache and _wall from 1:1 indoor floor textures (CSIndoorLand) on indoor upload/recenter frames.
+	void UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_floorZ,
+		ID3D11ShaderResourceView* a_floorMeta);
 
 	[[nodiscard]] ID3D11ShaderResourceView* VelSrv() const { return _vel[_velCur].srv; }
+	[[nodiscard]] ID3D11ShaderResourceView* FlowGradSrv() const { return _flowGrad.srv; }
 	[[nodiscard]] ID3D11ShaderResourceView* FogSrv() const { return _fog[_fogCur].srv; }
 	[[nodiscard]] ID3D11Texture2D*          FogTexture() const { return _fog[_fogCur].tex; }   // RG32F: x = rho, y = delta
 	[[nodiscard]] ID3D11ShaderResourceView* ColumnSrv() const { return _column.srv; }
@@ -66,9 +73,12 @@ public:
 		ID3D11ShaderResourceView* a_coarse = nullptr,                        // coarse pools (ground, depth), RG32F
 		std::array<float, 4> a_coarseGrid = { 0.0f, 0.0f, 0.0f, 0.0f },    // CoarseG: origin x, y, cell, size
 		std::array<float, 4> a_coarseParams = { 0.0f, 0.0f, 0.0f, 0.0f },  // CoarseP: ground tolerance, depth limit
-		std::uint64_t a_heightRev = 0);                                     // GPU height-texture revision (0 = always rebuild land cache)
+		std::uint64_t a_heightRev = 0,                                     // GPU height-texture revision (0 = always rebuild land cache)
+		bool a_indoor = false);                                            // true = use UpdateIndoorLand cache and indoor CSColumn branch
 	[[nodiscard]] std::uint64_t LandCacheHits() const { return _landCacheHits; }
 	[[nodiscard]] std::uint64_t LandCacheMisses() const { return _landCacheMisses; }
+	[[nodiscard]] std::uint64_t WallCacheHits() const { return _wallCacheHits; }
+	[[nodiscard]] std::uint64_t WallCacheMisses() const { return _wallCacheMisses; }
 	// BankDensity (PlaceCB FluffP.x) for the next BuildColumns: 0 = the banks scale the height only (as before), 1 = W too.
 	void SetBankDensity(float a_value) { _bankDensity = a_value; }
 	// Projectile grooves CSColumn applies from the next BuildColumns on (StreakTracker.h); count 0 = none.
@@ -96,7 +106,9 @@ private:
 		kSubtract,
 		kAdvectFog,
 		kLandCache,
+		kIndoorLand,
 		kColumn,
+		kFlowGrad,
 		kKernelCount
 	};
 
@@ -132,11 +144,17 @@ private:
 	Target              _column{};
 	Target              _upper{};      // R32G32: tall layer H, W
 	Target              _relief{};     // R16: column height factor - 1 (CSColumn OutRelief)
+	Target              _flowGrad{};   // R16: precomputed 2D FlowGradient scalar (CSFlowGrad -> Raymarch t22)
 	Target              _landCache{};  // R32G32B32A32: cached ground/known, hollow, flat, wallFade (CSLandCache -> CSColumn)
 	LandCacheKey        _landKey{};
 	bool                _landCacheValid{ false };
+	LandCacheKey        _wallKey{};
+	bool                _wallCacheValid{ false };
+	bool                _indoorLandReady{ false };
 	std::uint64_t       _landCacheHits{ 0 };
 	std::uint64_t       _landCacheMisses{ 0 };
+	std::uint64_t       _wallCacheHits{ 0 };
+	std::uint64_t       _wallCacheMisses{ 0 };
 	int                 _velCur{ 0 };
 	int                 _fogCur{ 0 };
 	int                 _pressureCur{ 0 };

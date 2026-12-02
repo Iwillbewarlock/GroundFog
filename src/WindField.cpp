@@ -51,7 +51,31 @@ namespace WindField
 			Clock::time_point when;
 			float             run{ 0.0f };               // straight run so far (units), this frame included: WakeDose
 			float             headX{ 0.0f }, headY{ 0.0f };   // heading of the last frame (unit vector; 0 while still)
+			float             eddyStride{ 0.0f };        // accumulated travel toward next shed eddy (units)
+			int               eddySide{ 1 };             // +1 / -1 alternating von Karman shed side
 		};
+
+		// Alternating walk eddies shed behind moving actors outdoors (inspired by paweljarosz/zelda-fog-defold MIT).
+		// Player owns slots [0..7] and NPCs own [8..15] so distant NPCs never evict the player's eddies (Codex #12).
+		struct Eddy
+		{
+			float x{ 0.0f }, y{ 0.0f };
+			float vx{ 0.0f }, vy{ 0.0f };
+			float radius{ 80.0f };
+			float spin{ 0.0f };          // signed tangential target speed (units/s)
+			float bornTime{ 0.0f };      // g_simTime when shed
+			float lifetime{ 0.0f };      // 0 = inactive slot
+		};
+		std::array<Eddy, WindShaders::kMaxEddies> g_eddies{};
+		int                                       g_nextPlayerEddy{ 0 };
+		int                                       g_nextNpcEddy{ WindShaders::kMaxEddies / 2 };
+
+		void ClearEddies()
+		{
+			g_eddies = {};
+			g_nextPlayerEddy = 0;
+			g_nextNpcEddy = WindShaders::kMaxEddies / 2;
+		}
 
 		constexpr std::size_t kMaxQueued = 64;
 		constexpr std::size_t kMaxFireExplosions = 64;
@@ -476,14 +500,17 @@ namespace WindField
 		void CollectTorch(RE::Actor* a_actor);
 		std::vector<WindRules::Heat> g_frameTorches;   // torches gathered during FillActors's highActorHandles pass
 
-		void FillActors(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre, Clock::time_point a_now)
+		void FillActors(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre, Clock::time_point a_now, float a_dt, float a_simCell,
+			float a_windX, float a_windY)
 		{
 			static std::vector<WindRules::Body> moving;   // render thread only; kept to save the allocations
 			static std::vector<float>           dist2;    // squared horizontal distance to the player
 			static std::vector<std::pair<float, float>> wake;   // per row: distance moved this frame, straight run so far (WakeDose)
+			static std::vector<RE::FormID>      actorIds;
 			moving.clear();
 			dist2.clear();
 			wake.clear();
+			actorIds.clear();
 			g_frameTorches.clear();
 			auto* const        tes = RE::TES::GetSingleton();
 			const bool         collectTorches = Settings::torchClear > 0.0f && tes && !tes->interiorCell;
@@ -520,13 +547,15 @@ namespace WindField
 				const float step = speedNow * (speedNow > 0.0f ? seconds : 0.0f);
 				const bool  straight = speedNow > 0.0f && track.run > 0.0f && vx * track.headX + vy * track.headY >= WindRules::kWakeTurnCos * speedNow;
 				const float run = speedNow > 0.0f ? (straight ? track.run : 0.0f) + step : 0.0f;
-				// The same actor met again in the same frame (seconds ~ 0: e.g. the player also in the high list) keeps its run.
+				// The same actor met again in the same frame (seconds ~ 0: e.g. the player also in the high list) keeps its run
+				// and eddy stride; normal frames update existing fields in place to preserve eddyStride / eddySide (Codex #5).
 				const bool again = track.when.time_since_epoch().count() != 0 && seconds <= 1e-3f;
-				if (again) {
-					track.position = pos;
-					track.when = a_now;
-				} else {
-					track = { pos, a_now, run, speedNow > 0.0f ? vx / speedNow : 0.0f, speedNow > 0.0f ? vy / speedNow : 0.0f };
+				track.position = pos;
+				track.when = a_now;
+				if (!again) {
+					track.run = run;
+					track.headX = speedNow > 0.0f ? vx / speedNow : 0.0f;
+					track.headY = speedNow > 0.0f ? vy / speedNow : 0.0f;
 				}
 				WindRules::Body body{ pos.x, pos.y, pos.z, vx, vy, 0.0f, a_actor->IsOnMount(), false, 0.0f };
 				body.groundKnown = Terrain::HeightAt(pos.x, pos.y, body.ground);
@@ -552,6 +581,7 @@ namespace WindField
 				moving.push_back(body);
 				wake.emplace_back(step, run);
 				dist2.push_back((pos.x - playerPos.x) * (pos.x - playerPos.x) + (pos.y - playerPos.y) * (pos.y - playerPos.y));
+				actorIds.push_back(a_actor->GetFormID());
 			};
 			if (collectTorches) CollectTorch(player);
 			add(player);   // first, at distance 0: keeps the first slot
@@ -566,14 +596,88 @@ namespace WindField
 			const auto slots = static_cast<std::size_t>(std::clamp(Settings::maxActors, 0, WindShaders::kMaxDrags));
 			int        count = 0;
 			int        playerSlot = -1;
+			constexpr float kEddyStrideUnits = 110.0f;
+			constexpr float kEddyMinSpeed = 70.0f;
+			constexpr float kEddyLifetime = 2.4f;
+			constexpr float kEddyGrowthRate = 16.0f;
 			for (const std::size_t i : GridMath::NearestFirst(dist2, slots)) {
-				if (static_cast<std::ptrdiff_t>(i) == playerRow) {
+				const bool isPlr = static_cast<std::ptrdiff_t>(i) == playerRow;
+				if (isPlr) {
 					playerSlot = count;
 				}
 				WindRules::SetDrag(a_cb, count, moving[i], Settings::actorRadius, Settings::actorPush, wake[i].first, wake[i].second);
 				++count;
+				// Shed alternating von Karman walk eddies AFTER nearest-first selection (Codex #12), with player owning [0..7]
+				if (Settings::actorEddies > 0.0f && wake[i].first > 0.0f) {
+					const float spd = std::hypot(moving[i].vx, moving[i].vy);
+					if (spd >= kEddyMinSpeed) {
+						auto& tr = g_tracks[actorIds[i]];
+						tr.eddyStride += wake[i].first;
+						if (tr.eddyStride >= kEddyStrideUnits) {
+							tr.eddyStride = std::fmod(tr.eddyStride, kEddyStrideUnits);
+							const float hx = moving[i].vx / spd;
+							const float hy = moving[i].vy / spd;
+							const int   side = tr.eddySide >= 0 ? 1 : -1;
+							tr.eddySide = -side;
+							const float bodyR = WindRules::DragRadius(Settings::actorRadius, moving[i].width);
+							// At least 2.5 sim texels so eddies resolve cleanly without grid noise (Claude #5)
+							const float r0 = std::max(bodyR * 1.4f, 2.5f * a_simCell);
+							Eddy        e{};
+							e.x = moving[i].x - hx * (0.45f * r0) - static_cast<float>(side) * hy * (0.65f * r0);
+							e.y = moving[i].y - hy * (0.45f * r0) + static_cast<float>(side) * hx * (0.65f * r0);
+							e.vx = hx * (0.20f * spd) - static_cast<float>(side) * hy * 18.0f;
+							e.vy = hy * (0.20f * spd) + static_cast<float>(side) * hx * 18.0f;
+							e.radius = r0;
+							const float mag = std::clamp(130.0f + 0.35f * spd, 130.0f, 300.0f) * Settings::actorEddies;
+							e.spin = static_cast<float>(side) * mag;
+							e.bornTime = g_simTime;
+							e.lifetime = kEddyLifetime;
+							constexpr int kHalf = WindShaders::kMaxEddies / 2;
+							int           slotIdx = 0;
+							if (isPlr) {
+								slotIdx = g_nextPlayerEddy;
+								g_nextPlayerEddy = (g_nextPlayerEddy + 1) % kHalf;
+							} else {
+								slotIdx = g_nextNpcEddy;
+								g_nextNpcEddy = kHalf + ((g_nextNpcEddy - kHalf + 1) % (WindShaders::kMaxEddies - kHalf));
+							}
+							g_eddies[static_cast<std::size_t>(slotIdx)] = e;
+						}
+					}
+				}
 			}
 			a_cb.counts[0] = static_cast<float>(count);
+			// Advance active eddies in simulation time (freezes on pause) and pack into SimCB
+			int eddyCount = 0;
+			if (Settings::actorEddies > 0.0f) {
+				const float rMax2 = (g_extent * 0.5f) * (g_extent * 0.5f);
+				for (auto& e : g_eddies) {
+					if (!(e.lifetime > 0.0f)) continue;
+					const float age = g_simTime - e.bornTime;
+					if (age < 0.0f || age >= e.lifetime) {
+						e.lifetime = 0.0f;
+						continue;
+					}
+					e.x += (e.vx + 0.35f * a_windX) * a_dt;
+					e.y += (e.vy + 0.35f * a_windY) * a_dt;
+					const float dx = e.x - a_centre.x;
+					const float dy = e.y - a_centre.y;
+					if (dx * dx + dy * dy > rMax2) {
+						e.lifetime = 0.0f;
+						continue;
+					}
+					const float r = e.radius + age * kEddyGrowthRate;
+					const float fade = 1.0f - age / e.lifetime;
+					if (eddyCount < WindShaders::kMaxEddies) {
+						a_cb.eddies[eddyCount][0] = e.x;
+						a_cb.eddies[eddyCount][1] = e.y;
+						a_cb.eddies[eddyCount][2] = 1.0f / std::max(r * r, 1.0f);
+						a_cb.eddies[eddyCount][3] = e.spin * fade;
+						++eddyCount;
+					}
+				}
+			}
+			a_cb.pushHead[3] = static_cast<float>(eddyCount);
 			g_stats.lastActors = static_cast<std::uint32_t>(count);
 			// EnableProfiler: every 5 s whether the field looked at the player this frame (seen false: no 3D or outside
 			// the field's circle, so the other values are only their defaults), its speed as the field measures it, the
@@ -1075,6 +1179,15 @@ namespace WindField
 
 	void Install()
 	{
+#if defined(EXCLUSIVE_SKYRIM_VR)
+		// The two vtable slots below (0xBD, 0xA2) are verified for SE/AE only; off by default in VR unless the user
+		// opts in via [Wind] VRProjectileHooks = 1 (or the SKSE menu toggle + restart).
+		if (!Settings::vrProjectileHooks) {
+			logger::warn("wind field: projectile impact and explosion hooks are off in VR (set [Wind] VRProjectileHooks=1 or enable in menu and restart to test)");
+			return;
+		}
+		logger::warn("wind field: installing unverified VR projectile/explosion hooks (0xBD, 0xA2) per VRProjectileHooks=1");
+#endif
 		ProjectileHit<RE::MissileProjectile>::Install();
 		ProjectileHit<RE::BeamProjectile>::Install();
 		ProjectileHit<RE::FlameProjectile>::Install();
@@ -1098,28 +1211,57 @@ namespace WindField
 	{
 		bool  g_skippedLast = false;   // [Wind] StepEvery 2: the last frame left the field as it was
 		float g_frameDt = 0.0f;        // the last stepped frame's own length (its span divided by the frames in it)
+		bool  g_indoorMode = false;    // last UpdateWithGrid indoor state (transitions reset sim/streaks/pushers)
 	}
 
 	bool SkippedThisFrame() { return g_skippedLast; }
+	bool IndoorMode() { return g_indoorMode; }
 
-	bool Update(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights)
+	bool Update(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights, std::uint64_t a_heightRev)
+	{
+		const auto& grid = Terrain::GetGrid();
+		int         dx = 0;
+		int         dy = 0;
+		const bool  rebuilt = Terrain::ConsumeChange(dx, dy);
+		GridInput   in;
+		in.originX = grid.originX;
+		in.originY = grid.originY;
+		in.cell = grid.cell;
+		in.size = grid.size;
+		in.extent = grid.cell * static_cast<float>(grid.size - 1);
+		in.shiftDx = dx;
+		in.shiftDy = dy;
+		in.rebuilt = rebuilt;
+		in.indoor = false;
+		in.heightRev = a_heightRev;
+		in.heights = a_heights;
+		return UpdateWithGrid(a_device, a_ctx, in);
+	}
+
+	bool UpdateWithGrid(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, const GridInput& a_grid)
 	{
 		if (!Settings::enableWind || !EnsureCreated(a_device)) {
 			g_skippedLast = false;
 			return false;
 		}
 
-		const auto& grid = Terrain::GetGrid();
-		const float extent = grid.cell * static_cast<float>(grid.size - 1);
+		const bool  indoor = a_grid.indoor;
+		if (indoor && (a_grid.size - 1 != Settings::simResolution || !a_grid.heights || !a_grid.floorMeta || !a_grid.sideBits)) {
+			g_skippedLast = false;
+			return false;
+		}
+		const float extent = a_grid.extent;
 		const float simCell = extent / static_cast<float>(Settings::simResolution);
-		int         dx = 0;
-		int         dy = 0;
-		const bool  rebuilt = Terrain::ConsumeChange(dx, dy);
-		const float ratio = grid.cell / simCell;
+		const int   dx = a_grid.shiftDx;
+		const int   dy = a_grid.shiftDy;
+		const bool  modeChanged = g_haveGrid && (g_indoorMode != indoor);
+		const bool  rebuilt = a_grid.rebuilt || modeChanged;
+		const float ratio = indoor ? 1.0f : (a_grid.cell / simCell);
 		const int   k = static_cast<int>(std::lround(ratio));
-		const bool  wholeTexels = std::fabs(ratio - k) < 1e-3f;  // Settings::Load keeps this true
-		if (g_resetRequested.exchange(false)) {
+		const bool  wholeTexels = indoor || std::fabs(ratio - k) < 1e-3f;  // Settings::Load keeps this true
+		if (g_resetRequested.exchange(false) || modeChanged) {
 			g_tracks.clear();
+			ClearEddies();
 			g_active.clear();
 			g_fires.clear();     // a loaded game's refs: scan again at once (hazard handles from the old game; Carbon review 2026-11-17)
 			g_fireScanIn = 0;
@@ -1134,26 +1276,30 @@ namespace WindField
 			++g_stats.resets;
 		} else if (rebuilt || g_extent != extent) {
 			g_sim.Reset(a_ctx);
+			ClearEddies();
 			g_streaks.Clear();
 			g_pushPrev.clear();   // a new worldspace or grid: the old grooves would cut the new ground's fog (Codex 2026-11-19)
 			++g_stats.resets;
 		} else if (dx != 0 || dy != 0) {
 			if (wholeTexels) {
-				g_sim.Shift(a_ctx, dx * k, dy * k);  // whole height cells = whole sim texels
+				g_sim.Shift(a_ctx, dx * k, dy * k);  // whole height cells (or indoor sim texels) = whole sim texels
 				++g_stats.shifts;
 			} else {
 				g_sim.Reset(a_ctx);  // only when the grid moved, never every frame
+				ClearEddies();
 				++g_stats.resets;
 			}
 		}
-		g_originX = grid.originX;
-		g_originY = grid.originY;
+		g_originX = a_grid.originX;
+		g_originY = a_grid.originY;
 		g_extent = extent;
+		g_indoorMode = indoor;
 		g_haveGrid = true;
 
 		// [Wind] StepEvery 2: every other frame nothing moves (g_last kept, so the next frame's dt spans both frames).
-		// Never on a frame that reset or shifted the field, and never twice in a row.
-		const bool moved = rebuilt || dx != 0 || dy != 0 || g_simTime <= 0.0f;
+		// Never on a frame that reset, shifted, or needs an indoor land cache upload, and never twice in a row.
+		const bool needIndoorLand = indoor && (a_grid.indoorUploaded || rebuilt || !g_sim.IndoorLandReady());
+		const bool moved = rebuilt || dx != 0 || dy != 0 || needIndoorLand || g_simTime <= 0.0f;
 		auto* const       ui0 = RE::UI::GetSingleton();
 		const bool        paused0 = ui0 && ui0->GameIsPaused();   // a paused frame keeps the clock's reference current (Codex 2026-11-22)
 		// the longest single step, 1 / [Wind] SingleStepFps (0.4.1)
@@ -1176,60 +1322,71 @@ namespace WindField
 		// (WindRules::StepsPerFrame).
 		dt = std::clamp(dt, 0.0f, WindRules::kLongestFrame);
 		if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) {
+			if (needIndoorLand) {
+				WindShaders::SimCB icb{};
+				icb.grid[0] = a_grid.originX;
+				icb.grid[1] = a_grid.originY;
+				icb.grid[2] = simCell;
+				icb.grid[3] = static_cast<float>(Settings::simResolution);
+				icb.pushHead[2] = 1.0f;
+				g_sim.UpdateIndoorLand(a_ctx, icb, a_grid.heights, a_grid.floorMeta);
+			}
 			return true;  // paused: keep the field as it is (no step, blast clocks stop)
 		}
-		const int   steps = spansTwo ? WindRules::SpanSteps(dt, longest) : WindRules::StepsPerFrame(dt, longest);
+		// Indoor drift is gentle (1.5 u/s, no actors/blasts/streaks): cap to 1 substep BEFORE dividing stepDt (Codex #6).
+		const int   steps = indoor ? 1 : (spansTwo ? WindRules::SpanSteps(dt, longest) : WindRules::StepsPerFrame(dt, longest));
 		const float stepDt = dt / static_cast<float>(steps);
 		const float timeBefore = g_simTime;
 		g_simTime += dt;
 
-		// Base wind from Sky (Dynamic Wind writes it; read only). Units of windSpeed and the angle convention are
-		// not documented; ranges are logged by the self-test and WindScale maps the value to units/s.
+		// Base wind: outdoor from Sky (Dynamic Wind writes it; read only); indoor stays at (0, 0) with gentle curl drift.
 		float windX = 0.0f;
 		float windY = 0.0f;
-		if (auto* sky = RE::Sky::GetSingleton()) {
-			const float speed = std::isfinite(sky->windSpeed) ? sky->windSpeed : 0.0f;
-			const float angle = std::isfinite(sky->windAngle) ? sky->windAngle : 0.0f;
-			g_stats.windSpeedMin = std::min(g_stats.windSpeedMin, speed);
-			g_stats.windSpeedMax = std::max(g_stats.windSpeedMax, speed);
-			g_stats.windAngleMin = std::min(g_stats.windAngleMin, angle);
-			g_stats.windAngleMax = std::max(g_stats.windAngleMax, angle);
-			windX = std::sin(angle) * speed * Settings::windScale;
-			windY = std::cos(angle) * speed * Settings::windScale;
-			auto& w = g_windIn;
-			if (w.havePrev) {
-				const float dv = std::hypot(windX - w.prevX, windY - w.prevY);
-				const float ds = std::fabs(speed - w.prevSpeed);
-				++w.frames;
-				w.sumDv += dv;
-				w.maxDv = std::max(w.maxDv, dv);
-				w.sumDs += ds;
-				w.maxDs = std::max(w.maxDs, ds);
-				w.sumV += std::hypot(windX, windY);
+		if (!indoor) {
+			if (auto* sky = RE::Sky::GetSingleton()) {
+				const float speed = std::isfinite(sky->windSpeed) ? sky->windSpeed : 0.0f;
+				const float angle = std::isfinite(sky->windAngle) ? sky->windAngle : 0.0f;
+				g_stats.windSpeedMin = std::min(g_stats.windSpeedMin, speed);
+				g_stats.windSpeedMax = std::max(g_stats.windSpeedMax, speed);
+				g_stats.windAngleMin = std::min(g_stats.windAngleMin, angle);
+				g_stats.windAngleMax = std::max(g_stats.windAngleMax, angle);
+				windX = std::sin(angle) * speed * Settings::windScale;
+				windY = std::cos(angle) * speed * Settings::windScale;
+				auto& w = g_windIn;
+				if (w.havePrev) {
+					const float dv = std::hypot(windX - w.prevX, windY - w.prevY);
+					const float ds = std::fabs(speed - w.prevSpeed);
+					++w.frames;
+					w.sumDv += dv;
+					w.maxDv = std::max(w.maxDv, dv);
+					w.sumDs += ds;
+					w.maxDs = std::max(w.maxDs, ds);
+					w.sumV += std::hypot(windX, windY);
+				}
+				w.prevX = windX;
+				w.prevY = windY;
+				w.prevSpeed = speed;
+				w.havePrev = true;
+				// Exponential follow with time constant InputSmoothing; 0 passes the game's value and keeps the follower on
+				// it, so switching the setting on in game starts from the current wind without a jump.
+				const float tau = Settings::windInputSmoothing;
+				const float lastX = w.smoothX;
+				const float lastY = w.smoothY;
+				if (!w.init || !(tau > 0.0f)) {
+					w.smoothX = windX;
+					w.smoothY = windY;
+					w.init = true;
+				} else {
+					const float a = 1.0f - std::exp(-dt / tau);
+					w.smoothX += (windX - w.smoothX) * a;
+					w.smoothY += (windY - w.smoothY) * a;
+				}
+				if (w.frames > 0) {
+					w.sumSmoothDv += std::hypot(w.smoothX - lastX, w.smoothY - lastY);
+				}
+				windX = w.smoothX;
+				windY = w.smoothY;
 			}
-			w.prevX = windX;
-			w.prevY = windY;
-			w.prevSpeed = speed;
-			w.havePrev = true;
-			// Exponential follow with time constant InputSmoothing; 0 passes the game's value and keeps the follower on
-			// it, so switching the setting on in game starts from the current wind without a jump.
-			const float tau = Settings::windInputSmoothing;
-			const float lastX = w.smoothX;
-			const float lastY = w.smoothY;
-			if (!w.init || !(tau > 0.0f)) {
-				w.smoothX = windX;
-				w.smoothY = windY;
-				w.init = true;
-			} else {
-				const float a = 1.0f - std::exp(-dt / tau);
-				w.smoothX += (windX - w.smoothX) * a;
-				w.smoothY += (windY - w.smoothY) * a;
-			}
-			if (w.frames > 0) {
-				w.sumSmoothDv += std::hypot(w.smoothX - lastX, w.smoothY - lastY);
-			}
-			windX = w.smoothX;
-			windY = w.smoothY;
 		}
 		const float gustBeforeX = g_gustX;
 		const float gustBeforeY = g_gustY;
@@ -1239,41 +1396,49 @@ namespace WindField
 		g_driftSpeed = baseSpeed;
 
 		WindShaders::SimCB cb{};
-		cb.grid[0] = grid.originX;
-		cb.grid[1] = grid.originY;
+		cb.grid[0] = a_grid.originX;
+		cb.grid[1] = a_grid.originY;
 		cb.grid[2] = simCell;
 		cb.grid[3] = static_cast<float>(Settings::simResolution);
 		cb.time[0] = stepDt;   // time[1..3] are set per step below
 		cb.wind[0] = windX;
 		cb.wind[1] = windY;
 		cb.wind[2] = Settings::windRelax;
-		cb.wind[3] = Settings::vorticity;
-		cb.gust[0] = Settings::gustAmount * baseSpeed + Settings::gustMinimum;
+		cb.wind[3] = indoor ? 0.5f : Settings::vorticity;
+		cb.gust[0] = indoor ? 1.5f : (Settings::gustAmount * baseSpeed + Settings::gustMinimum);
 		g_churnBase[0] = windX;   // the fluff's churn is the air stirred beyond these (RaymarchShaders FluffChurn)
 		g_churnBase[1] = windY;
 		g_churnBase[2] = cb.gust[0];
-		cb.gust[1] = Settings::gustWavelength;
+		cb.gust[1] = indoor ? 600.0f : Settings::gustWavelength;
 		cb.gust[2] = Settings::fogRefill;
 		cb.gust[3] = Settings::velocityDissipation;
-		cb.shift[3] = static_cast<float>(grid.size);
+		cb.shift[3] = static_cast<float>(a_grid.size);
 		cb.counts[2] = Settings::wallSlope;
 		cb.counts[3] = Settings::wispAmount;
-		cb.heightGrid[0] = grid.originX;
-		cb.heightGrid[1] = grid.originY;
-		cb.heightGrid[2] = grid.cell;
-		cb.heightGrid[3] = Settings::enableWalls ? 1.0f : 0.0f;
+		cb.heightGrid[0] = a_grid.originX;
+		cb.heightGrid[1] = a_grid.originY;
+		cb.heightGrid[2] = a_grid.cell;
+		cb.heightGrid[3] = (!indoor && Settings::enableWalls) ? 1.0f : 0.0f;
+		cb.pushHead[2] = indoor ? 1.0f : 0.0f;
 		// Each body's radius and push are its own row (WindRules::SetDrag).
 		cb.dragParams[0] = Settings::actorPushWalk;
 		cb.dragParams[1] = Settings::actorFollow;
 		cb.dragParams[3] = Settings::actorPushMinSpeed;
 		// The wake's dose is the frame's, spread over its steps (WindShaders.h WakeDose); 0 = off.
-		cb.dragParams[2] = Settings::wakeEvaporate / static_cast<float>(steps);
+		cb.dragParams[2] = indoor ? 0.0f : (Settings::wakeEvaporate / static_cast<float>(steps));
 		cb.shift[2] = dt;   // the frame's field time: the air's own travel, which the wake's path leaves out (WakeDose)
 
-		RE::NiPoint3 centre{ grid.originX + extent * 0.5f, grid.originY + extent * 0.5f, 0.0f };
-		FillActors(cb, centre, now);
-		FillBlasts(cb, centre);
-		FillStreaks(centre, cb);   // after the clock moved on: the rows' ends carry this frame's field time; also the air push
+		if (indoor) {
+			cb.pushHead[3] = 0.0f;
+			if (needIndoorLand) {
+				g_sim.UpdateIndoorLand(a_ctx, cb, a_grid.heights, a_grid.floorMeta);
+			}
+		} else {
+			RE::NiPoint3 centre{ a_grid.originX + extent * 0.5f, a_grid.originY + extent * 0.5f, 0.0f };
+			FillActors(cb, centre, now, dt, simCell, windX, windY);
+			FillBlasts(cb, centre);
+			FillStreaks(centre, cb);   // after the clock moved on: the rows' ends carry this frame's field time; also the air push
+		}
 
 		// The actors and impacts are the frame's (held over its steps); the clock and the wind travel advance with
 		// each step and end at the values BuildColumns passes (the equilibrium pattern must be the same in both).
@@ -1288,10 +1453,12 @@ namespace WindField
 			scb.time[2] = s == stepCount ? g_gustX : gustBeforeX + windX * dt * part;
 			scb.time[3] = s == stepCount ? g_gustY : gustBeforeY + windY * dt * part;
 		}
-		g_sim.StepMulti(a_ctx, stepCbs.data(), stepCount, Settings::enableWalls ? a_heights : nullptr, Settings::pressureIterations);
+		const int pressureIters = indoor ? std::min(Settings::pressureIterations, 6) : Settings::pressureIterations;
+		g_sim.StepMulti(a_ctx, stepCbs.data(), stepCount, (!indoor && Settings::enableWalls) ? a_grid.heights : nullptr,
+			pressureIters, indoor ? a_grid.sideBits : nullptr, a_grid.heightRev);
 		++g_stats.steps;
-		g_stats.substeps += static_cast<std::uint64_t>(steps);
-		if (steps > 1) {
+		g_stats.substeps += static_cast<std::uint64_t>(stepCount);
+		if (stepCount > 1) {
 			++g_stats.twoStepFrames;
 		}
 		return true;
@@ -1307,14 +1474,17 @@ namespace WindField
 	void BuildColumns(ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights, ID3D11ShaderResourceView* a_place,
 		std::array<float, 4> a_placeParams, std::array<float, 4> a_steamParams, std::array<float, 4> a_placeGrid,
 		std::array<float, 4> a_look, ID3D11ShaderResourceView* a_coarse, std::array<float, 4> a_coarseGrid,
-		std::array<float, 4> a_coarseParams, std::uint64_t a_heightRev)
+		std::array<float, 4> a_coarseParams, std::uint64_t a_heightRev, bool a_indoor, float a_thicknessOverride)
 	{
 		if (!g_sim.Ready() || !g_haveGrid) {
 			return;
 		}
-		g_sim.SetStreaks(a_ctx, StreakRows());
+		if (!a_indoor) {
+			g_sim.SetStreaks(a_ctx, StreakRows());
+		}
 		g_sim.SetBankDensity(Settings::bankDensity);
-		g_sim.BuildColumns(a_ctx, a_heights, Settings::thickness, g_simTime, g_gustX, g_gustY, a_place, a_placeParams, a_steamParams, a_placeGrid, a_look, a_coarse, a_coarseGrid, a_coarseParams, a_heightRev);
+		const float thickness = a_thicknessOverride > 0.0f ? a_thicknessOverride : Settings::thickness;
+		g_sim.BuildColumns(a_ctx, a_heights, thickness, g_simTime, g_gustX, g_gustY, a_place, a_placeParams, a_steamParams, a_placeGrid, a_look, a_coarse, a_coarseGrid, a_coarseParams, a_heightRev, a_indoor);
 		if (Settings::profiler) {
 			UpdateProbe(a_ctx);   // after the build: the relief is this frame's, on this frame's grid
 		} else if (g_probe.size != 0) {
@@ -1324,6 +1494,8 @@ namespace WindField
 
 	std::uint64_t             LandCacheHits() { return g_sim.Ready() ? g_sim.LandCacheHits() : 0; }
 	std::uint64_t             LandCacheMisses() { return g_sim.Ready() ? g_sim.LandCacheMisses() : 0; }
+	std::uint64_t             WallCacheHits() { return g_sim.Ready() ? g_sim.WallCacheHits() : 0; }
+	std::uint64_t             WallCacheMisses() { return g_sim.Ready() ? g_sim.WallCacheMisses() : 0; }
 
 	ID3D11ShaderResourceView* ColumnSrv() { return g_sim.Ready() ? g_sim.ColumnSrv() : nullptr; }
 	std::uint64_t             ColumnRevision() { return g_sim.Ready() ? g_sim.ColumnRevision() : 0; }
@@ -1339,6 +1511,7 @@ namespace WindField
 		a_allowance = g_churnBase[2];
 	}
 	ID3D11ShaderResourceView* VelSrv() { return g_sim.Ready() ? g_sim.VelSrv() : nullptr; }
+	ID3D11ShaderResourceView* FlowGradSrv() { return g_sim.Ready() ? g_sim.FlowGradSrv() : nullptr; }
 	ID3D11ShaderResourceView* FogSrv() { return g_sim.Ready() ? g_sim.FogSrv() : nullptr; }
 	int TubeRows(float (*a_out)[2][4], int a_max)
 	{

@@ -2,11 +2,12 @@
 
 #include <d3d11.h>
 
-// Saves and restores the compute bindings our dispatches touch (shader, t0-t9, u0-u6, b0-b3, s0), so the game's
+// Saves and restores the compute bindings our dispatches touch (shader, t0-t11, u0-u6, b0-b3, s0), so the game's
 // (and Community Shaders') compute state is unchanged afterwards. Used by WindSim and the raymarch probe.
+// t10 = indoor 4-bit SideBits (R8_UINT), t11 = reserved for indoor weather-depth influence (R8G8_UNORM).
 struct ComputeGuard
 {
-	static constexpr UINT kSrvSlots = 10;
+	static constexpr UINT kSrvSlots = 12;
 	static constexpr UINT kCbSlots = 4;   // b3: CSColumn's projectile grooves (WindShaders StreakCB)
 	static constexpr UINT kUavSlots = 7;   // u6: CSColumn's relief (WindShaders OutRelief); WindSim's Unbind clears the same range
 

@@ -10,6 +10,7 @@
 #include "FogRenderer.h"
 #include "GrassProbe.h"
 #include "IndoorProbe.h"
+#include "InteriorGate.h"
 #include "SelfTest.h"
 #include "Settings.h"
 
@@ -35,6 +36,9 @@ namespace Hooks
 		{
 			if (g_order.firstEvents.size() < kEventsKept) {
 				g_order.firstEvents.push_back(a_event);
+				if (g_order.firstEvents.size() == kEventsKept) {
+					logger::info("hook order (first {} events): '{}'", kEventsKept, g_order.firstEvents);
+				}
 			}
 		}
 
@@ -84,6 +88,14 @@ namespace Hooks
 					SelfTest::Tick();
 				}
 				func(a_accumulator, a_flags);
+				if (Settings::drawStage == Settings::DrawStage::kAfterEffects) {
+					const auto drawsBefore = FogRenderer::GetStats().draws;
+					FogRenderer::Draw("after RenderEffects", true, static_cast<int>(I));
+					if (FogRenderer::GetStats().draws != drawsBefore) {
+						GrassProbe::NoteFogDraw(static_cast<int>(I));
+					}
+					SelfTest::Tick();
+				}
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -105,6 +117,14 @@ namespace Hooks
 					SelfTest::Tick();
 				}
 				func(a_accumulator, a_flags);
+				if (Settings::drawStage == Settings::DrawStage::kAfterEffects) {
+					const auto drawsBefore = FogRenderer::GetStats().draws;
+					FogRenderer::Draw("after RenderEffects", true, 0);
+					if (FogRenderer::GetStats().draws != drawsBefore) {
+						GrassProbe::NoteFogDraw(0);
+					}
+					SelfTest::Tick();
+				}
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -118,6 +138,7 @@ namespace Hooks
 				GameFog::RunPending();     // a changed GameFogScale: written to the weather records here, on the main thread
 				GrassProbe::EndFrame();    // does nothing unless [Debug] GrassProbe installed it
 				if (IndoorProbe::Active()) IndoorProbe::Tick();   // [Debug] IndoorProbe, kept from game start
+				if (InteriorGate::Active()) InteriorGate::Tick();   // [Interior] Enable, kept from game start
 				++g_order.waterCalls;
 				NoteEvent('W');
 				if (Settings::drawStage == Settings::DrawStage::kAfterWaterEffects) {
@@ -214,6 +235,7 @@ namespace Hooks
 		// 14 bytes per hooked call, up to 10 calls; [Debug] GrassProbe adds room for its own (GrassProbe.h).
 		SKSE::AllocTrampoline(Settings::grassProbe != 0 ? 256 + GrassProbe::kTrampolineBytes : 256);
 		IndoorProbe::Latch(Settings::indoorProbe);
+		InteriorGate::Latch(Settings::interiorEnable);
 
 		const auto playerView = REL::RelocationID(35560, 36559).address();
 		const auto renderWorld = REL::RelocationID(99938, 106583).address();
@@ -241,10 +263,11 @@ namespace Hooks
 			}
 		}
 
-		const auto& chosen = Settings::drawStage == Settings::DrawStage::kBeforeEffects ? g_effects : g_water;
+		const bool usesEffects = Settings::drawStage != Settings::DrawStage::kAfterWaterEffects;
+		const auto& chosen = usesEffects ? g_effects : g_water;
 		if (!chosen.written) {
 			logger::error("the chosen draw stage '{}' could not be hooked: no fog will be drawn. Try DrawStage={} in GroundFog.ini",
-				chosen.name, Settings::drawStage == Settings::DrawStage::kBeforeEffects ? 1 : 0);
+				chosen.name, usesEffects ? 1 : 2);
 		}
 	}
 

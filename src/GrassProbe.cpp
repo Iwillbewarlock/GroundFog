@@ -40,6 +40,15 @@
 //   - The copies change no pipeline state: only CopyResource, Map and Unmap, which bind nothing.
 namespace GrassProbe
 {
+#if defined(EXCLUSIVE_SKYRIM_VR)
+	void Install(bool)
+	{
+		logger::warn("grassprobe: Skyrim VR is out of scope; probe off");
+	}
+	void AtEffects(void*, int) {}
+	void NoteFogDraw(int) {}
+	void EndFrame() {}
+#else
 	namespace
 	{
 		namespace M = GrassProbeMath;
@@ -1674,4 +1683,5 @@ namespace GrassProbe
 		++g_frame;
 		g_win.Reset();
 	}
+#endif
 }

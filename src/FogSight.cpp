@@ -349,7 +349,7 @@ namespace FogSight
 			logger::info("[FogSight] wrote {} bytes of code at RVA {:X} to {}", a_size, Rva(a_address), PathText(path));
 		}
 
-		// The detection function: on AE its own id; on SE the target of the call po3's plugins hook (function 41659 + 0x526),
+		// The detection function: on AE its own id; on SE/VR the target of the call po3's plugins hook (function 41659 + 0x526),
 		// as long as no plugin has rewritten that call. 0 = not found.
 		std::uintptr_t FindDetectionFunction()
 		{
@@ -365,6 +365,7 @@ namespace FogSight
 					fromSite = target;
 				}
 			}
+#if !defined(EXCLUSIVE_SKYRIM_VR)
 			if (REL::Module::IsAE()) {
 				const auto byId = REL::ID(37774).address();   // read from the 1.6.1170 dump: the function that call reaches
 				if (fromSite && fromSite != byId) {
@@ -372,6 +373,7 @@ namespace FogSight
 				}
 				return byId;
 			}
+#endif
 			return fromSite;
 		}
 	}
@@ -381,6 +383,9 @@ namespace FogSight
 		if (!Settings::fogSight && !Settings::fogSightProbe) {
 			return;
 		}
+#if defined(EXCLUSIVE_SKYRIM_VR)
+		logger::warn("[FogSight] experimental VR opt-in: attempting detection hook (guarded by FogSightFingerprint)");
+#endif
 		g_mainThread = ::GetCurrentThreadId();
 		const auto detect = FindDetectionFunction();
 		if (!detect) {
@@ -399,9 +404,11 @@ namespace FogSight
 		const std::size_t size = entry->EndAddress - entry->BeginAddress;
 		if (Settings::fogSightProbe) {
 			DumpCode("GroundFog_detect_callee.bin", detect, std::max(size, kFuncDump));
+#if !defined(EXCLUSIVE_SKYRIM_VR)
 			if (REL::Module::IsAE()) {
 				DumpCode("GroundFog_detect_formula.bin", REL::ID(26365).address(), kFuncDump);   // the function the light goes into (callee +0x5B9)
 			}
+#endif
 		}
 		// every direct call to BGSEntryPoint::HandleEntryPoint inside the function; which entry point each one is for is
 		// read at run time from the call itself (a byte pattern before the call could match another call: Codex and Neon).

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 namespace FogConditions
 {
@@ -41,12 +42,18 @@ namespace FogConditions
 		// By day the weakest radiation fog evaporates first: this much (times 1 - global) is subtracted from each
 		// spot's multiplier, so fog stays over water and marsh at midday and is gone from dry ground.
 		float evaporation{ 0.2f };
+		// Share of calendar days that get radiation fog (0..1; 1 = every day, as before). Deterministic per in-game
+		// calendar day and blended smoothly across 13:00-15:00 so fog never pops at midnight or during morning mist.
+		float randomDayChance{ 1.0f };
 	};
 
 	struct Sky
 	{
 		float hour{ 12.0f };       // 0..24
 		int   month{ 0 };          // 0 = Morning Star (January) .. 11 = Evening Star
+		int   year{ 201 };         // in-game year (e.g. 4E 201)
+		int   day{ 17 };           // 1..31 day of month
+		bool  hasCalendarDate{ false };   // true when year/month/day came from RE::Calendar
 		float windSpeed{ 0.0f };   // Sky::windSpeed
 		bool  pleasant{ false };
 		bool  cloudy{ false };
@@ -59,12 +66,13 @@ namespace FogConditions
 
 	struct Result
 	{
-		float global{ 1.0f };   // radiation-fog multiplier: time (by clarity) x wind x season
+		float global{ 1.0f };   // radiation-fog multiplier: time (by clarity) x wind x season x dayGate
 		float wind{ 1.0f };     // the wind part alone (also thins steam fog)
 		float cold{ 0.0f };     // 0..1, steam over open water: how much colder the air is than the water
 		float air{ 0.0f };      // 0..1, the air's cold (survival mod or proxy)
 		float evaporation{ 0.0f };   // subtracted from the radiation multiplier (0 when global >= 1)
 		float time{ 1.0f };     // the time part after clarity
+		float dayGate{ 1.0f };  // 0..1 from RandomDayChance (1 when chance >= 1)
 	};
 
 	inline float Smoothstep(float a_e0, float a_e1, float a_x)
@@ -103,6 +111,42 @@ namespace FogConditions
 		return a_p.clarityCloudy;
 	}
 
+	// Consecutive day ordinal on Skyrim's fixed 365-day calendar (no leap years: Calendar::DAYS_IN_MONTH).
+	inline std::int64_t DayOrdinal(int a_year, int a_month, int a_day)
+	{
+		constexpr std::array<int, 12> kMonthOffset{ 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+		const int m = ((a_month % 12) + 12) % 12;
+		const int d = std::max(a_day, 1) - 1;
+		return static_cast<std::int64_t>(a_year) * 365 + kMonthOffset[static_cast<std::size_t>(m)] + d;
+	}
+
+	// Deterministic uniform [0, 1) hash of a day ordinal (SplitMix64 finalizer).
+	inline float DayHash01(std::int64_t a_ordinal)
+	{
+		std::uint64_t x = static_cast<std::uint64_t>(a_ordinal) + 0x9E3779B97F4A7C15ULL;
+		x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+		x ^= (x >> 31);
+		return static_cast<float>(x >> 40) * (1.0f / 16777216.0f);
+	}
+
+	// Radiation-fog gate for RandomDayChance: transitions smoothly between the previous night/morning's day (d - 1)
+	// and the upcoming evening/morning's day (d) across midday 13:00-15:00 using GetHour(), avoiding any midnight pop
+	// or phase mismatch with GameDaysPassed's fractional part (Codex review 2026-12-02).
+	inline float DayGate(int a_year, int a_month, int a_day, float a_hour, float a_chance)
+	{
+		const float chance = std::clamp(std::isfinite(a_chance) ? a_chance : 1.0f, 0.0f, 1.0f);
+		if (chance >= 1.0f) return 1.0f;
+		if (chance <= 0.0f) return 0.0f;
+		float h = std::isfinite(a_hour) ? std::fmod(a_hour, 24.0f) : 12.0f;
+		if (h < 0.0f) h += 24.0f;
+		const std::int64_t ord = DayOrdinal(a_year, a_month, a_day);
+		const float        prev = DayHash01(ord - 1) < chance ? 1.0f : 0.0f;
+		const float        cur = DayHash01(ord) < chance ? 1.0f : 0.0f;
+		const float        t = Smoothstep(13.0f, 15.0f, h);
+		return prev + (cur - prev) * t;
+	}
+
 	inline Result Compute(const Sky& a_s, const Params& a_p)
 	{
 		Result r;
@@ -111,7 +155,9 @@ namespace FogConditions
 		r.wind = 1.0f - std::clamp(a_p.windSuppress, 0.0f, 1.0f) * Smoothstep(a_p.windLow, a_p.windHigh, std::isfinite(a_s.windSpeed) ? a_s.windSpeed : 0.0f);
 		const int   m = ((a_s.month % 12) + 12) % 12;
 		const float season = a_p.season[static_cast<std::size_t>(m)];
-		r.global = std::clamp(r.time * r.wind * season, 0.0f, 4.0f);
+		const float chance = std::clamp(std::isfinite(a_p.randomDayChance) ? a_p.randomDayChance : 1.0f, 0.0f, 1.0f);
+		r.dayGate = a_s.hasCalendarDate ? DayGate(a_s.year, a_s.month, a_s.day, a_s.hour, chance) : (chance <= 0.0f ? 0.0f : 1.0f);
+		r.global = std::clamp(r.time * r.wind * season * r.dayGate, 0.0f, 4.0f);
 		// Air cold: the survival mod's ambient cold when there is one, else snow weather or the month plus the night.
 		// Night fades in and out over three hours each side, so the steam does not jump at a fixed hour. The night's
 		// cooling is the ground and the air above it radiating to the sky, so it takes the sky's clarity like the time

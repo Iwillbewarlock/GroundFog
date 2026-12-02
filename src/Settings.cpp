@@ -37,6 +37,10 @@ namespace Settings
 		bool                               g_reparsed{ false };   // the last ParseFile rebuilt g_values (not kept from before)
 		std::map<std::string, std::string> g_snapshot;   // copy for other threads, under g_snapshotLock
 		std::mutex                         g_snapshotLock;
+		GateRule::CellList                 g_interiorCells;     // [InteriorCells] of the last full parse (ParseFile)
+		std::vector<std::string>           g_listWarnings;      // its warnings as last logged: a reload logs them only when they changed
+		InteriorConfig                     g_interiorSnapshot;  // under g_snapshotLock
+		std::atomic<unsigned>              g_generation{ 0 };
 
 		std::string Lower(std::string a_text)
 		{
@@ -62,7 +66,10 @@ namespace Settings
 		{
 			std::string line;
 			std::string section;
+			bool        first = true;
 			while (std::getline(a_in, line)) {
+				if (first && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);   // a UTF-8 BOM (Notepad's "UTF-8 with BOM"): the first section header must still read
+				first = false;
 				if (const auto cut = line.find_first_of(";#"); cut != std::string::npos) {
 					line.resize(cut);
 				}
@@ -97,14 +104,26 @@ namespace Settings
 			}
 			g_values.clear();
 			g_reparsed = true;
-			std::istringstream shipped{ std::string(reinterpret_cast<const char*>(kDefaultIni), sizeof(kDefaultIni)) };
+			const std::string_view shippedText(reinterpret_cast<const char*>(kDefaultIni), sizeof(kDefaultIni));
+			std::istringstream     shipped{ std::string(shippedText) };
 			ParseText(shipped);
 			g_shipped = g_values;
-			if (!in) {
-				return false;
+			const bool  opened = static_cast<bool>(in);
+			std::string userText;   // read once, parsed twice, not kept (nothing stays allocated for the list's sake)
+			if (opened) {
+				userText.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+				std::istringstream user{ userText };
+				ParseText(user);
 			}
-			ParseText(in);
-			return true;
+			// [InteriorCells] from each file's raw lines: g_values keeps one value per spelling of a key (the gate plan, "The list").
+			// Parsed whatever [Interior] Enable is, so its warnings show; a reload repeats them only when they changed.
+			auto list = GateRule::BuildList(shippedText, userText);
+			if (list.warnings != g_listWarnings) {
+				for (const auto& w : list.warnings) logger::warn("{}", w);
+				g_listWarnings = std::move(list.warnings);
+			}
+			g_interiorCells = std::move(list.cells);
+			return opened;
 		}
 
 		std::wstring ReadRaw(const wchar_t* a_section, const wchar_t* a_key)
@@ -178,10 +197,17 @@ namespace Settings
 		ReadInt(L"Debug", L"AutoBench", autoBench, 0, 1);
 		ReadInt(L"Debug", L"FogSightProbe", fogSightProbe, 0, 1);
 		ReadInt(L"Debug", L"IndoorProbe", indoorProbe, 0, 2);
+		ReadBool(L"Interior", L"Enable", interiorEnable);
+		ReadInt(L"Interior", L"Style", interiorStyle, 1, 3);
+		ReadBool(L"Interior", L"ResidentialFog", interiorResidentialFog);
+		ReadFloat(L"Interior", L"WorldSize", interiorWorldSize, 1024.0f, 16384.0f);
+		ReadFloat(L"Interior", L"DensityScale", interiorDensityScale, 0.0f, 4.0f);
+		ReadFloat(L"Interior", L"HeightScale", interiorHeightScale, 0.2f, 3.0f);
+		ReadFloat(L"Interior", L"VanillaMistSuppression", interiorVanillaMistSuppression, 0.0f, 1.0f);
 		ReadInt(L"Gameplay", L"FogSight", fogSight, 0, 1);
 		ReadFloat(L"Gameplay", L"FogSightStrength", fogSightStrength, 0.0f, 1.0f);
 		int stage = static_cast<int>(drawStage);
-		ReadInt(L"General", L"DrawStage", stage, 0, 1);
+		ReadInt(L"General", L"DrawStage", stage, 0, 2);
 		drawStage = static_cast<DrawStage>(stage);
 		ReadInt(L"General", L"DebugView", debugView, 0, 4);
 		ReadInt(L"General", L"MenuLanguage", menuLanguage, 0, 1);
@@ -199,6 +225,8 @@ namespace Settings
 		ReadFloat(L"Render", L"Opacity", opacity, 0.0f, 20.0f);
 		ReadFloat(L"Render", L"Brightness", brightness, 0.0f, 10.0f);
 		ReadFloat(L"Render", L"SunMix", sunMix, 0.0f, 2.0f);
+		ReadFloat(L"Render", L"ColorSaturation", colorSaturation, 0.0f, 1.0f);
+		ReadFloat(L"Render", L"FogColorMatch", fogColorMatch, 0.0f, 1.0f);
 		ReadFloat(L"Render", L"GlowStrength", glowStrength, 0.0f, 2.0f);
 		ReadFloat(L"Render", L"GlowAnisotropy", glowAnisotropy, 0.0f, 0.95f);
 		ReadFloat(L"Render", L"FogPower", fogPower, 0.1f, 10.0f);
@@ -232,6 +260,7 @@ namespace Settings
 		ReadInt(L"Render", L"TopClumps", topClumps, 0, 2);
 		ReadInt(L"Render", L"BodyProfile", bodyProfile, 0, 2);
 		ReadInt(L"Render", L"NoiseType", noiseType, 0, 1);
+		ReadInt(L"Render", L"NoiseOneFetch", noiseOneFetch, 0, 1);
 		ReadFloat(L"Render", L"EdgeTolerance", edgeTolerance, 0.0f, 0.3f);
 		ReadInt(L"Render", L"CompositeSplit", compositeSplit, 0, 1);
 		ReadInt(L"Render", L"FarFogHalfRes", farFogHalfRes, 0, 1);
@@ -269,10 +298,14 @@ namespace Settings
 		ReadFloat(L"Placement", L"HollowGain", placeHollowGain, 0.0f, 2.0f);
 		ReadFloat(L"Placement", L"SlopeAttenuation", placeSlopeAttenuation, 0.0f, 1.0f);
 		ReadFloat(L"Placement", L"Land", placeLand, 0.0f, 10.0f);
+		ReadBool(L"Placement", L"TextureBlend", placeTextureBlend);
+		ReadFloat(L"Placement", L"TextureBlendStrength", placeTextureBlendStrength, 0.0f, 2.0f);
+		ReadBool(L"Placement", L"WaterAndMarshOnly", placeWaterAndMarshOnly);
 		ReadFloat(L"Placement", L"SteamHeight", placeSteamHeight, 0.0f, 600.0f);
 		ReadFloat(L"Placement", L"SteamDensity", placeSteamDensity, 0.0f, 5.0f);
 		ReadFloat(L"Conditions", L"Evaporation", condEvaporation, 0.0f, 2.0f);
 		ReadFloat(L"Conditions", L"NightCold", condNightCold, 0.0f, 1.0f);
+		ReadFloat(L"Conditions", L"RandomDayChance", condRandomDayChance, 0.0f, 1.0f);
 		ReadFloat(L"Placement", L"PoolRadius", placePoolRadius, 0.0f, 4000.0f);
 		ReadFloat(L"Placement", L"PoolMaxDepth", placePoolMaxDepth, 0.0f, 600.0f);
 		ReadFloat(L"Placement", L"PoolDensity", placePoolDensity, 0.0f, 5.0f);
@@ -308,6 +341,7 @@ namespace Settings
 		ReadFloat(L"Wind", L"InputSmoothing", windInputSmoothing, 0.0f, 10.0f);
 		ReadFloat(L"Wind", L"Vorticity", vorticity, 0.0f, 20.0f);
 		ReadFloat(L"Wind", L"GustAmount", gustAmount, 0.0f, 3.0f);
+		ReadInt(L"Wind", L"VRProjectileHooks", vrProjectileHooks, 0, 1);
 		ReadFloat(L"Wind", L"GustMinimum", gustMinimum, 0.0f, 1000.0f);
 		ReadFloat(L"Wind", L"GustWavelength", gustWavelength, 100.0f, 10000.0f);
 		ReadFloat(L"Wind", L"FogRefill", fogRefill, 0.0f, 5.0f);
@@ -320,6 +354,7 @@ namespace Settings
 		ReadFloat(L"Wind", L"ActorPushWalk", actorPushWalk, 0.0f, 1.0f);
 		ReadFloat(L"Wind", L"ActorPushMinSpeed", actorPushMinSpeed, 0.0f, 2000.0f);
 		ReadFloat(L"Wind", L"WakeEvaporate", wakeEvaporate, 0.0f, 3.0f);
+		ReadFloat(L"Wind", L"ActorEddies", actorEddies, 0.0f, 2.0f);
 		ReadInt(L"Wind", L"FogSampling", fogSampling, 0, 1);
 		ReadFloat(L"Wind", L"BlastDepth", blastDepth, 0.0f, 20.0f);
 		ReadFloat(L"Wind", L"BlastDuration", blastDuration, 0.1f, 5.0f);
@@ -368,8 +403,18 @@ namespace Settings
 		{
 			const std::scoped_lock lock(g_snapshotLock);
 			g_snapshot = g_values;
+			g_interiorSnapshot = { interiorResidentialFog, g_interiorCells };
+			g_generation.fetch_add(1, std::memory_order_release);
 		}
 	}
+
+	InteriorConfig Interior()
+	{
+		const std::scoped_lock lock(g_snapshotLock);
+		return g_interiorSnapshot;
+	}
+
+	unsigned Generation() { return g_generation.load(std::memory_order_acquire); }
 
 	namespace
 	{
@@ -485,14 +530,14 @@ namespace Settings
 			logger::info("settings: Debug FixedNoisePhase={} (march jitter phase held, diagnosis only)", fixedNoisePhase);
 		}
 		logger::info("settings: WorldSize={} Thickness={} Opacity={} ProfileSteepness={}", worldSize, thickness, opacity, profileSteepness);
-		logger::info("settings: Brightness={} SunMix={} FogPower={} FogMax={} ColorSpace={} RaymarchScale={} RaymarchSteps={} ThinFogStart={} GrassCover={} ReliefGain={}",
-			brightness, sunMix, fogPower, fogMax, colorSpace, raymarchScale, raymarchSteps, thinFogStart, grassCover, reliefGain);
+		logger::info("settings: Brightness={} SunMix={} ColorSaturation={} FogColorMatch={} FogPower={} FogMax={} ColorSpace={} RaymarchScale={} RaymarchSteps={} ThinFogStart={} GrassCover={} ReliefGain={}",
+			brightness, sunMix, colorSaturation, fogColorMatch, fogPower, fogMax, colorSpace, raymarchScale, raymarchSteps, thinFogStart, grassCover, reliefGain);
 		logger::info("settings: Wind Enable={} Walls={} Resolution={} PressureIterations={} WindScale={} Vorticity={} GustAmount={} WallSlope={} "
 					 "SurfaceResponse={}",
 			enableWind, enableWalls, simResolution, pressureIterations, windScale, vorticity, gustAmount, wallSlope, surfaceResponse);
 		logger::info("settings: Wind WindRelax={} VelocityDissipation={} FogRefill={} MaxActors={} ActorRadius={} ActorFollow={} ActorPush={} ActorPushWalk={} "
-					 "ActorPushMinSpeed={} WakeEvaporate={} FogSampling={}",
-			windRelax, velocityDissipation, fogRefill, maxActors, actorRadius, actorFollow, actorPush, actorPushWalk, actorPushMinSpeed, wakeEvaporate, fogSampling);
+					 "ActorPushMinSpeed={} WakeEvaporate={} ActorEddies={} FogSampling={}",
+			windRelax, velocityDissipation, fogRefill, maxActors, actorRadius, actorFollow, actorPush, actorPushWalk, actorPushMinSpeed, wakeEvaporate, actorEddies, fogSampling);
 		logger::info("settings: Wind BlastDepth={} BlastDuration={} BlastRadius={} BlastPush={} ExplosionRadiusScale={} FireEvaporate={} FireClear={} TorchClear={} TorchReach={}", blastDepth,
 			blastDuration, blastRadius, blastPush, explosionRadiusScale, fireEvaporate, fireClear, torchClear, torchReach);
 		logger::info("settings: Wind ProjectileTrails={} ProjectileArrowRadius={} ProjectileSpellRadius={} ProjectileDuration={} ProjectileFireThin={} ProjectileTunnel={} ProjectileTunnelRadius={} ProjectileTunnelNoise={} ProjectilePush={}",
@@ -505,16 +550,24 @@ namespace Settings
 		logger::info("settings: Render LocalLightHalfRes={} CompositeSplit={} FarFogHalfRes={}; Wind StepEvery={}; Gameplay FogSight={} FogSightStrength={}; Debug FogSightProbe={} AutoBench={}", localLightHalfRes, compositeSplit, farFogHalfRes, windStepEvery, fogSight,
 			fogSightStrength, fogSightProbe, autoBench);
 		logger::info("settings: General LowSpec={}; Wind SingleStepFps={}; Debug IndoorProbe={}", lowSpec, windSingleStepFps, indoorProbe);
-		logger::info("settings: Render FlowNoise={} FlowNoiseSpeed={} BillowShade={} TopClumps={} NoiseType={} BodyProfile={}", flowNoise, flowNoiseSpeed, billowShade, topClumps,
-			noiseType, bodyProfile);
+		std::size_t listed = 0;
+		{
+			const std::scoped_lock lock(g_snapshotLock);
+			listed = g_interiorSnapshot.cells.size();
+		}
+		logger::info("settings: Interior Enable={} Style={} ResidentialFog={} WorldSize={:.0f} DensityScale={:.2f} HeightScale={:.2f} VanillaMistSuppression={:.2f}; InteriorCells {} listed",
+			interiorEnable, interiorStyle, interiorResidentialFog, interiorWorldSize, interiorDensityScale, interiorHeightScale, interiorVanillaMistSuppression, listed);
+		logger::info("settings: Render FlowNoise={} FlowNoiseSpeed={} BillowShade={} TopClumps={} NoiseType={} NoiseOneFetch={} BodyProfile={}", flowNoise, flowNoiseSpeed, billowShade, topClumps,
+			noiseType, noiseOneFetch, bodyProfile);
 		logger::info("settings: HeightResolution={} RecenterDistance={} HeightRetriesPerFrame={}",
 			heightResolution, recenterDistance, heightRetriesPerFrame);
 		logger::info("settings: FarFog Enable={} NoiseAmount={} Pools={}; PoolMinVisibility={}", farFog, farFogNoiseAmount, farPools, placePoolMinVisibility);
-		logger::info("settings: Conditions Enable={} Night={} MorningPeak={} Afternoon={} Wind {}..{} x{} Survival={} NightCold={}", conditions, condNight,
-			condMorningPeak, condAfternoon, condWindLow, condWindHigh, condWindSuppress, condUseSurvival, condNightCold);
-		logger::info("settings: Placement Enable={} Lake={} River={} MarshWater={} MarshLand={} HotSpring={} Sea={} SeaSmoke={} RiverSmoke={} Shore {} over {} Valley {} / {} within {} HollowGain={} SlopeAttenuation={} Land={} SteamHeight={} SteamDensity={} Evaporation={} Pool {} / {} x{} BankCap={}",
-			placement, placeLake, placeRiver, placeMarshWater, placeMarshLand, placeHotSpring, placeSeaRadiation, placeSeaSteam, placeFreshSteam,
-			placeShoreFactor, placeShoreDistance, placeValleyStrength, placeValleyScale, placeValleyRadius, placeHollowGain, placeSlopeAttenuation, placeLand, placeSteamHeight,
+		logger::info("settings: Conditions Enable={} Night={} MorningPeak={} Afternoon={} Wind {}..{} x{} Survival={} NightCold={} RandomDayChance={}", conditions, condNight,
+			condMorningPeak, condAfternoon, condWindLow, condWindHigh, condWindSuppress, condUseSurvival, condNightCold, condRandomDayChance);
+		logger::info("settings: Placement Enable={} WaterAndMarshOnly={} Lake={} River={} MarshWater={} MarshLand={} HotSpring={} Sea={} SeaSmoke={} RiverSmoke={} Shore {} over {} Valley {} / {} within {} HollowGain={} SlopeAttenuation={} Land={} TextureBlend={} TextureBlendStrength={} SteamHeight={} SteamDensity={} Evaporation={} Pool {} / {} x{} BankCap={}",
+			placement, placeWaterAndMarshOnly, placeLake, placeRiver, placeMarshWater, placeMarshLand, placeHotSpring, placeSeaRadiation, placeSeaSteam, placeFreshSteam,
+			placeShoreFactor, placeShoreDistance, placeValleyStrength, placeValleyScale, placeValleyRadius, placeHollowGain, placeSlopeAttenuation, placeLand,
+			placeTextureBlend, placeTextureBlendStrength, placeSteamHeight,
 			placeSteamDensity, condEvaporation, placePoolRadius, placePoolMaxDepth, placePoolDensity, placeBankCap);
 		logger::info("settings: CoarsePools={} CoarsePoolRadius={} CoarseTolerance={} WispAmount={} GlowStrength={} GlowAnisotropy={}", coarsePools,
 			coarsePoolRadius, coarseTolerance, wispAmount, glowStrength, glowAnisotropy);

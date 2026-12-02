@@ -26,12 +26,32 @@
 #include "RegionRules.h"
 #include "EditorID.h"
 #include "FogSight.h"
+#include "IndoorField.h"
+#include "IndoorPresets.h"
 #include "IndoorProbe.h"
+#include "InteriorGate.h"
 
 namespace FogRenderer
 {
 	namespace
 	{
+		struct IndoorDrawParams
+		{
+			bool               active{ false };
+			RE::TESObjectCELL* cell{ nullptr };
+			GateRule::Kind     kind{ GateRule::Kind::kDungeon };
+			int                resolution{ 0 };
+			float              minZ{ 0.0f };
+			float              maxZ{ 0.0f };
+			float              thickness{ 90.0f };
+			float              upperHeight{ 0.0f };
+			float              ambLum{ 0.0f };
+			float              fade{ 1.0f };
+		};
+
+		std::chrono::steady_clock::time_point g_indoorFadeStart{};
+		std::uint32_t                         g_indoorLightLoggedCell{ 0 };
+		bool                                  g_lastDrawInterior{ false };   // resets temporal history on indoor<->outdoor switch (Claude review #6)
 		// This frame's camera, lighting and field facts, filled in Draw and read by the raymarch and the logs.
 		struct FrameParams
 		{
@@ -72,6 +92,17 @@ namespace FogRenderer
 		// Periodic state lines are for diagnosis only: off in a normal play session.
 		bool kDiagLogs() { return Settings::selfTest || Settings::profiler; }
 
+		// Skyrim VR's shadow state has its own layout: two eyes, members at other offsets. Reading the flat one there
+		// (or eye 1 through the flat one) is wrong, so every read goes through this.
+#if defined(ENABLE_SKYRIM_VR) && !defined(EXCLUSIVE_SKYRIM_VR)
+#error GroundFog builds either for SE/AE or for VR alone (GF_VR): a combined build would read the flat shadow state in VR.
+#endif
+#if defined(EXCLUSIVE_SKYRIM_VR)
+		auto& ShadowData(RE::BSGraphics::RendererShadowState* a_state) { return a_state->GetVRRuntimeData(); }
+#else
+		auto& ShadowData(RE::BSGraphics::RendererShadowState* a_state) { return a_state->GetRuntimeData(); }
+#endif
+
 		ID3D11BlendState*         g_blend{ nullptr };
 		ID3D11RasterizerState*    g_raster{ nullptr };
 		ID3D11DepthStencilState*  g_depthOff{ nullptr };
@@ -98,10 +129,23 @@ namespace FogRenderer
 			std::future<std::pair<NoiseVolume::Volume, NoiseVolume::Stats>> job;
 			std::chrono::steady_clock::time_point started{};
 		};
-		NoiseKind g_noiseKinds[2];
-		// The noise kind bound this frame: NoiseType 1 once its volume is in, else the value volume.
-		int BoundNoiseKind() { return Settings::noiseType == 1 && g_noiseKinds[1].srv ? 1 : 0; }
-		ID3D11ShaderResourceView* BoundNoiseSrv() { return BoundNoiseKind() == 1 ? g_noiseKinds[1].srv : g_noiseSrv; }
+		NoiseKind g_noiseKinds[4];   // 0=value 2-fetch, 1=PW 2-fetch, 2=value one-fetch, 3=PW one-fetch
+		int WantedNoiseKind() { return (Settings::noiseType == 1 ? 1 : 0) + (Settings::noiseOneFetch ? 2 : 0); }
+		// The noise kind bound this frame: wanted slot once its volume is ready, else fall back to legacy 2-fetch slot.
+		int BoundNoiseKind()
+		{
+			const int want = WantedNoiseKind();
+			if (want == 0) return 0;
+			if (g_noiseKinds[want].srv) return want;
+			const int base = want & 1;
+			return (base == 1 && g_noiseKinds[1].srv) ? 1 : 0;
+		}
+		bool BoundNoiseIsOneFetch() { return BoundNoiseKind() >= 2; }
+		ID3D11ShaderResourceView* BoundNoiseSrv()
+		{
+			const int k = BoundNoiseKind();
+			return k == 0 ? g_noiseSrv : g_noiseKinds[k].srv;
+		}
 		ID3D11ShaderResourceView* BoundNoiseCorr() { return g_noiseKinds[BoundNoiseKind()].corrSrv; }
 		ID3D11VertexShader*       g_rayVs{ nullptr };
 		ID3D11PixelShader*        g_rayMarch{ nullptr };
@@ -167,21 +211,24 @@ namespace FogRenderer
 		std::uint64_t             g_heightTexRev{ 0 };        // bumped whenever g_heightTex is recreated or updated on the GPU
 		std::uint64_t             g_landCacheHitsBase{ 0 };
 		std::uint64_t             g_landCacheMissesBase{ 0 };
+		std::uint64_t             g_wallCacheHitsBase{ 0 };
+		std::uint64_t             g_wallCacheMissesBase{ 0 };
 		ID3D11Texture2D*          g_blurTex{ nullptr };
 		ID3D11RenderTargetView*   g_blurRtv{ nullptr };
 		ID3D11ShaderResourceView* g_blurSrv{ nullptr };
 		UINT                      g_blurW{ 0 };
 		UINT                      g_blurH{ 0 };
-		// [Render] TemporalBlend > 0: two history targets of the low-res march, used in turn (kTemporalPS), made on first use
+		// [Render] TemporalBlend > 0: two history targets of the low-res march per eye, used in turn (kTemporalPS), made on first use
 		ID3D11PixelShader*        g_rayTemporal{ nullptr };
 		bool                      g_rayTemporalFailed{ false };
-		ID3D11Texture2D*          g_histTex[2]{};
-		ID3D11RenderTargetView*   g_histRtv[2]{};
-		ID3D11ShaderResourceView* g_histSrv[2]{};
+		ID3D11Texture2D*          g_histTex[2][2]{};
+		ID3D11RenderTargetView*   g_histRtv[2][2]{};
+		ID3D11ShaderResourceView* g_histSrv[2][2]{};
 		UINT                      g_histW{ 0 };
 		UINT                      g_histH{ 0 };
-		int                       g_histLast{ 0 };          // the target last frame wrote
-		bool                      g_histValid{ false };     // g_histTex[g_histLast] holds last frame's result
+		int                       g_histEyes{ 0 };          // 1 on SE/AE, 2 on VR
+		int                       g_histLast[2]{ 0, 0 };    // the target last frame wrote, per eye
+		bool                      g_histValid[2]{ false, false };   // g_histTex[eye][g_histLast[eye]] holds last frame's result
 		// SunShadow: per field texel the optical depth toward the sun at four heights (RaymarchShaders::kSunColsCS)
 		ID3D11ComputeShader*       g_sunCs{ nullptr };
 		ID3D11Buffer*              g_sunCb{ nullptr };
@@ -220,9 +267,9 @@ namespace FogRenderer
 			}
 			return Settings::fogBlurRadius;
 		}
-		std::uint64_t             g_histFrame{ 0 };         // g_frame of that write
-		float                     g_prevViewProj[16]{};
-		float                     g_prevAdjust[3]{};
+		std::uint64_t             g_histFrame[2]{ 0, 0 };   // g_frame of that write, per eye
+		float                     g_prevViewProj[2][16]{};
+		float                     g_prevAdjust[2][3]{};
 		UINT                      g_lowW{ 0 };
 		UINT                      g_lowH{ 0 };
 		// GrassCover (ini [Render] GrassCover > 0 only, RaymarchShaders.h kCoverPS / kCoverFlagPS): the continuation target at the
@@ -253,6 +300,12 @@ namespace FogRenderer
 		std::vector<GpuTimer::Sample> g_benchSamples[8];   // fog draw, wind step, then the six passes
 		std::chrono::steady_clock::time_point g_lastGpuLog{};
 		WindField::Stats                      g_windBase{};   // the [WIND] line's counts start here (kept current while the profiler is off)
+		IndoorField::LightMaskStats           g_lightMaskBase{};
+		std::size_t                           g_lastIndoorUsedLights{ 0 };
+		std::size_t                           g_lastIndoorPassedLights{ 0 };
+		std::size_t                           g_lastIndoorActiveLights{ 0 };
+		std::vector<std::uintptr_t>           g_prevIndoorLightIds;
+		const RE::TESObjectCELL*              g_prevIndoorCell{ nullptr };
 		// EnableProfiler=1: time this plugin holds the game's render thread (its driver calls included, the GPU's work not).
 		struct CpuStat
 		{
@@ -374,7 +427,26 @@ namespace FogRenderer
 		// Mean x of the last applied build, for the log. Cells with unknown height count with their 1.0, and the cell
 		// counts beside it in the log line are taken when a build is requested, so the two can be one build apart.
 		float                        g_placeMean{ 0.0f };
+		float                        g_rawDaylight{ 0.0f };         // SunReach x day before weather attenuation (for FillLocalLights)
+		float                        g_sunWeatherShare{ 1.0f };     // interpolated direct-sun transmission from sky weather flags
+		bool                         g_placeBuiltWaterOnly{ false }; // whether uploaded g_placeTex was built with waterAndMarshOnly
+		bool                         g_waterOnlyDisabledWarned{ false };
 		std::array<float, 4>         g_glowLog{};            // last glow: direction toward the sun, strength (for the log)
+		bool WaterOnlyActive()
+		{
+			if (!Settings::placeWaterAndMarshOnly || g_regionRule.kind == WorldspaceRules::Kind::kAlways) {
+				if (!Settings::placeWaterAndMarshOnly) g_waterOnlyDisabledWarned = false;
+				return false;
+			}
+			if (!Settings::placement) {
+				if (!g_waterOnlyDisabledWarned) {
+					g_waterOnlyDisabledWarned = true;
+					logger::warn("[Placement] WaterAndMarshOnly = 1 ignored because [Placement] Enable = 0");
+				}
+				return false;
+			}
+			return true;
+		}
 		void DropPlaceJob();   // waits for and drops a running placement build (defined with UpdatePlacement)
 		// Height fog base: the player's height, smoothed so climbing a hill does not visibly lift the fog.
 		float                     g_heightFogBase{ 0.0f };
@@ -484,6 +556,7 @@ namespace FogRenderer
 
 		void ReleaseAll()
 		{
+			IndoorField::Release();
 			SafeRelease(g_blend);
 			SafeRelease(g_raster);
 			SafeRelease(g_depthOff);
@@ -555,13 +628,16 @@ namespace FogRenderer
 			g_blurW = g_blurH = 0;
 			SafeRelease(g_rayTemporal);
 			g_rayTemporalFailed = false;
-			for (int k = 0; k < 2; ++k) {
-				SafeRelease(g_histSrv[k]);
-				SafeRelease(g_histRtv[k]);
-				SafeRelease(g_histTex[k]);
+			for (int e = 0; e < 2; ++e) {
+				for (int k = 0; k < 2; ++k) {
+					SafeRelease(g_histSrv[e][k]);
+					SafeRelease(g_histRtv[e][k]);
+					SafeRelease(g_histTex[e][k]);
+				}
+				g_histValid[e] = false;
 			}
 			g_histW = g_histH = 0;
-			g_histValid = false;
+			g_histEyes = 0;
 			SafeRelease(g_coverPs);
 			SafeRelease(g_coverFlagPs);
 			SafeRelease(g_coverSrv);
@@ -895,10 +971,36 @@ namespace FogRenderer
 			a_elevationDeg = std::asin(std::clamp(-d.z / len, -1.0f, 1.0f)) * 57.29578f;
 		}
 
+		float WeatherSunShareOf(const RE::TESWeather* a_w)
+		{
+			if (!a_w) return 1.0f;
+			const auto f = a_w->data.flags;
+			return FogLight::WeatherSunShare(
+				f.any(RE::TESWeather::WeatherDataFlag::kRainy),
+				f.any(RE::TESWeather::WeatherDataFlag::kSnow),
+				f.any(RE::TESWeather::WeatherDataFlag::kCloudy),
+				f.any(RE::TESWeather::WeatherDataFlag::kPleasant),
+				true);
+		}
+
+		float WeatherSunShareNow(const RE::Sky* a_sky)
+		{
+			if (!a_sky) return 1.0f;
+			const RE::TESWeather* cur = a_sky->currentWeather;
+			const RE::TESWeather* last = a_sky->lastWeather;
+			if (!cur && !last) return 1.0f;
+			const float now = cur ? WeatherSunShareOf(cur) : WeatherSunShareOf(last);
+			const float prev = last ? WeatherSunShareOf(last) : now;
+			const float pct = std::clamp(std::isfinite(a_sky->currentWeatherPct) ? a_sky->currentWeatherPct : 1.0f, 0.0f, 1.0f);
+			return prev + (now - prev) * pct;
+		}
+
 		void FillLighting(FrameParams& a_cb)
 		{
 			auto* sky = RE::Sky::GetSingleton();
 			if (!sky) {
+				g_rawDaylight = 0.0f;
+				g_sunWeatherShare = 1.0f;
 				a_cb.fogColor[0] = a_cb.fogColor[1] = a_cb.fogColor[2] = ToWorking(0.6f) * Settings::brightness;
 				a_cb.distFog[0] = 1.0e6f;
 				a_cb.distFog[1] = 2.0e6f;
@@ -906,19 +1008,21 @@ namespace FogRenderer
 			}
 			using Color = RE::TESWeather::ColorTypes;
 			// Colour from the light that reaches the fog (FogLight.h): the sky's and the sun's chromaticities, the sun's
-			// by its share of the light at this sun height where it reaches the layer. Brightness is kept as it was
-			// tuned in game: the luminance of ambient x 0.65 + sunlight x 0.35 (light adds linearly, so the colours
-			// are converted to the working space first).
+			// by its share of the light at this sun height where it reaches the layer, attenuated under cloudy/snowy/rainy
+			// skies. Brightness is kept as it was tuned in game: luminance of ambient x 0.65 + sunlight x 0.35.
 			bool        badAmb = false;
 			bool        badSun = false;
+			bool        badFogNear = false;
 			const auto& rawAmb = sky->skyColor[Color::kAmbient];
 			const auto& rawSun = sky->skyColor[Color::kSunlight];
 			const auto  ambient = ToWorking(SanitizeColour(rawAmb, &badAmb));
 			const auto  sun = ToWorking(SanitizeColour(rawSun, &badSun));
+			const auto  fogNearW = ToWorking(SanitizeColour(sky->skyColor[Color::kFogNear], &badFogNear));
 			const bool  badColour = badAmb || badSun;
 			constexpr float kBrightSun = 0.35f;
 			const FogLight::Rgb skyRgb{ ambient.red, ambient.green, ambient.blue };
 			const FogLight::Rgb sunRgb{ sun.red, sun.green, sun.blue };
+			const FogLight::Rgb fogNearRgb{ fogNearW.red, fogNearW.green, fogNearW.blue };
 			const float luminance = FogLight::Luminance(skyRgb) * (1.0f - kBrightSun) + FogLight::Luminance(sunRgb) * kBrightSun;
 			// Pass a negative marker to FogLight::Colour when a raw channel was negative/non-finite so its chroma falls back to neutral grey.
 			const FogLight::Rgb skyIn = badAmb ? FogLight::Rgb{ -1.0f, 0.0f, 0.0f } : skyRgb;
@@ -926,21 +1030,27 @@ namespace FogRenderer
 			float       elevation = 0.0f;
 			float       day = 0.0f;
 			SunHeight(elevation, day);
-			const float weight = FogLight::SunWeight(elevation, day, Settings::sunMix);
+			const float weatherSun = WeatherSunShareNow(sky);
+			const float rawDaylight = FogLight::SunReach(elevation) * std::clamp(day, 0.0f, 1.0f);
+			g_rawDaylight = rawDaylight;
+			g_sunWeatherShare = weatherSun;
+			const float weight = FogLight::SunWeight(elevation, day, Settings::sunMix, weatherSun);
 			const int   space = Settings::colorSpace >= 0 ? Settings::colorSpace : WeatherFog::AutoColorSpace();
 			const float maxGain = space == 1 ? FogLight::kMaxChromaGainLinear : FogLight::kMaxChromaGain;
 			float       gainMain = 1.0f;
 			float       gainShade = 1.0f;
-			const auto  rgb = FogLight::Colour(skyIn, sunIn, weight, luminance, &gainMain, maxGain);
+			const auto  rgbBase = FogLight::Colour(skyIn, sunIn, weight, luminance, &gainMain, maxGain);
+			const auto  rgb = FogLight::ApplyColorOptions(rgbBase, fogNearRgb, badFogNear, Settings::fogColorMatch, Settings::colorSaturation, maxGain);
 			g_lightLog = { elevation, weight };
 			g_lightAmbLog = { rawAmb.red, rawAmb.green, rawAmb.blue };
 			g_lightSunLog = { rawSun.red, rawSun.green, rawSun.blue };
 			CopyColour(a_cb.fogColor, RE::NiColor{ rgb[0], rgb[1], rgb[2] }, Settings::brightness);
 			g_lightOutLog = { a_cb.fogColor[0], a_cb.fogColor[1], a_cb.fogColor[2] };
 			// SunShadow's shaded colour: the sky's hue, darker by the sun's share (ShadeBrightness at its full share)
-			const auto shade = FogLight::Colour(skyIn, sunIn, 0.0f, luminance * (1.0f - weight * (1.0f - Settings::shadeBrightness)), &gainShade, maxGain);
+			const auto shadeBase = FogLight::Colour(skyIn, sunIn, 0.0f, luminance * (1.0f - weight * (1.0f - Settings::shadeBrightness)), &gainShade, maxGain);
+			const auto shade = FogLight::ApplyColorOptions(shadeBase, fogNearRgb, badFogNear, Settings::fogColorMatch, Settings::colorSaturation, maxGain);
 			CopyColour(a_cb.fogShade, RE::NiColor{ shade[0], shade[1], shade[2] }, Settings::brightness);
-			a_cb.fogShade[3] = FogLight::SunReach(elevation) * std::clamp(day, 0.0f, 1.0f);
+			a_cb.fogShade[3] = rawDaylight * weatherSun;
 			g_lightGainLog = std::max(gainMain, gainShade);
 			const RE::FormID wid = sky->currentWeather ? sky->currentWeather->GetFormID() : 0;
 			if (badColour && !g_lightBadLogged) {
@@ -954,7 +1064,7 @@ namespace FogRenderer
 					wid, space, g_lightGainLog, maxGain, rawAmb.red, rawAmb.green, rawAmb.blue, rawSun.red, rawSun.green, rawSun.blue,
 					a_cb.fogColor[0], a_cb.fogColor[1], a_cb.fogColor[2]);
 			}
-			CopyColour(a_cb.distFogColorNear, ToWorking(SanitizeColour(sky->skyColor[Color::kFogNear])), 1.0f);
+			CopyColour(a_cb.distFogColorNear, fogNearW, 1.0f);
 			CopyColour(a_cb.distFogColorFar, ToWorking(SanitizeColour(sky->skyColor[Color::kFogFar])), 1.0f);
 			// GameFogScale stretches the weathers' fog distances; undo what was applied to the current weather so our
 			// colour ramp keeps the record's own (weathers another mod changed are not scaled, GameFog::ScaleFor = 1).
@@ -965,6 +1075,78 @@ namespace FogRenderer
 			a_cb.distFog[1] = std::max(rawFar, rawNear + 1.0f) / scale;
 			a_cb.distFog[2] = Settings::fogPower;
 			a_cb.distFog[3] = Settings::fogMax;
+		}
+
+		// Indoor 1a lighting (DESIGN-indoor-1a-draw.md section 4.1):
+		//   1. BSShaderManager::State::directionalAmbientTransform (translate + 0.3 * rotate[:,2])
+		//   2. Fallback when luminance <= 1e-5: cell->GetLighting() / lightingTemplate ambient
+		//   3. Tint from ShadowSceneNode::fogProperty->nearColor (when luminance >= 1e-4), else KindPreset::neutralTint.
+		void FillIndoorLighting(FrameParams& a_cb, RE::TESObjectCELL* a_cell, GateRule::Kind a_kind, float& a_outAmbLum)
+		{
+			const auto& kindP = IndoorPresets::ForKind(a_kind);
+			auto&       state = RE::BSShaderManager::State::GetSingleton();
+			const auto& m = state.directionalAmbientTransform;
+			const RE::NiColor rawDalc{ m.translate.x + 0.3f * m.rotate.entry[0][2], m.translate.y + 0.3f * m.rotate.entry[1][2],
+				m.translate.z + 0.3f * m.rotate.entry[2][2] };
+			RE::NiColor rawAmb = SanitizeColour(rawDalc);
+			const float dalcLum = FogLight::Luminance({ rawAmb.red, rawAmb.green, rawAmb.blue });
+			if (dalcLum <= 1.0e-5f && a_cell) {
+				const RE::INTERIOR_DATA* src = a_cell->GetLighting();
+				const auto*              tmpl = a_cell->GetRuntimeData().lightingTemplate;
+				if (src && tmpl && (src->lightingTemplateInheritanceFlags.underlying() & 0x1u) != 0) {
+					src = &tmpl->data;
+				}
+				if (src) {
+					rawAmb = SanitizeColour(RE::NiColor{ static_cast<float>(src->ambient.red) / 255.0f,
+						static_cast<float>(src->ambient.green) / 255.0f, static_cast<float>(src->ambient.blue) / 255.0f });
+				}
+			}
+			const auto  amb = ToWorking(rawAmb);
+			const float ambLum = FogLight::Luminance({ amb.red, amb.green, amb.blue });
+			a_outAmbLum = ambLum;
+
+			// Tint: ShadowSceneNode::fogProperty->nearColor if non-black, else per-Kind neutral fallback
+			RE::NiColor tint = ToWorking(RE::NiColor{ kindP.neutralTint[0], kindP.neutralTint[1], kindP.neutralTint[2] });
+			const char* tintSrc = "neutral";
+			if (auto* ssn = state.shadowSceneNode[0]) {
+				if (const auto* fog = ssn->GetRuntimeData().fogProperty.get()) {
+					const auto  rawNear = SanitizeColour(fog->nearColor);
+					const float nearLum = FogLight::Luminance({ rawNear.red, rawNear.green, rawNear.blue });
+					if (nearLum >= 1.0e-4f) {
+						const auto  wNear = ToWorking(rawNear);
+						const float wLum = std::max(FogLight::Luminance({ wNear.red, wNear.green, wNear.blue }), 1.0e-4f);
+						float       tr = wNear.red / wLum, tg = wNear.green / wLum, tb = wNear.blue / wLum;
+						const float peak = std::max({ tr, tg, tb, 1.0f });
+						if (peak > FogLight::kMaxChromaPeak) {
+							const float sc = FogLight::kMaxChromaPeak / peak;
+							tr *= sc; tg *= sc; tb *= sc;
+						}
+						tint = { tr, tg, tb };
+						tintSrc = "fogNear";
+					}
+				}
+			}
+			const float ts = std::clamp(kindP.tintStrength, 0.0f, 1.0f);
+			const RE::NiColor baseCol{
+				amb.red * (1.0f + (tint.red - 1.0f) * ts),
+				amb.green * (1.0f + (tint.green - 1.0f) * ts),
+				amb.blue * (1.0f + (tint.blue - 1.0f) * ts)
+			};
+			CopyColour(a_cb.fogColor, baseCol, Settings::brightness);
+			for (int c = 0; c < 4; ++c) a_cb.fogShade[c] = 0.0f;
+			a_cb.distFog[0] = 1.0e6f;
+			a_cb.distFog[1] = 2.0e6f;
+			a_cb.distFog[2] = 1.0f;
+			a_cb.distFog[3] = 0.0f;
+
+			const std::uint32_t cid = a_cell ? a_cell->GetFormID() : 0u;
+			if (cid != 0 && cid != g_indoorLightLoggedCell) {
+				g_indoorLightLoggedCell = cid;
+				const int cs = Settings::colorSpace >= 0 ? Settings::colorSpace : WeatherFog::AutoColorSpace();
+				logger::info("[Indoor] light {:08X} (kind {}): rawDALC ({:.4f},{:.4f},{:.4f}) colorSpace={} workingAmb ({:.4f},{:.4f},{:.4f}) lum={:.4f} tint={} fogCol ({:.4f},{:.4f},{:.4f})",
+					cid, GateRule::KindText(a_kind), rawDalc.red, rawDalc.green, rawDalc.blue, cs, amb.red, amb.green, amb.blue, ambLum, tintSrc,
+					a_cb.fogColor[0], a_cb.fogColor[1], a_cb.fogColor[2]);
+			}
 		}
 
 		// The blur pass's shader (compiled on first use, once: a failure leaves FogBlurRadius without effect) and its target.
@@ -1235,14 +1417,17 @@ namespace FogRenderer
 					return false;
 				}
 			}
-			if (g_histTex[0] && g_histTex[1] && g_histW == a_w && g_histH == a_h) {
+			const int eyes = REL::Module::IsVR() ? 2 : 1;
+			if (g_histTex[0][0] && g_histTex[0][1] && g_histEyes == eyes && g_histW == a_w && g_histH == a_h) {
 				return true;
 			}
-			g_histValid = false;
-			for (int k = 0; k < 2; ++k) {
-				SafeRelease(g_histSrv[k]);
-				SafeRelease(g_histRtv[k]);
-				SafeRelease(g_histTex[k]);
+			for (int e = 0; e < 2; ++e) {
+				g_histValid[e] = false;
+				for (int k = 0; k < 2; ++k) {
+					SafeRelease(g_histSrv[e][k]);
+					SafeRelease(g_histRtv[e][k]);
+					SafeRelease(g_histTex[e][k]);
+				}
 			}
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = a_w;
@@ -1251,20 +1436,26 @@ namespace FogRenderer
 			desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;   // as the march target: distances exceed fp16
 			desc.SampleDesc.Count = 1;
 			desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-			for (int k = 0; k < 2; ++k) {
-				if (FAILED(a_device->CreateTexture2D(&desc, nullptr, &g_histTex[k])) ||
-					FAILED(a_device->CreateRenderTargetView(g_histTex[k], nullptr, &g_histRtv[k])) ||
-					FAILED(a_device->CreateShaderResourceView(g_histTex[k], nullptr, &g_histSrv[k]))) {
-					for (int j = 0; j < 2; ++j) {
-						SafeRelease(g_histSrv[j]);
-						SafeRelease(g_histRtv[j]);
-						SafeRelease(g_histTex[j]);
+			for (int e = 0; e < eyes; ++e) {
+				for (int k = 0; k < 2; ++k) {
+					if (FAILED(a_device->CreateTexture2D(&desc, nullptr, &g_histTex[e][k])) ||
+						FAILED(a_device->CreateRenderTargetView(g_histTex[e][k], nullptr, &g_histRtv[e][k])) ||
+						FAILED(a_device->CreateShaderResourceView(g_histTex[e][k], nullptr, &g_histSrv[e][k]))) {
+						for (int ej = 0; ej < 2; ++ej) {
+							for (int j = 0; j < 2; ++j) {
+								SafeRelease(g_histSrv[ej][j]);
+								SafeRelease(g_histRtv[ej][j]);
+								SafeRelease(g_histTex[ej][j]);
+							}
+						}
+						g_histEyes = 0;
+						return false;   // the next frame tries again; the fog is drawn without the history meanwhile
 					}
-					return false;   // the next frame tries again; the fog is drawn without the history meanwhile
 				}
 			}
 			g_histW = a_w;
 			g_histH = a_h;
+			g_histEyes = eyes;
 			return true;
 		}
 
@@ -1470,7 +1661,7 @@ namespace FogRenderer
 			if (a_depth.depthSRV) reinterpret_cast<ID3D11ShaderResourceView*>(a_depth.depthSRV)->GetDesc(&srvDesc);
 
 			auto*        shadow = RE::BSGraphics::RendererShadowState::GetSingleton();
-			const auto&  view = shadow->GetRuntimeData().cameraData.getEye();
+			const auto&  view = ShadowData(shadow).cameraData.getEye();
 			const float* v = reinterpret_cast<const float*>(&view.viewMat);
 			const float* pr = reinterpret_cast<const float*>(&view.projMat);
 
@@ -1512,7 +1703,7 @@ namespace FogRenderer
 		// low-res march can be read; the caller's StateGuard restores them, ComputeGuard restores the compute
 		// bindings. Debug only.
 		bool RunProbe(ID3D11DeviceContext* a_ctx, float a_phase, ID3D11ShaderResourceView* a_depthSrv, ID3D11ShaderResourceView* a_sceneSrv,
-			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv)
+			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false)
 		{
 			const ComputeGuard guard(a_ctx);
 			a_ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1555,7 +1746,23 @@ namespace FogRenderer
 			a_ctx->CSGetShaderResources(19, 2, savedFar);
 			ID3D11ShaderResourceView* farIn[2]{ g_farThisFrame ? g_farSrv : nullptr, g_farThisFrame ? g_farLitSrv : nullptr };
 			a_ctx->CSSetShaderResources(19, 2, farIn);
+			ID3D11ShaderResourceView* savedLightMask = nullptr;   // t21: IndoorLightMask (bound only when active indoors, matching PS)
+			if (a_bindLightMask) {
+				a_ctx->CSGetShaderResources(21, 1, &savedLightMask);
+				ID3D11ShaderResourceView* lmIn = IndoorField::LightMaskSrv();
+				a_ctx->CSSetShaderResources(21, 1, &lmIn);
+			}
+			ID3D11ShaderResourceView* savedFlowGrad = nullptr;   // t22: precomputed FlowGradient (CSFlowGrad), matching PS
+			a_ctx->CSGetShaderResources(22, 1, &savedFlowGrad);
+			ID3D11ShaderResourceView* fgIn = WindField::FlowGradSrv();
+			a_ctx->CSSetShaderResources(22, 1, &fgIn);
 			a_ctx->Dispatch(1, 1, 1);
+			a_ctx->CSSetShaderResources(22, 1, &savedFlowGrad);
+			SafeRelease(savedFlowGrad);
+			if (a_bindLightMask) {
+				a_ctx->CSSetShaderResources(21, 1, &savedLightMask);
+				SafeRelease(savedLightMask);
+			}
 			a_ctx->CSSetShaderResources(19, 2, savedFar);
 			SafeRelease(savedFar[0]);
 			SafeRelease(savedFar[1]);
@@ -1795,8 +2002,8 @@ namespace FogRenderer
 
 		// The region value in use: none in an "always" worldspace, whose amount is fixed (and where the sky may still hold
 		// the region the player came from: which one is not known, reviewer 2026-11-11).
-		float GeoNow() { return g_regionRule.kind == WorldspaceRules::Kind::kAlways ? 0.0f : g_geo; }
-		float GeoFarNow() { return g_regionRule.kind == WorldspaceRules::Kind::kAlways ? 0.0f : g_geoFar; }
+		float GeoNow() { return (g_regionRule.kind == WorldspaceRules::Kind::kAlways || WaterOnlyActive()) ? 0.0f : g_geo; }
+		float GeoFarNow() { return (g_regionRule.kind == WorldspaceRules::Kind::kAlways || WaterOnlyActive()) ? 0.0f : g_geoFar; }
 
 		// This frame's fog conditions from the clock, the sky and (when installed) Survival Mode Improved.
 		void UpdateConditions()
@@ -1809,6 +2016,9 @@ namespace FogRenderer
 			if (auto* cal = RE::Calendar::GetSingleton()) {
 				in.hour = cal->GetHour();
 				in.month = static_cast<int>(cal->GetMonth());
+				in.year = static_cast<int>(cal->GetYear());
+				in.day = static_cast<int>(cal->GetDay());
+				in.hasCalendarDate = true;
 			}
 			if (auto* sky = RE::Sky::GetSingleton()) {
 				// Gusts (Sky::windSpeed changes every few seconds) must not pump the fog: wind thins radiation fog over
@@ -1862,6 +2072,7 @@ namespace FogRenderer
 			p.windSuppress = Settings::condWindSuppress;
 			p.evaporation = Settings::condEvaporation;
 			p.nightCold = Settings::condNightCold;
+			p.randomDayChance = Settings::condRandomDayChance;
 			g_condSky = in;
 			g_cond = FogConditions::Compute(in, p);
 			if (g_regionRule.kind == WorldspaceRules::Kind::kAlways) {
@@ -1878,6 +2089,7 @@ namespace FogRenderer
 		// the far pools take the same density, so the two still meet at the field's edge.
 		float PoolDensityNow()
 		{
+			if (WaterOnlyActive()) return 0.0f;
 			return PlacementRules::LimitPoolDensity(Settings::placePoolDensity * std::min(RadiationStrength(), 2.0f),
 				Settings::opacity * g_weatherFactor * (1.0f + 0.6f * Settings::wispAmount), RaymarchShaders::kUpperSteepnessCpp, Settings::placePoolMinVisibility);
 		}
@@ -1894,7 +2106,9 @@ namespace FogRenderer
 			float                             cell{ 64.0f };
 			int                               size{ 0 };
 			std::uint32_t                     generation{ 0 };
+			std::uint32_t                     settingsGen{ 0 };
 			float                             fill{ 1.0f };
+			bool                              waterOnly{ false };
 			PlacementRules::ShoreSummary      shore;   // filled by a build made with the diagnostic logs on (not by easing-only steps)
 			// Coarse pools (wide valleys), built in the same job when its inputs are set (coarseSize > 0).
 			std::vector<std::array<float, 4>> coarse;   // x = ground (or unknown), w = pool depth
@@ -1907,6 +2121,9 @@ namespace FogRenderer
 		float                 g_placeReqOriginX{ 0.0f };   // inputs of the last requested build
 		float                 g_placeReqOriginY{ 0.0f };
 		std::uint32_t         g_placeReqGeneration{ 0 };
+		std::uint32_t         g_placeReqSettingsGen{ 0 };
+		std::uint32_t         g_ltexOverrideGen{ 0 };
+		std::unordered_map<std::string, float> g_ltexOverrides;
 		std::array<float, 4>  g_placeGrid{ 0.0f, 0.0f, 0.0f, 0.0f };   // uploaded texture: origin x, y, cell, size
 		std::uint32_t             g_coarseGen{ 0 };          // Terrain::CoarseGeneration of the uploaded coarse texture
 		std::vector<float>        g_coarseEased;             // eased coarse depths
@@ -1979,6 +2196,7 @@ namespace FogRenderer
 			g_placeOriginY = a_job.originY;
 			g_placeGeneration = a_job.generation;
 			g_placeFill = a_job.fill;
+			g_placeBuiltWaterOnly = a_job.waterOnly;
 			if (a_job.shore.valid) g_placeShore = a_job.shore;
 			g_placeGrid = { a_job.originX, a_job.originY, a_job.cell, static_cast<float>(a_job.size) };
 			if (a_job.coarseSize > 0 && g_coarseTex) {
@@ -2144,7 +2362,7 @@ namespace FogRenderer
 					job.size = -1;
 				}
 				if (job.coarseSize > 0 && job.coarseGeneration != Terrain::CoarseGeneration()) job.coarseSize = 0;
-				if (job.size == g_placeSize && job.generation == Terrain::Generation()) {
+				if (job.size == g_placeSize && job.generation == Terrain::Generation() && job.settingsGen == Settings::Generation()) {
 					ApplyPlaceJob(a_ctx, job, now);
 				}
 			}
@@ -2153,13 +2371,16 @@ namespace FogRenderer
 			}
 			// 2. A new build when the grid moved (at once), or kinds or the pool fill changed (twice a second); pools still
 			//    easing toward the last build only re-ease its cached target (no Build; GPT review 2026-11-08).
-			const float fill = PoolFill();
-			const bool fillChanged = std::fabs(fill - g_placeFill) > 0.02f;
-			const bool moved = a_grid.originX != g_placeReqOriginX || a_grid.originY != g_placeReqOriginY ||
-			                   Terrain::Generation() != g_placeReqGeneration || g_placeForce;
-			const bool coarse = Settings::coarsePools && EnsureCoarseTexture(a_device);
-			const bool coarseChanged = coarse && Terrain::CoarseDirty();
-			const bool throttled = now - g_placeBuilt < std::chrono::milliseconds(500);
+			const std::uint32_t curSettingsGen = Settings::Generation();
+			const bool          wantWaterOnly = WaterOnlyActive();
+			const float         fill = PoolFill();
+			const bool          fillChanged = !wantWaterOnly && std::fabs(fill - g_placeFill) > 0.02f;
+			const bool          moved = a_grid.originX != g_placeReqOriginX || a_grid.originY != g_placeReqOriginY ||
+			                   Terrain::Generation() != g_placeReqGeneration || curSettingsGen != g_placeReqSettingsGen ||
+			                   wantWaterOnly != g_placeBuiltWaterOnly || g_placeForce;
+			const bool          coarse = !wantWaterOnly && Settings::coarsePools && EnsureCoarseTexture(a_device);
+			const bool          coarseChanged = coarse && Terrain::CoarseDirty();
+			const bool          throttled = now - g_placeBuilt < std::chrono::milliseconds(500);
 			if (!moved && !Terrain::KindsDirty() && !fillChanged && !coarseChanged) {
 				if (g_poolSettling && !throttled && g_placeTarget.size() == static_cast<std::size_t>(g_placeSize) * g_placeSize) {
 					PlaceJob ease;
@@ -2170,6 +2391,7 @@ namespace FogRenderer
 					ease.size = g_placeSize;
 					ease.generation = g_placeGeneration;
 					ease.fill = g_placeFill;
+					ease.waterOnly = g_placeBuiltWaterOnly;
 					if (!g_coarseTarget.empty() && g_coarseGenT == Terrain::CoarseGeneration()) {
 						ease.coarse = g_coarseTarget;
 						ease.coarseOriginX = g_coarseOriginTX;
@@ -2214,13 +2436,39 @@ namespace FogRenderer
 			pp.poolRadius = Settings::placePoolRadius;
 			pp.poolMaxDepth = Settings::placePoolMaxDepth;
 			pp.poolFill = fill;
+			pp.waterAndMarshOnly = wantWaterOnly;
 			PlaceJob job;
 			job.originX = a_grid.originX;
 			job.originY = a_grid.originY;
 			job.cell = a_grid.cell;
 			job.size = a_grid.size;
 			job.generation = Terrain::Generation();
+			job.settingsGen = curSettingsGen;
 			job.fill = fill;
+			job.waterOnly = wantWaterOnly;
+			std::vector<LandTextureRules::SurfaceCell> surfaces;
+			std::vector<float>                         texMult;
+			std::vector<std::uint8_t>                  texMarsh;
+			if (Settings::placeTextureBlend) {
+				if (g_ltexOverrideGen != curSettingsGen) {
+					g_ltexOverrides = LandTextureRules::ParseOverrides(Settings::Section("LandTextureOverrides"));
+					g_ltexOverrideGen = curSettingsGen;
+				}
+				const auto sc = Terrain::SurfaceCells();
+				const auto table = Terrain::TexTable();
+				if (sc.size() == ground.size() && !table.empty()) {
+					surfaces.assign(sc.begin(), sc.end());
+					texMult.resize(table.size());
+					texMarsh.resize(table.size());
+					for (std::size_t ti = 0; ti < table.size(); ++ti) {
+						float      ov = 0.0f;
+						const bool hasOv = LandTextureRules::LookupOverride(g_ltexOverrides, table[ti].editorId, table[ti].diffusePath, ov);
+						texMult[ti] = LandTextureRules::EffectiveMultiplier(table[ti].family, pp.land, pp.marshLand, Settings::placeTextureBlendStrength,
+							hasOv, ov);
+						texMarsh[ti] = table[ti].family == LandTextureRules::SurfaceFamily::kMarsh ? 1u : 0u;
+					}
+				}
+			}
 			PlacementRules::Params coarseParams = pp;
 			if (coarse) {
 				const auto& cg = Terrain::CoarseGrid();
@@ -2261,19 +2509,35 @@ namespace FogRenderer
 			g_placeReqOriginX = a_grid.originX;
 			g_placeReqOriginY = a_grid.originY;
 			g_placeReqGeneration = job.generation;
+			g_placeReqSettingsGen = job.settingsGen;
 			g_placeFill = fill;   // requested; a fill change during the build is caught after it
-			g_placeJob = std::async(std::launch::async, [job, ground = std::move(ground), k = std::move(k), pp, coarseParams, diag = kDiagLogs()]() mutable {
-				job.grid = PlacementRules::Build(ground, k, job.size, job.cell, pp);
-				if (diag) job.shore = PlacementRules::SummarizeShore(job.grid, ground, k, job.size, job.cell, pp);
-				if (job.coarseSize > 0) {
-					std::vector<float> cgz(job.coarse.size());
-					for (std::size_t i = 0; i < cgz.size(); ++i) cgz[i] = job.coarse[i][0];
-					const auto pools = PlacementRules::Build(cgz, std::vector<PlacementRules::Kind>(cgz.size(), PlacementRules::Kind::kLand), job.coarseSize,
-						Terrain::kCoarseCell, coarseParams);
-					for (std::size_t i = 0; i < cgz.size(); ++i) job.coarse[i][3] = pools[i][3];
-				}
-				return job;
-			});
+			g_placeJob = std::async(std::launch::async,
+				[job, ground = std::move(ground), k = std::move(k), surfaces = std::move(surfaces), texMult = std::move(texMult),
+					texMarsh = std::move(texMarsh), pp, coarseParams, diag = kDiagLogs()]() mutable {
+					std::vector<float> surfaceFloat;
+					std::vector<float> marshShare;
+					if (!surfaces.empty()) {
+						LandTextureRules::EvaluateSurfaceGrid(surfaces, texMult, texMarsh, surfaceFloat, &marshShare);
+						// Keep diagnostic Kind::kMarshLand aligned with vertex-blend marsh majority (for SummarizeShore
+						// bankMarsh reporting and fallback sumM); Build's own m for valid surface cells comes directly
+						// from surfaceFloat[i]. Terrain::g_kinds is never overwritten so TextureBlend 1->0 stays exact.
+						for (std::size_t i = 0; i < k.size(); ++i) {
+							if (surfaces[i].valid && (k[i] == PlacementRules::Kind::kLand || k[i] == PlacementRules::Kind::kMarshLand)) {
+								k[i] = marshShare[i] >= 0.5f ? PlacementRules::Kind::kMarshLand : PlacementRules::Kind::kLand;
+							}
+						}
+					}
+					job.grid = PlacementRules::Build(ground, k, surfaceFloat, job.size, job.cell, pp, marshShare);
+					if (diag) job.shore = PlacementRules::SummarizeShore(job.grid, ground, k, job.size, job.cell, pp);
+					if (job.coarseSize > 0) {
+						std::vector<float> cgz(job.coarse.size());
+						for (std::size_t i = 0; i < cgz.size(); ++i) cgz[i] = job.coarse[i][0];
+						const auto pools = PlacementRules::Build(cgz, std::vector<PlacementRules::Kind>(cgz.size(), PlacementRules::Kind::kLand), job.coarseSize,
+							Terrain::kCoarseCell, coarseParams);
+						for (std::size_t i = 0; i < cgz.size(); ++i) job.coarse[i][3] = pools[i][3];
+					}
+					return job;
+				});
 		}
 
 		// Tallest steam column CSColumn can build this frame (units): SteamHeight x min(steam, 3), steam bounded by the
@@ -2289,12 +2553,12 @@ namespace FogRenderer
 
 		std::string DescribeConditions()
 		{
-			return std::format("conditions: hour {:.1f} month {} wind {:.2f}{} -> time {:.2f} wind {:.2f} global {:.2f}, air cold {:.2f} steam {:.2f}{} | placement cells: land {} marsh land {} lake {} river {} marsh water {} hot spring {} sea {}, mean multiplier {:.3f}",
+			return std::format("conditions: hour {:.1f} month {} wind {:.2f}{} -> time {:.2f} wind {:.2f} dayGate {:.2f} global {:.2f}, air cold {:.2f} steam {:.2f}{} | placement cells: land {} marsh land {} lake {} river {} marsh water {} hot spring {} sea {}, mean multiplier {:.3f}",
 				g_condSky.hour, g_condSky.month, g_condSky.windSpeed, g_condSky.pleasant ? " clear" : g_condSky.snow ? " snow" : g_condSky.rainy ? " rain" : g_condSky.cloudy ? " cloudy" : "",
-				g_cond.time, g_cond.wind, g_cond.global, g_cond.air, g_cond.cold, g_condSky.survivalCold >= 0.0f ? std::format(" (survival {:.2f})", g_condSky.survivalCold) : std::string(),
+				g_cond.time, g_cond.wind, g_cond.dayGate, g_cond.global, g_cond.air, g_cond.cold, g_condSky.survivalCold >= 0.0f ? std::format(" (survival {:.2f})", g_condSky.survivalCold) : std::string(),
 				g_placeCounts[0], g_placeCounts[1], g_placeCounts[2], g_placeCounts[3], g_placeCounts[4], g_placeCounts[5], g_placeCounts[6], g_placeMean) +
-			       std::format(" | toward sun ({:.2f}, {:.2f}, {:.2f}) glow {:.2f} | sun {:.1f} deg, weight {:.2f}, gain {:.1f}, raw amb ({:.2f},{:.2f},{:.2f}) sun ({:.2f},{:.2f},{:.2f}) -> fog ({:.2f},{:.2f},{:.2f})",
-					   g_glowLog[0], g_glowLog[1], g_glowLog[2], g_glowLog[3], g_lightLog[0], g_lightLog[1], g_lightGainLog,
+			       std::format(" | toward sun ({:.2f}, {:.2f}, {:.2f}) glow {:.2f} | sun {:.1f} deg, weatherSun {:.2f}, weight {:.2f}, gain {:.1f}, raw amb ({:.2f},{:.2f},{:.2f}) sun ({:.2f},{:.2f},{:.2f}) -> fog ({:.2f},{:.2f},{:.2f})",
+					   g_glowLog[0], g_glowLog[1], g_glowLog[2], g_glowLog[3], g_lightLog[0], g_sunWeatherShare, g_lightLog[1], g_lightGainLog,
 					   g_lightAmbLog[0], g_lightAmbLog[1], g_lightAmbLog[2], g_lightSunLog[0], g_lightSunLog[1], g_lightSunLog[2],
 					   g_lightOutLog[0], g_lightOutLog[1], g_lightOutLog[2]) +
 			       std::format(" | SunShadow in effect {:.2f} blend {:.2f} sun depths {}", g_sunShadowLog[0], g_sunShadowLog[1], g_sunShadowLog[2] > 0.5f ? "built" : "none");
@@ -2425,11 +2689,48 @@ namespace FogRenderer
 		int             g_localLightsSeen{ -1 };   // count logged when it changes between 0 and not 0
 		int             g_spellLightsSkipped{ -1 };   // spell lights seen (kept + left out), logged when the count changes
 
+		// VR stereo cache: select lights and build the indoor wall mask once per frame using the midpoint between both eyes,
+		// then shift each light's position by (refPos - eyePosAdjust) for left/right eyes so both eyes see identical lights.
+		struct LocalLightsCache
+		{
+			std::uint64_t frame{ 0 };
+			bool          valid{ false };
+			bool          indoor{ false };
+			float         refPos[3]{};
+			std::size_t   count{ 0 };
+			float         lightPos[RaymarchShaders::kMaxLocalLights][4]{};
+			float         lightCol[RaymarchShaders::kMaxLocalLights][4]{};
+			float         lightInfo[4]{};
+			float         indoorMaskReady{ 0.0f };
+		};
+		LocalLightsCache g_lightsCache{};
+
 		// a_daylight: how far the sun reaches the layer x day (0 - 1, FrameParams fogShade.w)
-		void FillLocalLights(RaymarchShaders::RayCB& a_rc, float a_daylight)
+		void FillLocalLights(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, RaymarchShaders::RayCB& a_rc, float a_daylight, const IndoorDrawParams& a_indoor,
+			const float* a_refPos = nullptr)
 		{
 			CpuScope cpuLights{ g_cpuLights, Settings::profiler, true };
 			a_rc.lightInfo[0] = 0.0f;
+			if (REL::Module::IsVR() && g_lightsCache.valid && g_lightsCache.frame == g_frame && g_lightsCache.indoor == a_indoor.active) {
+				const float shiftX = g_lightsCache.refPos[0] - a_rc.posAdjust[0];
+				const float shiftY = g_lightsCache.refPos[1] - a_rc.posAdjust[1];
+				const float shiftZ = g_lightsCache.refPos[2] - a_rc.posAdjust[2];
+				for (std::size_t i = 0; i < g_lightsCache.count; ++i) {
+					a_rc.lightPos[i][0] = g_lightsCache.lightPos[i][0] + shiftX;
+					a_rc.lightPos[i][1] = g_lightsCache.lightPos[i][1] + shiftY;
+					a_rc.lightPos[i][2] = g_lightsCache.lightPos[i][2] + shiftZ;
+					a_rc.lightPos[i][3] = g_lightsCache.lightPos[i][3];
+					std::memcpy(a_rc.lightCol[i], g_lightsCache.lightCol[i], sizeof(a_rc.lightCol[i]));
+				}
+				std::memcpy(a_rc.lightInfo, g_lightsCache.lightInfo, sizeof(a_rc.lightInfo));
+				if (a_indoor.active) a_rc.indoor[2] = g_lightsCache.indoorMaskReady;
+				return;
+			}
+			if (a_indoor.active) {
+				g_lastIndoorUsedLights = 0;
+				g_lastIndoorPassedLights = 0;
+				g_lastIndoorActiveLights = 0;
+			}
 			if (!(Settings::localLightStrength > 0.0f)) {
 				return;
 			}
@@ -2440,13 +2741,27 @@ namespace FogRenderer
 			}
 			struct Found
 			{
-				float rank;   // distance to the edge of the light's glow (smaller first)
-				float pos[4];
-				float col[4];
+				float              rank;   // distance to the edge of the light's glow (smaller first)
+				float              pos[4];
+				float              col[4];
+				std::uintptr_t     lightId{ 0 };
+				float              worldX{ 0.0f };
+				float              worldY{ 0.0f };
+				float              worldZ{ 0.0f };
+				int                anchorX{ -1 };
+				int                anchorY{ -1 };
+				const RE::BSLight* bs{ nullptr };
 			};
 			static std::vector<Found> found;   // reused: no allocation per frame once grown
 			found.clear();
-			const float px = a_rc.posAdjust[0], py = a_rc.posAdjust[1], pz = a_rc.posAdjust[2];
+			if (!a_indoor.active || a_indoor.cell != g_prevIndoorCell) {
+				g_prevIndoorLightIds.clear();
+				g_prevIndoorCell = a_indoor.active ? a_indoor.cell : nullptr;
+			}
+			const float indoorMaxH = a_indoor.active ? std::max(a_indoor.thickness * 1.25f, a_indoor.upperHeight) : 0.0f;
+			const float px = a_refPos ? a_refPos[0] : a_rc.posAdjust[0];
+			const float py = a_refPos ? a_refPos[1] : a_rc.posAdjust[1];
+			const float pz = a_refPos ? a_refPos[2] : a_rc.posAdjust[2];
 			// H-ll1 (in game 2026-11-17: the halo of the torch in the player's hand followed the camera): the player's
 			// first-person model stays at the camera in third person too; a light under it is not the torch on screen.
 			// Skipped in third person only (in first person the light the player sees may sit under either model).
@@ -2488,7 +2803,9 @@ namespace FogRenderer
 				}
 			}
 			auto isSpell = [&](const RE::BSLight* a_bs, const RE::NiAVObject* a_ni) {
-				if (std::find(spellLights.begin(), spellLights.end(), static_cast<const void*>(a_bs)) != spellLights.end()) return true;
+				if (spellLights.empty() && spellNodes.empty()) return false;
+				if (!spellLights.empty() && std::find(spellLights.begin(), spellLights.end(), static_cast<const void*>(a_bs)) != spellLights.end()) return true;
+				if (spellNodes.empty()) return false;
 				for (int i = 0; a_ni && i < 64; ++i, a_ni = a_ni->parent) {
 					if (std::find(spellNodes.begin(), spellNodes.end(), a_ni) != spellNodes.end()) return true;
 				}
@@ -2537,9 +2854,34 @@ namespace FogRenderer
 				// ranked by how near the edge of its glow (3 radii x reach) comes: by the light's own distance the 8 nearest at
 				// the Riverwood bridge were small lights near the camera, not the bridge's torches (in game 2026-11-17)
 				const float edge = std::sqrt(d2) - glowR;
-				float groundAt = 0.0f;   // the ground under the light (w): LocalGlowFog's band starts there, -1e9 = unknown
-				const float lightGround = Terrain::GroundAt(t.x, t.y, groundAt) ? groundAt : -1e9f;
-				found.push_back({ edge, { dx, dy, dz, radius }, { w.red * fade, w.green * fade, w.blue * fade, lightGround } });
+				float              lightGround = -1e9f;
+				int                anchorX = -1, anchorY = -1;
+				if (a_indoor.active) {
+					float gz = 0.0f;
+					if (!IndoorField::GroundAtNear(t.x, t.y, 2, gz, anchorX, anchorY)) return;
+					if (t.z < gz - radius || t.z > gz + indoorMaxH + radius) return;
+					lightGround = gz;
+				} else {
+					float groundAt = 0.0f;   // the ground under the light (w): LocalGlowFog's band starts there, -1e9 = unknown
+					lightGround = Terrain::GroundAt(t.x, t.y, groundAt) ? groundAt : -1e9f;
+				}
+				const auto lightId = reinterpret_cast<std::uintptr_t>(ni);
+				// Indoor 16/17 boundary hysteresis: keep already-active lights ahead of flickering 64-unit radius jitter
+				// (3 * reach * 64 = 192u at reach 1; Claude 2026-12-01).
+				float rank = edge;
+				if (a_indoor.active &&
+					std::find(g_prevIndoorLightIds.begin(), g_prevIndoorLightIds.end(), lightId) != g_prevIndoorLightIds.end()) {
+					rank -= 192.0f * std::max(Settings::localLightReach, 0.25f);
+				}
+				Found item;
+				item.rank = rank;
+				item.pos[0] = dx; item.pos[1] = dy; item.pos[2] = dz; item.pos[3] = radius;
+				item.col[0] = w.red * fade; item.col[1] = w.green * fade; item.col[2] = w.blue * fade; item.col[3] = lightGround;
+				item.lightId = lightId;
+				item.worldX = t.x; item.worldY = t.y; item.worldZ = t.z;
+				item.anchorX = anchorX; item.anchorY = anchorY;
+				item.bs = a_bs;
+				found.push_back(item);
 				if (spell) {
 					++spellKept;
 					spellRadius = std::max(spellRadius, radius);
@@ -2553,13 +2895,66 @@ namespace FogRenderer
 			}
 			const std::size_t n = std::min<std::size_t>(found.size(), static_cast<std::size_t>(want));
 			std::partial_sort(found.begin(), found.begin() + n, found.end(), [](const Found& a, const Found& b) { return a.rank < b.rank; });
+			if (a_indoor.active) {
+				// Stabilize indoor slot indices by lightId so flickering radius rank swaps never force a full
+				// PackLightMask16 (16x384x384) + 288 KiB GPU upload (Codex + Claude 2026-12-01).
+				std::sort(found.begin(), found.begin() + n, [](const Found& a, const Found& b) { return a.lightId < b.lightId; });
+				g_prevIndoorLightIds.clear();
+				g_lastIndoorUsedLights = n;
+				g_lastIndoorPassedLights = found.size();
+				g_lastIndoorActiveLights = rt.activeLights.size();
+			}
+			static std::vector<IndoorFieldMath::LightQuery> indoorQueries;
+			indoorQueries.clear();
+			const float eyeShiftX = px - a_rc.posAdjust[0];
+			const float eyeShiftY = py - a_rc.posAdjust[1];
+			const float eyeShiftZ = pz - a_rc.posAdjust[2];
 			for (std::size_t i = 0; i < n; ++i) {
-				std::memcpy(a_rc.lightPos[i], found[i].pos, sizeof(found[i].pos));
+				a_rc.lightPos[i][0] = found[i].pos[0] + eyeShiftX;
+				a_rc.lightPos[i][1] = found[i].pos[1] + eyeShiftY;
+				a_rc.lightPos[i][2] = found[i].pos[2] + eyeShiftZ;
+				a_rc.lightPos[i][3] = found[i].pos[3];
 				std::memcpy(a_rc.lightCol[i], found[i].col, sizeof(found[i].col));
+				if (a_indoor.active) {
+					g_prevIndoorLightIds.push_back(found[i].lightId);
+					IndoorFieldMath::LightQuery q;
+					q.lightId = found[i].lightId;
+					q.x = found[i].worldX; q.y = found[i].worldY; q.z = found[i].worldZ;
+					q.radius = found[i].pos[3];
+					q.anchorX = found[i].anchorX; q.anchorY = found[i].anchorY;
+					q.roomCount = IndoorField::LookupLightRooms(a_indoor.cell, found[i].bs, q.rooms);
+					indoorQueries.push_back(q);
+				}
 			}
 			a_rc.lightInfo[0] = static_cast<float>(n);
-			a_rc.lightInfo[1] = Settings::localLightStrength * (1.0f - kLocalLightDayDim * std::clamp(a_daylight, 0.0f, 1.0f));
+			if (a_indoor.active) {
+				a_rc.lightInfo[1] = Settings::localLightStrength * IndoorPresets::ForStyle(Settings::interiorStyle).localLightScale;
+				if (n > 0) {
+					const bool maskOk = IndoorField::UpdateLightMask(a_device, a_ctx, indoorQueries, Settings::localLightReach);
+					a_rc.indoor[2] = maskOk ? 1.0f : 0.0f;
+					if (!maskOk) a_rc.lightInfo[0] = 0.0f;   // never let unmasked indoor lights leak through walls (GPT review #3)
+				} else {
+					a_rc.indoor[2] = 0.0f;
+				}
+			} else {
+				a_rc.lightInfo[1] = Settings::localLightStrength * (1.0f - kLocalLightDayDim * std::clamp(a_daylight, 0.0f, 1.0f));
+			}
 			a_rc.lightInfo[2] = Settings::localLightReach;
+			if (REL::Module::IsVR()) {
+				g_lightsCache.frame = g_frame;
+				g_lightsCache.valid = true;
+				g_lightsCache.indoor = a_indoor.active;
+				g_lightsCache.refPos[0] = px;
+				g_lightsCache.refPos[1] = py;
+				g_lightsCache.refPos[2] = pz;
+				g_lightsCache.count = a_rc.lightInfo[0] > 0.5f ? n : 0;
+				for (std::size_t i = 0; i < g_lightsCache.count; ++i) {
+					std::memcpy(g_lightsCache.lightPos[i], found[i].pos, sizeof(found[i].pos));
+					std::memcpy(g_lightsCache.lightCol[i], found[i].col, sizeof(found[i].col));
+				}
+				std::memcpy(g_lightsCache.lightInfo, a_rc.lightInfo, sizeof(a_rc.lightInfo));
+				g_lightsCache.indoorMaskReady = a_indoor.active ? a_rc.indoor[2] : 0.0f;
+			}
 			const int seen = n > 0 ? 1 : 0;
 			if (seen != g_localLightsSeen) {
 				g_localLightsSeen = seen;
@@ -2576,11 +2971,15 @@ namespace FogRenderer
 				// H-ll1's evidence: a skipped light at the camera (distance near 0) while the player holds a torch in third person
 				g_localLightsSkipped = skipped;
 				const RE::NiPoint3 pl = player ? player->GetPosition() : RE::NiPoint3{ px, py, pz };
+				float nearestDist = -1.0f;
+				for (std::size_t i = 0; i < n; ++i) {
+					const float d = std::sqrt(found[i].pos[0] * found[i].pos[0] + found[i].pos[1] * found[i].pos[1] + found[i].pos[2] * found[i].pos[2]);
+					nearestDist = nearestDist < 0.0f ? d : std::min(nearestDist, d);
+				}
 				logger::info("[Render] LocalLights: {} first-person light(s) left out in third person{}; player {:.0f} units from the camera; nearest kept light {:.0f} "
 							 "from the camera",
 					skipped, skipped ? std::format(", the first {:.0f} units from the camera", skippedAt) : std::string(),
-					std::sqrt((pl.x - px) * (pl.x - px) + (pl.y - py) * (pl.y - py) + (pl.z - pz) * (pl.z - pz)),
-					n ? std::sqrt(found[0].pos[0] * found[0].pos[0] + found[0].pos[1] * found[0].pos[1] + found[0].pos[2] * found[0].pos[2]) : -1.0f);
+					std::sqrt((pl.x - px) * (pl.x - px) + (pl.y - py) * (pl.y - py) + (pl.z - pz) * (pl.z - pz)), nearestDist);
 			}
 		}
 
@@ -2717,8 +3116,8 @@ namespace FogRenderer
 			const float up = smooth(-0.02f, 0.12f, sz);
 			using Color = RE::TESWeather::ColorTypes;
 			const auto sun = ToWorking(SanitizeColour(sky->skyColor[Color::kSunlight]));
-			// No sun glow in an "always" worldspace: those are places without a sun to light the fog (Blackreach, Soul Cairn).
-			a_rc.sunDir[3] = g_regionRule.kind == WorldspaceRules::Kind::kAlways ? 0.0f : Settings::glowStrength * day * up;
+			// No sun glow in an "always" worldspace (no sun) or under overcast/rainy skies (attenuated by g_sunWeatherShare).
+			a_rc.sunDir[3] = g_regionRule.kind == WorldspaceRules::Kind::kAlways ? 0.0f : Settings::glowStrength * day * up * g_sunWeatherShare;
 			a_rc.sunColor[0] = sun.red;
 			a_rc.sunColor[1] = sun.green;
 			a_rc.sunColor[2] = sun.blue;
@@ -2739,11 +3138,15 @@ namespace FogRenderer
 			// TopClumps alone skips the ~2.1M-sample correlation pass.
 			const bool wantStats = Settings::flowNoise != 0 || Settings::topClumps != 0 || Settings::autoBench != 0;
 			const bool wantCorr = Settings::flowNoise != 0 || Settings::autoBench != 0;
-			for (int kind = 0; kind < 2; ++kind) {
+			const int  wantKind = WantedNoiseKind();
+			for (int kind = 0; kind < 4; ++kind) {
 				NoiseKind& k = g_noiseKinds[kind];
 				if (k.failed) continue;
-				const bool active = kind == 1 ? Settings::noiseType == 1 : g_noiseSrv != nullptr;
-				const bool needVol = kind == 1 && active && !k.srv;
+				const bool oneFetch = kind >= 2;
+				const bool pw = (kind & 1) != 0;
+				// Build only the currently requested variant (plus kind 0 stats if g_noiseSrv is the fallback while building)
+				const bool active = (kind == wantKind) || (kind == 0 && !oneFetch && g_noiseSrv != nullptr && !g_noiseKinds[wantKind].srv);
+				const bool needVol = (kind != 0) && active && !k.srv;
 				const bool needStats = active && wantStats && !k.haveStats;
 				const bool needCorr = active && wantCorr && !k.corrSrv && !k.corrFailed;
 				if (!needVol && !needStats && !needCorr && !k.job.valid()) continue;
@@ -2756,10 +3159,11 @@ namespace FogRenderer
 					k.jobNeedCorr = buildCorr;
 					k.started = std::chrono::steady_clock::now();
 					try {   // no thread or no memory for it: never into the render hook (Neon code review, round 2)
-						k.job = std::async(std::launch::async, [kind, buildVol, buildStats, buildCorr] {
-							NoiseVolume::Volume v = kind == 1 ? NoiseVolume::BuildPerlinWorley() : NoiseVolume::BuildValue();
+						k.job = std::async(std::launch::async, [pw, oneFetch, buildVol, buildStats, buildCorr] {
+							NoiseVolume::Volume v = pw ? NoiseVolume::BuildPerlinWorley(oneFetch)
+							                           : (oneFetch ? NoiseVolume::BuildValueOneFetch() : NoiseVolume::BuildValue());
 							NoiseVolume::Stats  s;
-							if (buildStats) s = NoiseVolume::Measure(v, buildCorr);
+							if (buildStats) s = NoiseVolume::Measure(v, buildCorr, oneFetch);
 							if (!buildVol) v.rg.clear();
 							return std::pair{ std::move(v), std::move(s) };
 						});
@@ -2767,7 +3171,7 @@ namespace FogRenderer
 						if (buildVol || (buildStats && !k.haveStats)) k.failed = true;
 						else k.corrFailed = true;
 						logger::warn("noise kind {}: the worker could not start ({}); {} stays off", kind, e.what(),
-							buildVol ? "NoiseType 1" : buildCorr && !needStats ? "FlowNoise" : "FlowNoise and TopClumps");
+							buildVol ? "NoiseType/OneFetch" : buildCorr && !needStats ? "FlowNoise" : "FlowNoise and TopClumps");
 					}
 					continue;
 				}
@@ -2779,7 +3183,7 @@ namespace FogRenderer
 					if (k.jobNeedVol || (k.jobNeedStats && !k.haveStats)) k.failed = true;
 					else k.corrFailed = true;
 					logger::warn("noise kind {}: the worker build failed ({}); {} stays off", kind, e.what(),
-						k.jobNeedVol ? "NoiseType 1" : k.jobNeedCorr && k.haveStats ? "FlowNoise" : "FlowNoise and TopClumps");
+						k.jobNeedVol ? "NoiseType/OneFetch" : k.jobNeedCorr && k.haveStats ? "FlowNoise" : "FlowNoise and TopClumps");
 					continue;
 				}
 				auto& [vol, stats] = built;
@@ -2788,7 +3192,7 @@ namespace FogRenderer
 					k.failed = true;
 					SafeRelease(k.srv);
 					SafeRelease(k.tex);
-					logger::warn("noise kind {}: texture creation failed (volume); NoiseType 1 stays off", kind);
+					logger::warn("noise kind {}: texture creation failed (volume); staying on fallback", kind);
 					continue;
 				}
 				if (k.jobNeedStats) {
@@ -2802,19 +3206,22 @@ namespace FogRenderer
 					logger::warn("noise kind {}: texture creation failed (correlation table); FlowNoise stays off", kind);
 					continue;
 				}
+				const char* desc = pw ? (oneFetch ? "Perlin-Worley 64^3 one-fetch" : "Perlin-Worley 64^3")
+				                      : (oneFetch ? "value 64^3 one-fetch" : "value 32^3");
 				if (k.jobNeedStats) {
 					logger::info("noise kind {} ({}): built in {} ms on a worker thread (corr {}); mix mean {:.3f}, spread {:.3f}, 10th / 90th percentile {:.3f} / {:.3f}, "
 								 "{:.1f} % over the wisp onset; channel variance {:.4f} / {:.4f}",
-						kind, kind == 1 ? "Perlin-Worley 64^3" : "value 32^3", ms, k.jobNeedCorr ? "on" : "deferred", k.stats.mean, k.stats.spread, k.stats.q10, k.stats.q90,
+						kind, desc, ms, k.jobNeedCorr ? "on" : "deferred", k.stats.mean, k.stats.spread, k.stats.q10, k.stats.q90,
 						100.0f * k.stats.overWisp, k.stats.var[0], k.stats.var[1]);
 				} else {
-					logger::info("noise kind {} ({}): volume built in {} ms on a worker thread (stats deferred)", kind, kind == 1 ? "Perlin-Worley 64^3" : "value 32^3", ms);
+					logger::info("noise kind {} ({}): volume built in {} ms on a worker thread (stats deferred)", kind, desc, ms);
 				}
 			}
 		}
 
 		bool DrawRaymarchGuarded(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, RE::BSGraphics::RenderTargetData& a_main,
-			RE::BSGraphics::DepthStencilData& a_depth, const FrameParams& a_cb, const D3D11_VIEWPORT& a_vp)
+			RE::BSGraphics::DepthStencilData& a_depth, const FrameParams& a_cb, const D3D11_VIEWPORT& a_vp, const IndoorDrawParams& a_indoor = {}, int a_eye = 0, bool* a_sharedTimer = nullptr,
+			const float* a_lightRefPos = nullptr)
 		{
 			UpdateNoiseKinds(a_device);
 			if (!g_rayVs || !g_rayMarch || !g_rayComposite || !g_rayCb) {
@@ -2825,8 +3232,8 @@ namespace FogRenderer
 				LogNoDraw(NoDraw::kDepth, "the main depth buffer has no shader resource view to read");
 				return false;
 			}
-			// The wind field may be missing (first frames, Wind Enable=0): the far and height tiers still draw.
-			const bool farTiers = Settings::farFog || (Settings::heightFog && Settings::heightFogDensity > 0.0f);
+			// The wind field may be missing (first frames, Wind Enable=0): the far and height tiers still draw (outdoors only).
+			const bool farTiers = !a_indoor.active && (Settings::farFog || (Settings::heightFog && Settings::heightFogDensity > 0.0f));
 			bool       fieldOk = WindField::ColumnSrv() != nullptr && a_cb.fluid[3] > 0.5f;
 			const UINT fullW = static_cast<UINT>(a_vp.Width);
 			const UINT fullH = static_cast<UINT>(a_vp.Height);
@@ -2836,18 +3243,21 @@ namespace FogRenderer
 				LogNoDraw(NoDraw::kTarget, std::format("the {}x{} raymarch target could not be created", lowW, lowH).c_str());
 				return false;
 			}
-			// GrassCover: on only with its shaders and targets (else this frame draws as with the setting 0)
-			const bool cover = Settings::grassCover > 0.0f && g_coverPs && g_coverFlagPs && EnsureCoverTargets(a_device, lowW, lowH, fullW, fullH);
+			// GrassCover: outdoors only, with its shaders and targets (else this frame draws as with the setting 0)
+			const bool cover = !a_indoor.active && Settings::grassCover > 0.0f && g_coverPs && g_coverFlagPs && EnsureCoverTargets(a_device, lowW, lowH, fullW, fullH);
 
 			RaymarchShaders::RayCB rc{};
 			if (!Invert4x4(a_cb.viewProj, rc.invViewProj)) {
 				LogNoDraw(NoDraw::kMatrix, "the camera matrix cannot be inverted");
 				return false;
 			}
-			// Vertical range of the fog box from the known ground heights (cached in Terrain until Heights changes).
+			// Vertical range of the fog box from the known ground heights (outdoor Terrain or indoor floor minZ/maxZ).
 			float lo = 0.0f;
 			float hi = 0.0f;
-			if (!Terrain::HeightRange(lo, hi)) {
+			if (a_indoor.active) {
+				lo = a_indoor.minZ;
+				hi = a_indoor.maxZ;
+			} else if (!Terrain::HeightRange(lo, hi)) {
 				fieldOk = false;
 			}
 			if (!fieldOk && !farTiers) {
@@ -2859,43 +3269,74 @@ namespace FogRenderer
 			rc.field[1] = a_cb.fluid[1];
 			rc.field[2] = a_cb.fluid[2];
 			rc.field[3] = fieldOk ? 1.0f : 0.0f;
-			rc.box[0] = lo - 1.0f;
-			// CSColumn: the low layer's H <= Thickness, scaled by SurfaceResponse, Banks, Hollow, and Fluff reach (LowLayerTop)
-			const float hollowGain = Settings::placement ? Settings::placeHollowGain : 0.0f;
-			rc.box[1] = hi + std::max(WindShaders::LowLayerTop(Settings::thickness, Settings::surfaceResponse, Settings::bankAmount, Settings::fluffAmount, hollowGain) + 2.0f, SteamTopMax() + 2.0f);
-			rc.fluff2[3] = rc.box[1] - hi;   // LocalGlowFog: the band over a light's ground (set here only: Codex 2026-11-21 caught a later reset to 0)
-			rc.misc[0] = Settings::bankAmount;   // the far tier's banks (FarBank), as CSColumn's (LookP.w)
-			rc.misc[1] = static_cast<float>(WindField::TubeRows(rc.tubes, RaymarchShaders::kMaxTubes));   // tunnel mode: the tubes the march cuts
-			rc.misc[2] = Settings::projectileTunnelNoise;   // their ragged walls and wisps (TubeCut; 0 = clean cut)
-			rc.misc[3] = WindField::SimTime();
-			rc.fluff[0] = Settings::fluffAmount;
-			rc.fluff[1] = Settings::skySelfShade;
-			rc.fluff[2] = Settings::thickness;
-			rc.fluff[3] = Settings::edgeTolerance;
-			rc.fluff2[0] = (BoundNoiseSrv() && g_wrapSampler) ? 1.0f : 0.0f;
-			{
-				// roxorvic fog-v3 port: FlowNoise, TopClumps, BillowShade (each 0 = as before); the statistics of the bound volume
-				const NoiseKind& nk = g_noiseKinds[BoundNoiseKind()];
-				const bool       stats = nk.haveStats && rc.fluff2[0] > 0.5f;
-				rc.flow[0] = Settings::flowNoise && stats && nk.corrSrv ? 1.0f : 0.0f;
-				rc.flow[1] = Settings::flowNoiseSpeed;
-				rc.flow[2] = stats ? nk.stats.var[0] : 0.0f;
-				rc.flow[3] = stats ? nk.stats.var[1] : 0.0f;
-				rc.flow2[0] = Settings::topClumps && stats ? static_cast<float>(Settings::topClumps) : 0.0f;
-				rc.flow2[1] = stats ? nk.stats.q10 : 0.25f;
-				rc.flow2[2] = stats ? nk.stats.q90 : 0.75f;
-				rc.flow2[3] = Settings::billowShade;
+			if (a_indoor.active) {
+				const float maxH = std::max(a_indoor.thickness * 1.25f, a_indoor.upperHeight);
+				rc.box[0] = lo - 16.0f;
+				rc.box[1] = hi + maxH + 32.0f;
+				rc.fluff2[3] = maxH + 32.0f;
+				rc.misc[0] = 0.0f;
+				rc.misc[1] = 0.0f;
+				rc.misc[2] = 0.0f;
+				rc.misc[3] = WindField::SimTime();
+				rc.fluff[0] = 0.0f;
+				rc.fluff[1] = 0.0f;
+				rc.fluff[2] = a_indoor.thickness;
+				rc.fluff[3] = Settings::edgeTolerance;
+				rc.fluff2[0] = 0.0f;
+				rc.fluff2[1] = 0.0f;
+				rc.fluff2[2] = 0.0f;
+			} else {
+				rc.box[0] = lo - 1.0f;
+				// CSColumn: the low layer's H <= Thickness, scaled by SurfaceResponse, Banks, Hollow, and Fluff reach (LowLayerTop)
+				const float hollowGain = Settings::placement ? Settings::placeHollowGain : 0.0f;
+				rc.box[1] = hi + std::max(WindShaders::LowLayerTop(Settings::thickness, Settings::surfaceResponse, Settings::bankAmount, Settings::fluffAmount, hollowGain) + 2.0f, SteamTopMax() + 2.0f);
+				rc.fluff2[3] = rc.box[1] - hi;   // LocalGlowFog: the band over a light's ground (set here only: Codex 2026-11-21 caught a later reset to 0)
+				rc.misc[0] = Settings::bankAmount;   // the far tier's banks (FarBank), as CSColumn's (LookP.w)
+				rc.misc[1] = static_cast<float>(WindField::TubeRows(rc.tubes, RaymarchShaders::kMaxTubes));   // tunnel mode: the tubes the march cuts
+				rc.misc[2] = Settings::projectileTunnelNoise;   // their ragged walls and wisps (TubeCut; 0 = clean cut)
+				rc.misc[3] = WindField::SimTime();
+				rc.fluff[0] = Settings::fluffAmount;
+				rc.fluff[1] = Settings::skySelfShade;
+				rc.fluff[2] = Settings::thickness;
+				rc.fluff[3] = Settings::edgeTolerance;
+				rc.fluff2[0] = (BoundNoiseSrv() && g_wrapSampler) ? (BoundNoiseIsOneFetch() ? 2.0f : 1.0f) : 0.0f;
+				{
+					// roxorvic fog-v3 port: FlowNoise, TopClumps, BillowShade (each 0 = as before); the statistics of the bound volume
+					const NoiseKind& nk = g_noiseKinds[BoundNoiseKind()];
+					const bool       stats = nk.haveStats && rc.fluff2[0] > 0.5f;
+					rc.flow[0] = Settings::flowNoise && stats && nk.corrSrv ? 1.0f : 0.0f;
+					rc.flow[1] = Settings::flowNoiseSpeed;
+					rc.flow[2] = stats ? nk.stats.var[0] : 0.0f;
+					rc.flow[3] = stats ? nk.stats.var[1] : 0.0f;
+					rc.flow2[0] = Settings::topClumps && stats ? static_cast<float>(Settings::topClumps) : 0.0f;
+					rc.flow2[1] = stats ? nk.stats.q10 : 0.25f;
+					rc.flow2[2] = stats ? nk.stats.q90 : 0.75f;
+					rc.flow2[3] = Settings::billowShade;
+				}
+				rc.fluff2[1] = WindField::VelSrv() ? (WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
+				rc.fluff2[2] = WindField::FogSrv() ? 1.0f : 0.0f;
+				WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
+				rc.fluff3[3] = Settings::bankDensity;
+				if (CoarseUsable() && g_coarseTop > -1.0e29f) rc.box[1] = std::max(rc.box[1], g_coarseTop + 2.0f);   // wide-valley pool lids
 			}
-			rc.fluff2[1] = WindField::VelSrv() ? 1.0f : 0.0f;
-			rc.fluff2[2] = WindField::FogSrv() ? 1.0f : 0.0f;
-			WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
-			rc.fluff3[3] = Settings::bankDensity;
-			if (CoarseUsable() && g_coarseTop > -1.0e29f) rc.box[1] = std::max(rc.box[1], g_coarseTop + 2.0f);   // wide-valley pool lids
 			rc.box[2] = a_cb.fluid[2];   // never march further than the field size
 			rc.box[3] = static_cast<float>(Settings::raymarchSteps);
-			rc.fog[0] = Settings::opacity * g_weatherFactor;
+			rc.fog[0] = a_indoor.active ? Settings::opacity : (Settings::opacity * g_weatherFactor);
 			rc.fog[1] = Settings::profileSteepness;
 			rc.body[0] = static_cast<float>(Settings::bodyProfile);
+			if (a_indoor.active) {
+				const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
+				const float tDark = std::clamp(a_indoor.ambLum / IndoorPresets::kDarkAmbThreshold, 0.0f, 1.0f);
+				const float darkAlphaCap = IndoorPresets::kDarkAlphaFloor + (styleP.opacityCap - IndoorPresets::kDarkAlphaFloor) * tDark;
+				const float floorWork = ToWorking(styleP.floorFloorSrgb);
+				rc.body[2] = 1.0f;
+				rc.body[3] = darkAlphaCap;
+				// Positive IndoorP.x = Style 3 lower-35% floor lift; negative = Style 2 room-wide soft lift; 0 = Style 1 (zero dark glow)
+				rc.indoor[0] = styleP.style == 2 ? -floorWork : floorWork;
+				rc.indoor[1] = static_cast<float>(a_indoor.resolution);
+				rc.indoor[2] = 0.0f;   // set by FillLocalLights when IndoorLightMask is ready
+				rc.indoor[3] = std::clamp(a_indoor.fade, 0.0f, 1.0f);
+			}
 			rc.fog[2] = static_cast<float>(Settings::fixedNoisePhase >= 0 ? static_cast<std::uint64_t>(Settings::fixedNoisePhase) : g_frame % 64);
 			rc.fog[3] = static_cast<float>(Settings::debugView);   // 1 magenta where the near fog is, 2 / 3 every pixel marches its own ray at 64 / RaymarchSteps (CompositeM)
 			rc.depth[0] = a_cb.depthParams[0];
@@ -2905,11 +3346,9 @@ namespace FogRenderer
 			rc.lowRes[0] = static_cast<float>(lowW);
 			rc.lowRes[1] = static_cast<float>(lowH);
 			rc.lowRes[2] = static_cast<float>(fullW) / static_cast<float>(lowW);
-			// CompositeM: thin low things beyond this take the fog behind them (0 = off). Off with DepthPick: ThinPair reads its
-			// left / right and up / down texels as marched in one row and one column, which the checkerboard pick breaks
-			// (Codex design review 2026-11-16).
-			rc.lowRes[3] = Settings::depthPick ? 0.0f : Settings::thinFogStart;
-			if (Settings::depthPick && Settings::thinFogStart > 0.0f && !g_thinOffLogged) {
+			// CompositeM: thin low things beyond this take the fog behind them (0 = off, always 0 indoors).
+			rc.lowRes[3] = (a_indoor.active || Settings::depthPick) ? 0.0f : Settings::thinFogStart;
+			if (!a_indoor.active && Settings::depthPick && Settings::thinFogStart > 0.0f && !g_thinOffLogged) {
 				g_thinOffLogged = true;
 				logger::info("[Render] ThinFogStart {} is not used while DepthPick = 1", Settings::thinFogStart);
 			}
@@ -2924,7 +3363,7 @@ namespace FogRenderer
 				rc.tune2[2] = static_cast<float>(Settings::depthPick);
 				rc.tune2[3] = g_benchNoDetail + 2.0f * g_benchNoStop + 4.0f * g_benchNoChurn;   // AutoBench only (0 in play)
 			}
-			const bool skyShade = Settings::skySelfShade > 0.0f;
+			const bool skyShade = !a_indoor.active && Settings::skySelfShade > 0.0f;
 			constexpr float kLowTint[3]{ 0.62f, 0.64f, 0.68f };   // cooler, darker sky-shaded belly (after roxorvic BOTTOM_LIGHT)
 			for (int c = 0; c < 3; ++c) {
 				// The march's brightness is the height fraction (or sky self-shade when SkySelfShade > 0): ColorLow and ColorHigh set the range.
@@ -2934,14 +3373,14 @@ namespace FogRenderer
 				rc.distColorFar[c] = a_cb.distFogColorFar[c];
 			}
 			rc.colorLow[3] = cover ? Settings::grassCover : 0.0f;   // GrassCover (0 = off; kCoverPS, CompositeM)
-			rc.colorHigh[3] = Settings::reliefGain;   // CompositeOut: relief shading from CSColumn's height response (0 = off)
+			rc.colorHigh[3] = a_indoor.active ? 0.0f : Settings::reliefGain;   // CompositeOut: relief shading from CSColumn's height response (0 = off)
 			for (int c = 0; c < 4; ++c) {
 				rc.distFog[c] = a_cb.distFog[c];
 			}
-			FillGlow(rc);
-			// SunShadow: on only by day with the sun's direction known and reaching the layer, outside "always" worldspaces
-			// (no sun there); otherwise strength 0 = the old path in every shader and the old colours (bit for bit).
-			{
+			if (!a_indoor.active) {
+				FillGlow(rc);
+				// SunShadow: on only by day with the sun's direction known and reaching the layer, outside "always" worldspaces
+				// (no sun there); otherwise strength 0 = the old path in every shader and the old colours (bit for bit).
 				const float blend = Settings::sunShadow > 0.0f && g_sunDirOk && g_regionRule.kind != WorldspaceRules::Kind::kAlways ?
 				                        std::clamp(a_cb.fogShade[3], 0.0f, 1.0f) :
 				                        0.0f;
@@ -2961,7 +3400,8 @@ namespace FogRenderer
 			rc.posAdjust[0] = a_cb.posAdjust[0];
 			rc.posAdjust[1] = a_cb.posAdjust[1];
 			rc.posAdjust[2] = a_cb.posAdjust[2];
-			if (Settings::heightFog && Settings::heightFogDensity > 0.0f) {
+			const bool waterOnly = WaterOnlyActive();
+			if (!a_indoor.active && !waterOnly && Settings::heightFog && Settings::heightFogDensity > 0.0f) {
 				// Base = the player's feet height, low-pass filtered (time constant kHeightFogBaseSeconds).
 				// Limit: one base for the whole view, so a far valley and a far plateau share it.
 				const auto now = std::chrono::steady_clock::now();
@@ -2991,7 +3431,7 @@ namespace FogRenderer
 			rc.farNoise[0] = WindField::GustX();
 			rc.farNoise[1] = WindField::GustY();
 			rc.farNoise[2] = WindField::SimTime();
-			if (Settings::farFog) {
+			if (!a_indoor.active && !waterOnly && Settings::farFog) {
 				// Radiation-fog conditions as CSColumn has them on plain dry ground (no placement grid out there), so the
 				// two meet at the field edge: G x (Land + region) (with placement) minus evaporation (GPT review 2026-11-08).
 				// The region's far value: the placed field's value has the water-and-terrain overlap taken out, and there is
@@ -3018,7 +3458,7 @@ namespace FogRenderer
 			// AutoBench "far layer off": its density only (FarNoise also moves the near field's fluff; Codex 2026-11-22)
 			if (g_benchNoFar > 0.5f) rc.farFog[0] = 0.0f;
 			// Far pools: the coarse grid's pools beyond the field, at the field's pool density (CSColumn SteamP.w).
-			if (Settings::farFog && Settings::farPools && g_benchNoPools < 0.5f && Settings::placement && CoarseUsable() && g_coarseLidMax > -1.0e29f && Settings::placePoolMaxDepth >= 1.0f) {
+			if (!a_indoor.active && !waterOnly && Settings::farFog && Settings::farPools && g_benchNoPools < 0.5f && Settings::placement && CoarseUsable() && g_coarseLidMax > -1.0e29f && Settings::placePoolMaxDepth >= 1.0f) {
 				for (int c = 0; c < 4; ++c) rc.poolGrid[c] = g_coarseGrid[c];
 				rc.poolFar[0] = PoolDensityNow();
 				rc.poolFar[1] = 2.0f * Settings::placePoolMaxDepth;
@@ -3030,19 +3470,20 @@ namespace FogRenderer
 			rc.tune[3] = Settings::fogBlurTolerance;                     // kBlurPS: relative distance tolerance (0 = any distance)
 			// kTemporalPS: last drawn frame's camera; its history is used only if it was written the frame before (or the
 			// one before that), at this size, and the camera did not jump (a teleport or a cell change: over 2000 units)
+			const int  eyeIdx = (a_eye == 1 && REL::Module::IsVR()) ? 1 : 0;
 			const bool temporalOn = Settings::temporalBlend > 0.0f && EnsureTemporal(a_device, lowW, lowH);
 			{
-				const float dx = a_cb.posAdjust[0] - g_prevAdjust[0];
-				const float dy = a_cb.posAdjust[1] - g_prevAdjust[1];
-				const float dz = a_cb.posAdjust[2] - g_prevAdjust[2];
+				const float dx = a_cb.posAdjust[0] - g_prevAdjust[eyeIdx][0];
+				const float dy = a_cb.posAdjust[1] - g_prevAdjust[eyeIdx][1];
+				const float dz = a_cb.posAdjust[2] - g_prevAdjust[eyeIdx][2];
 				// the history and the stored camera belong together only if the history was written the frame right before
 				// (the camera below is stored on every drawn frame, also one whose draw then fails) (API review 2026-11-16)
-				bool histOk = !g_benchActive && temporalOn && g_histValid && g_frame - g_histFrame == 1 && dx * dx + dy * dy + dz * dz < 2000.0f * 2000.0f;
-				std::memcpy(rc.prevViewProj, g_prevViewProj, sizeof(rc.prevViewProj));
+				bool histOk = !g_benchActive && temporalOn && g_histValid[eyeIdx] && g_frame - g_histFrame[eyeIdx] == 1 && dx * dx + dy * dy + dz * dz < 2000.0f * 2000.0f;
+				std::memcpy(rc.prevViewProj, g_prevViewProj[eyeIdx], sizeof(rc.prevViewProj));
 				// last frame's eye, relative to last frame's PosAdjust: the point the inverse sends clip (0, 0, 1, 0) to (EyeRel);
 				// without it the distance test has nothing to compare with, so the history is not used
 				float prevInv[16]{};
-				if (histOk && Invert4x4(g_prevViewProj, prevInv) && std::fabs(prevInv[11]) > 1e-12f) {
+				if (histOk && Invert4x4(g_prevViewProj[eyeIdx], prevInv) && std::fabs(prevInv[11]) > 1e-12f) {
 					rc.prevEye[0] = prevInv[8] / prevInv[11];
 					rc.prevEye[1] = prevInv[9] / prevInv[11];
 					rc.prevEye[2] = prevInv[10] / prevInv[11];
@@ -3056,14 +3497,14 @@ namespace FogRenderer
 				rc.temporal[0] = temporalOn ? Settings::temporalBlend : 0.0f;
 				rc.temporal[1] = Settings::temporalTolerance;
 				rc.temporal[2] = Settings::temporalClamp ? 1.0f : 0.0f;
-				std::memcpy(g_prevViewProj, a_cb.viewProj, sizeof(g_prevViewProj));   // for the next frame
-				g_prevAdjust[0] = a_cb.posAdjust[0];
-				g_prevAdjust[1] = a_cb.posAdjust[1];
-				g_prevAdjust[2] = a_cb.posAdjust[2];
+				std::memcpy(g_prevViewProj[eyeIdx], a_cb.viewProj, sizeof(g_prevViewProj[eyeIdx]));   // for the next frame
+				g_prevAdjust[eyeIdx][0] = a_cb.posAdjust[0];
+				g_prevAdjust[eyeIdx][1] = a_cb.posAdjust[1];
+				g_prevAdjust[eyeIdx][2] = a_cb.posAdjust[2];
 			}
 			// The far layer's land table: bound at t6 and described in landGrid together, or neither (an unbound SRV reads as
 			// ground 0 and share 0 everywhere; landGrid all zero makes the shader use the level farFog[1]).
-			ID3D11ShaderResourceView* const landSrv = Settings::farFog && LandUsable() ? g_landSrv : nullptr;
+			ID3D11ShaderResourceView* const landSrv = (!a_indoor.active && Settings::farFog && LandUsable()) ? g_landSrv : nullptr;
 			if (landSrv) {
 				for (int c = 0; c < 4; ++c) rc.landGrid[c] = g_landGrid[c];
 			}
@@ -3108,8 +3549,16 @@ namespace FogRenderer
 			}
 
 			const StateGuard guard(a_ctx);
+			// a_sharedTimer (Skyrim VR): both eyes are one sample. The first eye that gets this far starts it and the
+			// caller ends it, so a frame in which neither eye drew leaves no sample (as on SE/AE).
 			const bool timed = Settings::profiler || Settings::selfTest || g_benchActive;   // AutoBench alone measures too (Neon 2026-11-21)
-			if (timed) {
+			if (timed && a_sharedTimer) {
+				if (!*a_sharedTimer) {
+					g_timer.Begin(a_ctx);
+					g_benchTimer.Begin(a_ctx, g_benchTag);
+					*a_sharedTimer = true;
+				}
+			} else if (timed) {
 				g_timer.Begin(a_ctx);
 				g_benchTimer.Begin(a_ctx, g_benchTag);   // before SunShadow's kernel, so "fog draw" includes it
 			}
@@ -3123,12 +3572,12 @@ namespace FogRenderer
 				}
 			}
 			g_sunShadowLog = { rc.sunShadow[0], rc.sunShadow[1], rc.sunShadow[3] };
-			if (Settings::debugView == 4 || (Settings::sceneShadow > 0.0f && rc.sunShadow[1] > 0.0f)) {
+			if (!a_indoor.active && (Settings::debugView == 4 || (Settings::sceneShadow > 0.0f && rc.sunShadow[1] > 0.0f))) {
 				FillShadowMap(rc, a_device);   // DebugView 4, or SceneShadow by day (A1: the march shades the fog by it)
 			} else {
 				g_shadowSrv = nullptr;   // not ours: never keep it past the frame that read it (reviewer 2026-11-17)
 			}
-			FillLocalLights(rc, a_cb.fogShade[3]);
+			FillLocalLights(a_device, a_ctx, rc, a_indoor.active ? 0.0f : g_rawDaylight, a_indoor, a_lightRefPos);
 			// LocalLightHalfRes: the glow in its own pass at the march resolution (only with lights in use and its target made)
 			// not with ThinFogStart (lowRes.w) or GrassCover (colorLow.w): they change the fog after the upsample; not where the
 			// result is 0 or unused (no strength, no field, DebugView 2 / 3: reviewer 2026-11-22)
@@ -3150,12 +3599,13 @@ namespace FogRenderer
 					g_rayFarFailed ? "its shader did not compile" : "ThinFogStart or GrassCover is on");
 			}
 			rc.body[1] = g_farThisFrame ? 1.0f : 0.0f;
+			rc.stereo[0] = std::floor(a_vp.TopLeftX);   // where this scene area starts in the target (Skyrim VR's right eye)
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			if (FAILED(a_ctx->Map(g_rayCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
 				LogNoDraw(NoDraw::kMap, "the raymarch constant buffer could not be written");
-				if (timed) {
+				if (timed && !a_sharedTimer) {
 					g_timer.End(a_ctx);
-				g_benchTimer.End(a_ctx);   // close the timing begun above (it then times only the sun kernel this frame)
+					g_benchTimer.End(a_ctx);   // close the timing begun above (it then times only the sun kernel this frame)
 				}
 				return false;
 			}
@@ -3201,9 +3651,25 @@ namespace FogRenderer
 				ID3D11ShaderResourceView* corrIn = BoundNoiseCorr();
 				a_ctx->PSSetShaderResources(18, 1, &corrIn);
 			}
+			// t21 (IndoorLightMask) for indoor 16-light wall-leak blocking, saved/restored outside StateGuard (t0..t7)
+			ID3D11ShaderResourceView* savedLightMask = nullptr;
+			const bool                lightMaskBound = a_indoor.active && rc.indoor[2] > 0.5f && IndoorField::LightMaskSrv() != nullptr;
+			if (lightMaskBound) {
+				a_ctx->PSGetShaderResources(21, 1, &savedLightMask);
+				ID3D11ShaderResourceView* lmIn = IndoorField::LightMaskSrv();
+				a_ctx->PSSetShaderResources(21, 1, &lmIn);
+			}
+			// t22 (FlowGrad) precomputed 2D velocity gradient (CSFlowGrad), saved/restored outside StateGuard (t0..t7)
+			ID3D11ShaderResourceView* savedFlowGrad = nullptr;
+			const bool                flowGradBound = rc.fluff2[1] > 1.5f && WindField::FlowGradSrv() != nullptr;
+			if (flowGradBound) {
+				a_ctx->PSGetShaderResources(22, 1, &savedFlowGrad);
+				ID3D11ShaderResourceView* fgIn = WindField::FlowGradSrv();
+				a_ctx->PSSetShaderResources(22, 1, &fgIn);
+			}
 
-			// AutoBench: each pass timed on its own while a cycle runs
-			const bool passTimed = timed && g_benchActive;
+			// AutoBench: each pass timed on its own while a cycle runs (in VR, eye 0 only so each frame yields one per-pass sample)
+			const bool passTimed = timed && g_benchActive && eyeIdx == 0;
 			// 1. march into the reduced-resolution target (no depth buffer bound, depth is read as a texture)
 			if (passTimed) g_passTimer[0].Begin(a_ctx, g_benchTag);
 			a_ctx->OMSetRenderTargets(1, &g_lowRtv, nullptr);
@@ -3240,9 +3706,9 @@ namespace FogRenderer
 			// history keeps the unblurred result, so the blur below is not fed back into it
 			ID3D11ShaderResourceView* marchOut = g_lowSrv;
 			if (temporalOn) {
-				const int next = 1 - g_histLast;
-				ID3D11ShaderResourceView* histIn[2]{ g_lowSrv, rc.prevPos[3] > 0.5f ? g_histSrv[g_histLast] : nullptr };
-				a_ctx->OMSetRenderTargets(1, &g_histRtv[next], nullptr);
+				const int next = 1 - g_histLast[eyeIdx];
+				ID3D11ShaderResourceView* histIn[2]{ g_lowSrv, rc.prevPos[3] > 0.5f ? g_histSrv[eyeIdx][g_histLast[eyeIdx]] : nullptr };
+				a_ctx->OMSetRenderTargets(1, &g_histRtv[eyeIdx][next], nullptr);
 				a_ctx->PSSetShader(g_rayTemporal, nullptr, 0);
 				a_ctx->PSSetShaderResources(0, 1, &depthSrv);
 				a_ctx->PSSetShaderResources(2, 2, histIn);
@@ -3250,12 +3716,12 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(0, 3, none);
 				a_ctx->PSSetShaderResources(3, 1, none);
 				a_ctx->OMSetRenderTargets(1, &g_lowRtv, nullptr);   // unbind the history target before it is read
-				g_histLast = next;
-				g_histValid = true;
-				g_histFrame = g_frame;
-				marchOut = g_histSrv[next];
+				g_histLast[eyeIdx] = next;
+				g_histValid[eyeIdx] = true;
+				g_histFrame[eyeIdx] = g_frame;
+				marchOut = g_histSrv[eyeIdx][next];
 			} else {
-				g_histValid = false;
+				g_histValid[eyeIdx] = false;
 			}
 			if (passTimed) {
 				g_passTimer[1].End(a_ctx);
@@ -3326,7 +3792,7 @@ namespace FogRenderer
 			}
 			bool probeOk = false;
 			if (probeSlot >= 0) {
-				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut);   // the march the composite reads
+				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound);   // the march the composite reads
 			}
 
 			// 2. composite onto the scene at full resolution
@@ -3438,7 +3904,15 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(18, 1, &savedCorr);
 				SafeRelease(savedCorr);
 			}
-			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut)) {
+			if (lightMaskBound) {
+				a_ctx->PSSetShaderResources(21, 1, &savedLightMask);
+				SafeRelease(savedLightMask);
+			}
+			if (flowGradBound) {
+				a_ctx->PSSetShaderResources(22, 1, &savedFlowGrad);
+				SafeRelease(savedFlowGrad);
+			}
+			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound)) {
 				a_ctx->CopyResource(g_probeStaging[probeSlot], g_probeBuf);
 				if (g_probeMeta[probeSlot].sweepStep >= 0) {
 					g_sweep.probed = true;   // this step's probe is submitted
@@ -3458,7 +3932,7 @@ namespace FogRenderer
 				g_probeNext = (g_probeNext + 1) % kProbeRing;
 			}
 
-			if (timed) {
+			if (timed && !a_sharedTimer) {
 				g_timer.End(a_ctx);
 				g_benchTimer.End(a_ctx);
 			}
@@ -3742,6 +4216,32 @@ namespace FogRenderer
 
 	void RequestProbe() { g_probeRequested = true; }
 
+	// The camera part of the frame constants for one eye of Skyrim VR (the left eye and SE/AE fill theirs in Draw):
+	// viewProj as MatrixMode picks it, the eye's position, the projection's depth and vertical FOV terms.
+	static void EyeCamera(FrameParams& a_cb, const RE::BSGraphics::ViewData& a_view, const RE::NiPoint3& a_adjust)
+	{
+		const float* v = reinterpret_cast<const float*>(&a_view.viewMat);
+		const float* pr = reinterpret_cast<const float*>(&a_view.projMat);
+		float        product[16]{};
+		for (int r = 0; r < 4; ++r) {
+			for (int c = 0; c < 4; ++c) {
+				for (int k = 0; k < 4; ++k) {
+					product[r * 4 + c] += v[r * 4 + k] * pr[k * 4 + c];
+				}
+			}
+		}
+		const float* chosen = Settings::matrixMode == 0 ? reinterpret_cast<const float*>(&a_view.viewProjMat)
+		                    : Settings::matrixMode == 2 ? reinterpret_cast<const float*>(&a_view.viewProjMatrixUnjittered)
+		                                                : product;
+		std::memcpy(a_cb.viewProj, chosen, sizeof(a_cb.viewProj));
+		a_cb.posAdjust[0] = a_adjust.x;
+		a_cb.posAdjust[1] = a_adjust.y;
+		a_cb.posAdjust[2] = a_adjust.z;
+		a_cb.depthParams[0] = pr[10];
+		a_cb.depthParams[1] = pr[14];
+		a_cb.depthParams[2] = pr[5];   // _22 = 1 / tan(fovY / 2): the far layer's pixel angle
+	}
+
 	void NextFrame()
 	{
 		++g_frame;
@@ -3751,7 +4251,7 @@ namespace FogRenderer
 		// The player-view function only renders the main camera, so remember its projection here; draw calls
 		// from other accumulators (menus, UI 3D) carry other cameras and are rejected against it.
 		if (auto* shadowState = RE::BSGraphics::RendererShadowState::GetSingleton()) {
-			const auto& view = shadowState->GetRuntimeData().cameraData.getEye();
+			const auto& view = ShadowData(shadowState).cameraData.getEye();
 			const float* p = reinterpret_cast<const float*>(&view.projMat);
 			g_mainNear43 = p[14];
 			g_haveMainCamera = true;
@@ -3809,7 +4309,7 @@ namespace FogRenderer
 		CpuScope cpuDraw{ g_cpuDraw, Settings::profiler };
 		++g_stats.calls;
 		if (Settings::ReloadIfChanged()) {
-			g_histValid = false;   // the history's brightness may mean something else now (SunShadow on / off; Codex design review 2026-11-17)
+			g_histValid[0] = g_histValid[1] = false;   // the history's brightness may mean something else now (SunShadow on / off; Codex design review 2026-11-17)
 			g_logCamera = true;
 			g_placeForce = true;
 			GameFog::RequestApply(Settings::gameFogScale);
@@ -3847,7 +4347,7 @@ namespace FogRenderer
 		// The scene is not always in kMAIN: the game's state cache names the target it is drawing into, and
 		// Community Shaders picks its scene target the same way (CS Deferred.cpp:262, 317). Fixed kMAIN drew
 		// into a buffer that never reached the screen (2026-11-06, DebugView=2 test).
-		const auto& shadowRt = shadowState->GetRuntimeData();
+		const auto& shadowRt = ShadowData(shadowState);
 		const auto  rawRtIndex = static_cast<std::uint32_t>(shadowRt.renderTargets[0]);
 		auto        rtIndex = rawRtIndex;
 		if (rtIndex >= RE::RENDER_TARGET::kTOTAL) {
@@ -3858,15 +4358,6 @@ namespace FogRenderer
 		const auto dsIndex = static_cast<std::uint32_t>(RE::RENDER_TARGET_DEPTHSTENCIL::kMAIN);
 		auto& main = renderer->GetRuntimeData().renderTargets[rtIndex];
 		auto& depth = renderer->GetDepthStencilData().depthStencils[dsIndex];
-		if (rtIndex != g_stats.rtIndex) {
-			REX::W32::D3D11_TEXTURE2D_DESC td{};
-			if (main.texture) main.texture->GetDesc(&td);
-			// the format decides whether LocalGlowFog's G / a survives the blend over 1 (a float target) or is clipped (UNORM)
-			logger::info("scene target index {} (kMAIN is {}), depth index {}, format {} (DXGI_FORMAT)", rtIndex,
-				static_cast<std::uint32_t>(RE::RENDER_TARGET::kMAIN), dsIndex, static_cast<int>(td.format));
-			g_stats.rtIndex = rtIndex;
-			g_stats.dsIndex = dsIndex;
-		}
 		if (!main.RTV || !depth.views[0]) {
 			++g_stats.skipNotReady;
 			return;
@@ -3876,8 +4367,27 @@ namespace FogRenderer
 		// The game binds targets lazily, so the D3D binding at a hook can still be the previous pass's; the state
 		// cache's slot-0 target is what the game is drawing into now.
 		if (rawRtIndex != static_cast<std::uint32_t>(RE::RENDER_TARGET::kMAIN)) {
+			if (REL::Module::IsVR()) {
+				// Skyrim VR has its own frame-buffer target (kVR_FRAMEBUFFER); say once which one was seen, so a
+				// headset test shows whether this filter is what keeps the fog away.
+				static bool s_logged = false;
+				if (!s_logged) {
+					s_logged = true;
+					logger::info("VR: a draw call came with scene target index {} (kMAIN is {}); the fog is drawn only into kMAIN",
+						rawRtIndex, static_cast<std::uint32_t>(RE::RENDER_TARGET::kMAIN));
+				}
+			}
 			++g_stats.skipNotMainTarget;
 			return;
+		}
+		if (rtIndex != g_stats.rtIndex) {
+			REX::W32::D3D11_TEXTURE2D_DESC td{};
+			if (main.texture) main.texture->GetDesc(&td);
+			// the format decides whether LocalGlowFog's G / a survives the blend over 1 (a float target) or is clipped (UNORM)
+			logger::info("scene target index {} (kMAIN is {}), depth index {}, format {} (DXGI_FORMAT)", rtIndex,
+				static_cast<std::uint32_t>(RE::RENDER_TARGET::kMAIN), dsIndex, static_cast<int>(td.format));
+			g_stats.rtIndex = rtIndex;
+			g_stats.dsIndex = dsIndex;
 		}
 		(void)a_ownTarget;
 
@@ -3889,8 +4399,8 @@ namespace FogRenderer
 
 		// Main camera only: near the player and with the projection the player view used this frame.
 		{
-			const auto& view = shadowState->GetRuntimeData().cameraData.getEye();
-			const auto& adjust = shadowState->GetRuntimeData().posAdjust.getEye();
+			const auto& view = ShadowData(shadowState).cameraData.getEye();
+			const auto& adjust = ShadowData(shadowState).posAdjust.getEye();
 			const auto  pp = player->GetPosition();
 			const float dx = adjust.x - pp.x;
 			const float dy = adjust.y - pp.y;
@@ -3916,89 +4426,134 @@ namespace FogRenderer
 
 		auto* cell = player->GetParentCell();
 		auto* space = player->GetWorldspace();
-		if (!cell || cell->IsInteriorCell() || !space) {
-			if (IndoorProbe::Active() && cell && cell->IsInteriorCell()) IndoorProbe::AtDrawIndoors(a_stage, rawRtIndex, cell->GetFormID());   // [Debug] IndoorProbe
-			FogSight::Clear();   // no fog on the detection lines indoors
-			++g_stats.skipNoWorld;
-			return;
+		const bool isInterior = cell && cell->IsInteriorCell();
+		if (isInterior != g_lastDrawInterior) {
+			g_histValid[0] = g_histValid[1] = false;   // clear temporal history across indoor<->outdoor transitions (Claude review #6)
+			g_lastDrawInterior = isInterior;
 		}
-		// Before the terrain work, so a worldspace set to off costs no height queries (reviewer 2026-11-11). Terrain::Update
-		// resets itself when the worldspace it is given changes, so skipping it here leaves nothing stale.
-		UpdateRegion(space);
-		if (g_regionRule.kind == WorldspaceRules::Kind::kOff) {
-			++g_stats.skipNoWorld;   // [Worldspaces] off: as a place with no world to draw into
-			++g_stats.skipWorldspaceOff;
-			return;
-		}
-		cpuDraw.count = true;
-		const auto terrainStart = std::chrono::steady_clock::now();
-		if (!Terrain::Update(player->GetPosition(), space)) {
-			++g_stats.skipNoWorld;
-			return;
-		}
-
-		if (Settings::placement && Settings::coarsePools) {
-			Terrain::UpdateCoarse(player->GetPosition());   // wide-valley pools (a few cells a frame)
-		}
-		if (Settings::farFog) {
-			Terrain::UpdateLand(player->GetPosition());     // the far layer's land table (up to 512 vertices a frame)
-		}
-		if (Settings::profiler) {
-			g_cpuTerrain.Add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - terrainStart).count());
-		}
-		const auto& grid = Terrain::GetGrid();
-		{
-			// Terrain state every 5 s: with no known ground the near field has no fog columns. Diagnosis only
-			// (EnableSelfTest or EnableProfiler): five lines every 5 s is too much for a normal play session.
-			const auto now = std::chrono::steady_clock::now();
-			if (kDiagLogs() && now - g_lastTerrainLog > std::chrono::seconds(5)) {
-				g_lastTerrainLog = now;
-				const auto& ts = Terrain::GetStats();
-				const auto  pp = player->GetPosition();
-				const auto& ws = WindField::GetStats();
-				logger::info("{}", WeatherFog::Describe());
-				logger::info("{}", WindField::DescribeInput());
-				{
-					auto& j = g_jitterLog;
-					logger::info("proj jitter (_31, _32): unpaused {} frames, {} changed, max |value| {:.6f}; paused {} frames, {} changed, max |value| {:.6f}",
-						j.frames[0], j.changed[0], j.maxAbs[0], j.frames[1], j.changed[1], j.maxAbs[1]);
-					j.frames[0] = j.frames[1] = j.changed[0] = j.changed[1] = 0;
-					j.maxAbs[0] = j.maxAbs[1] = 0.0f;
-				}
-				logger::info("{}", DescribeConditions());
-				// Only while the placement it was read from is the one in use: after a worldspace change or reset the
-				// last summary describes another place until the next build is applied ("no summary yet" meanwhile).
-				logger::info("{}", PlacementRules::DescribeShore(PlaceUsable() ? g_placeShore : PlacementRules::ShoreSummary{}, g_cond.cold, g_cond.wind));
-				{
-					const auto ch = Terrain::CoarseHeights();
-					const auto cknown = std::count_if(ch.begin(), ch.end(), [](float h) { return Terrain::IsKnown(h); });
-					const auto cfailed = std::count(ch.begin(), ch.end(), Terrain::kFailed);
-					logger::info("coarse terrain: {} of {} cells known, {} failed; coarse pools {}", cknown, ch.size(), cfailed, CoarseUsable() ? "on" : "off");
-					const auto lh = Terrain::LandHeights();
-					const auto lknown = std::count_if(lh.begin(), lh.end(), [](float h) { return Terrain::IsKnown(h); });
-					const auto lfailed = std::count(lh.begin(), lh.end(), Terrain::kFailed);
-					logger::info("land table: {} of {} vertices known, {} failed; far layer table {}", lknown, lh.size(), lfailed,
-						Settings::farFog && LandUsable() ? "on" : "off");
-					logger::info("fog drift {:.2f} m/s; pool density {:.3f} (asked {:.3f}, weather x{:.2f})", WindField::DriftSpeed() / 70.0f, PoolDensityNow(),
-						Settings::placePoolDensity * std::min(RadiationStrength(), 2.0f), g_weatherFactor);
-				}
-				logger::info("terrain: {} of {} cells unknown, {} queries, {} failed, origin ({:.0f}, {:.0f}) cell {:.0f}, player ({:.0f}, {:.0f}, {:.0f}), draws {}; wind steps {} shifts {} actors {} blasts {} impacts {}",
-					ts.unknownCells, grid.size * grid.size, ts.queries, ts.failures, grid.originX, grid.originY, grid.cell, pp.x, pp.y, pp.z,
-					g_stats.draws, ws.steps, ws.shifts, ws.lastActors, ws.lastBlasts, ws.impacts);
+		IndoorDrawParams indoorDraw{};
+		IndoorField::GridState indoorGrid{};
+		if (isInterior) {
+			if (IndoorProbe::Active()) IndoorProbe::AtDrawIndoors(a_stage, rawRtIndex, cell->GetFormID());   // [Debug] IndoorProbe
+			FogSight::Clear();   // no outdoor detection lines indoors in 1a
+			if (!InteriorGate::Active()) {
+				++g_stats.skipNoWorld;
+				return;
 			}
-		}
-		if (!EnsureHeightTexture(device, grid.size)) {
-			++g_stats.skipNotReady;
-			return;
-		}
-		if (Terrain::Dirty()) {
-			const auto heights = Terrain::Heights();
-			ctx->UpdateSubresource(g_heightTex, 0, nullptr, heights.data(), static_cast<UINT>(grid.size * sizeof(float)), 0);
-			++g_heightTexRev;
-			Terrain::ClearDirty();
-		}
-		if (Settings::farFog && EnsureLandTexture(device)) {
-			UploadLand(ctx);
+			const auto gate = InteriorGate::Current();
+			if (!gate.on || gate.cellFormId != cell->GetFormID() || !IndoorField::UploadIfReady(device, ctx, gate.entryGen)) {
+				++g_stats.skipNoWorld;
+				return;
+			}
+			indoorGrid = IndoorField::PeekState();   // acknowledged only after WindField::UpdateWithGrid succeeds (GPT review #1)
+			if (!indoorGrid.ready || indoorGrid.resolution <= 0) {
+				++g_stats.skipNotReady;
+				return;
+			}
+			indoorDraw.active = true;
+			indoorDraw.cell = cell;
+			indoorDraw.kind = gate.kind;
+			indoorDraw.resolution = indoorGrid.resolution;
+			indoorDraw.minZ = indoorGrid.minZ;
+			indoorDraw.maxZ = indoorGrid.maxZ;
+			const auto& kindP = IndoorPresets::ForKind(gate.kind);
+			const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
+			indoorDraw.thickness = kindP.thickness * Settings::interiorHeightScale;
+			indoorDraw.upperHeight = styleP.hasUpperHaze ? styleP.upperHazeHeight : 0.0f;
+			const auto nowFade = std::chrono::steady_clock::now();
+			if (indoorGrid.rebuilt || g_indoorFadeStart == std::chrono::steady_clock::time_point{}) {
+				g_indoorFadeStart = nowFade;
+				g_histValid[0] = g_histValid[1] = false;   // reset temporal history atomically with new indoor floor
+			}
+			const float elapsed = std::chrono::duration<float>(nowFade - g_indoorFadeStart).count();
+			indoorDraw.fade = std::clamp(elapsed / 0.30f, 0.0f, 1.0f);
+			cpuDraw.count = true;
+		} else {
+			if (!cell || !space) {
+				FogSight::Clear();
+				++g_stats.skipNoWorld;
+				return;
+			}
+			// Before the terrain work, so a worldspace set to off costs no height queries (reviewer 2026-11-11). Terrain::Update
+			// resets itself when the worldspace it is given changes, so skipping it here leaves nothing stale.
+			UpdateRegion(space);
+			if (g_regionRule.kind == WorldspaceRules::Kind::kOff) {
+				++g_stats.skipNoWorld;   // [Worldspaces] off: as a place with no world to draw into
+				++g_stats.skipWorldspaceOff;
+				return;
+			}
+			cpuDraw.count = true;
+			const auto terrainStart = std::chrono::steady_clock::now();
+			if (!Terrain::Update(player->GetPosition(), space)) {
+				++g_stats.skipNoWorld;
+				return;
+			}
+
+			if (Settings::placement && Settings::coarsePools) {
+				Terrain::UpdateCoarse(player->GetPosition());   // wide-valley pools (a few cells a frame)
+			}
+			if (Settings::farFog) {
+				Terrain::UpdateLand(player->GetPosition());     // the far layer's land table (up to 512 vertices a frame)
+			}
+			if (Settings::profiler) {
+				g_cpuTerrain.Add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - terrainStart).count());
+			}
+			const auto& grid = Terrain::GetGrid();
+			{
+				// Terrain state every 5 s: with no known ground the near field has no fog columns. Diagnosis only
+				// (EnableSelfTest or EnableProfiler): five lines every 5 s is too much for a normal play session.
+				const auto now = std::chrono::steady_clock::now();
+				if (kDiagLogs() && now - g_lastTerrainLog > std::chrono::seconds(5)) {
+					g_lastTerrainLog = now;
+					const auto& ts = Terrain::GetStats();
+					const auto  pp = player->GetPosition();
+					const auto& ws = WindField::GetStats();
+					logger::info("{}", WeatherFog::Describe());
+					logger::info("{}", WindField::DescribeInput());
+					{
+						auto& j = g_jitterLog;
+						logger::info("proj jitter (_31, _32): unpaused {} frames, {} changed, max |value| {:.6f}; paused {} frames, {} changed, max |value| {:.6f}",
+							j.frames[0], j.changed[0], j.maxAbs[0], j.frames[1], j.changed[1], j.maxAbs[1]);
+						j.frames[0] = j.frames[1] = j.changed[0] = j.changed[1] = 0;
+						j.maxAbs[0] = j.maxAbs[1] = 0.0f;
+					}
+					logger::info("{}", DescribeConditions());
+					// Only while the placement it was read from is the one in use: after a worldspace change or reset the
+					// last summary describes another place until the next build is applied ("no summary yet" meanwhile).
+					logger::info("{}", PlacementRules::DescribeShore(PlaceUsable() ? g_placeShore : PlacementRules::ShoreSummary{}, g_cond.cold, g_cond.wind));
+					{
+						const auto ch = Terrain::CoarseHeights();
+						const auto cknown = std::count_if(ch.begin(), ch.end(), [](float h) { return Terrain::IsKnown(h); });
+						const auto cfailed = std::count(ch.begin(), ch.end(), Terrain::kFailed);
+						logger::info("coarse terrain: {} of {} cells known, {} failed; coarse pools {}", cknown, ch.size(), cfailed, CoarseUsable() ? "on" : "off");
+						const auto lh = Terrain::LandHeights();
+						const auto lknown = std::count_if(lh.begin(), lh.end(), [](float h) { return Terrain::IsKnown(h); });
+						const auto lfailed = std::count(lh.begin(), lh.end(), Terrain::kFailed);
+						logger::info("land table: {} of {} vertices known, {} failed; far layer table {}", lknown, lh.size(), lfailed,
+							Settings::farFog && LandUsable() ? "on" : "off");
+						logger::info("fog drift {:.2f} m/s; pool density {:.3f} (asked {:.3f}, weather x{:.2f})", WindField::DriftSpeed() / 70.0f, PoolDensityNow(),
+							Settings::placePoolDensity * std::min(RadiationStrength(), 2.0f), g_weatherFactor);
+					}
+					logger::info("terrain: {} of {} cells unknown, {} queries, {} failed, origin ({:.0f}, {:.0f}) cell {:.0f}, player ({:.0f}, {:.0f}, {:.0f}), draws {}; wind steps {} shifts {} actors {} blasts {} impacts {} | ltex: sampled {} pending {} retries {} table {} (fail c/l/d/e/o/v {}/{}/{}/{}/{}/{})",
+						ts.unknownCells, grid.size * grid.size, ts.queries, ts.failures, grid.originX, grid.originY, grid.cell, pp.x, pp.y, pp.z,
+						g_stats.draws, ws.steps, ws.shifts, ws.lastActors, ws.lastBlasts, ws.impacts,
+						ts.surfaceSampled, ts.surfacePending, ts.surfaceRetries, Terrain::TexTable().size(),
+						ts.surfFailNoCell, ts.surfFailNoLand, ts.surfFailNoLoaded, ts.surfFailEmptyTex, ts.surfFailOob, ts.surfFailInvalid);
+				}
+			}
+			if (!EnsureHeightTexture(device, grid.size)) {
+				++g_stats.skipNotReady;
+				return;
+			}
+			if (Terrain::Dirty()) {
+				const auto heights = Terrain::Heights();
+				ctx->UpdateSubresource(g_heightTex, 0, nullptr, heights.data(), static_cast<UINT>(grid.size * sizeof(float)), 0);
+				++g_heightTexRev;
+				Terrain::ClearDirty();
+			}
+			if (Settings::farFog && EnsureLandTexture(device)) {
+				UploadLand(ctx);
+			}
 		}
 
 		D3D11_TEXTURE2D_DESC mainDesc{};
@@ -4063,8 +4618,8 @@ namespace FogRenderer
 			return;
 		}
 
-		const auto& view = shadowState->GetRuntimeData().cameraData.getEye();
-		const auto& adjust = shadowState->GetRuntimeData().posAdjust.getEye();
+		const auto& view = ShadowData(shadowState).cameraData.getEye();
+		const auto& adjust = ShadowData(shadowState).posAdjust.getEye();
 
 		FrameParams cb{};
 		{
@@ -4113,12 +4668,14 @@ namespace FogRenderer
 		cb.posAdjust[0] = adjust.x;
 		cb.posAdjust[1] = adjust.y;
 		cb.posAdjust[2] = adjust.z;
-		g_weatherFactor = WeatherFog::CurrentFactor();   // also for "always": it keeps the weather blend current for the way out
-		if (g_regionRule.kind == WorldspaceRules::Kind::kAlways) {
-			// The weather is replaced; the Community Shaders factor is the user's own scale and stays.
-			g_weatherFactor = g_regionRule.value * WeatherFog::CsFactor();
-		} else if (g_regionRule.kind == WorldspaceRules::Kind::kScale) {
-			g_weatherFactor *= g_regionRule.value;
+		if (!isInterior) {
+			g_weatherFactor = WeatherFog::CurrentFactor();   // also for "always": it keeps the weather blend current for the way out
+			if (g_regionRule.kind == WorldspaceRules::Kind::kAlways) {
+				// The weather is replaced; the Community Shaders factor is the user's own scale and stays.
+				g_weatherFactor = g_regionRule.value * WeatherFog::CsFactor();
+			} else if (g_regionRule.kind == WorldspaceRules::Kind::kScale) {
+				g_weatherFactor *= g_regionRule.value;
+			}
 		}
 
 		// projMat as stored: row-vector convention, so clip.z = z*_33 + _43 and clip.w = z*_34.
@@ -4139,14 +4696,16 @@ namespace FogRenderer
 			g_stats.viewProjZ[r] = cb.viewProj[r * 4 + 2];
 			g_stats.viewProjW[r] = cb.viewProj[r * 4 + 3];
 		}
-		FillLighting(cb);
-
-		// Step the shared wind + fog field (own compute state guard) and build the raymarch's fog columns from it.
-		UpdateGeo();
-		UpdateConditions();
-		{
-			CpuScope cpuPlace{ g_cpuPlace, Settings::profiler, true };
-			UpdatePlacement(device, ctx, grid);
+		if (isInterior) {
+			FillIndoorLighting(cb, cell, indoorDraw.kind, indoorDraw.ambLum);
+		} else {
+			FillLighting(cb);
+			UpdateGeo();
+			UpdateConditions();
+			{
+				CpuScope cpuPlace{ g_cpuPlace, Settings::profiler, true };
+				UpdatePlacement(device, ctx, Terrain::GetGrid());
+			}
 		}
 		const bool windTimed = Settings::profiler || Settings::selfTest || g_benchActive;
 		if (windTimed) {
@@ -4156,29 +4715,66 @@ namespace FogRenderer
 		bool fieldOk = false;
 		{
 			CpuScope cpuWind{ g_cpuWind, Settings::profiler, true };
-			fieldOk = WindField::Update(device, ctx, g_heightSrv);
+			if (isInterior) {
+				WindField::GridInput gi{};
+				gi.originX = indoorGrid.originX;
+				gi.originY = indoorGrid.originY;
+				gi.cell = indoorGrid.texel;
+				gi.size = indoorGrid.resolution + 1;
+				gi.extent = indoorGrid.worldSize;
+				gi.shiftDx = indoorGrid.shiftDx;
+				gi.shiftDy = indoorGrid.shiftDy;
+				gi.rebuilt = indoorGrid.rebuilt;
+				gi.indoor = true;
+				gi.indoorUploaded = indoorGrid.uploaded;
+				gi.heights = IndoorField::FloorZSrv();
+				gi.floorMeta = IndoorField::FloorMetaSrv();
+				gi.sideBits = IndoorField::SideBitsSrv();
+				fieldOk = WindField::UpdateWithGrid(device, ctx, gi);
+				if (fieldOk) IndoorField::AcknowledgeState();   // keep pending upload/shift flags if Wind was off or size mismatched
+			} else {
+				fieldOk = WindField::Update(device, ctx, g_heightSrv, g_heightTexRev);
+			}
 		}
 		cb.fluid[0] = WindField::OriginX();
 		cb.fluid[1] = WindField::OriginY();
 		cb.fluid[2] = std::max(WindField::Extent(), 1.0f);
 		cb.fluid[3] = fieldOk && WindField::Ready() ? 1.0f : 0.0f;
 		if (fieldOk && !WindField::SkippedThisFrame()) {   // [Wind] StepEvery 2: last frame's columns stand
-			{
+			if (isInterior) {
+				const auto& kindP = IndoorPresets::ForKind(indoorDraw.kind);
+				const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
+				const float indoorDensity = kindP.densityScale * styleP.floorDensityScale * Settings::interiorDensityScale;
+				const float indoorPoolBoost = kindP.poolScale * styleP.poolBoost;
+				const float upperH = styleP.hasUpperHaze ? styleP.upperHazeHeight : 0.0f;
+				const float upperD = styleP.hasUpperHaze ? styleP.upperHazeDensity * Settings::interiorDensityScale : 0.0f;
 				CpuScope cpuCols{ g_cpuCols, Settings::profiler, true };
-				WindField::BuildColumns(ctx, g_heightSrv, PlaceUsable() ? g_placeSrv : nullptr,
-					{ g_cond.global, g_cond.cold, g_cond.wind, 0.0f },
-					{ g_cond.evaporation, Settings::placement ? Settings::placeSteamHeight : 0.0f, Settings::placeSteamDensity,
-						Settings::placement ? PoolDensityNow() : 0.0f },
-					g_placeGrid, { Settings::wispAmount, GeoNearNow(), Settings::surfaceResponse, Settings::bankAmount }, CoarseUsable() ? g_coarseSrv : nullptr, g_coarseGrid,
-					{ Settings::coarseTolerance, 2.0f * Settings::placePoolMaxDepth, Settings::placement ? Settings::placeHollowGain : 0.0f,
-						Settings::placement ? Settings::placeSlopeAttenuation : 0.0f },
-					g_heightTexRev);
-			}
-			// FogSight (log-only probe): a CPU copy of this frame's columns for the detection threads
-			{
-				CpuScope cpuSight{ g_cpuSight, Settings::profiler, true };
-				FogSight::UpdateSnapshot(ctx, WindField::ColumnTexture(), WindField::UpperTexture(), WindField::OriginX(), WindField::OriginY(), WindField::Extent(),
-					Settings::opacity * g_weatherFactor, Settings::profileSteepness, space->GetFormID());
+				WindField::BuildColumns(ctx, nullptr, nullptr, { indoorDensity, 0.0f, 1.0f, 0.0f },
+					{ 0.0f, upperH, upperD, indoorPoolBoost }, { 0.0f, 0.0f, 0.0f, 0.0f },
+					{ Settings::wispAmount, 0.0f, 0.0f, 0.0f }, nullptr, { 0.0f, 0.0f, 0.0f, 0.0f },
+					{ 0.0f, 0.0f, 0.0f, 0.0f }, 0, true, indoorDraw.thickness);
+			} else {
+				{
+					const bool  waterOnly = WaterOnlyActive();
+					const bool  placeReady = PlaceUsable() && g_heightSrv != nullptr && (!waterOnly || g_placeBuiltWaterOnly);
+					const float radGlobal = (!waterOnly || placeReady) ? g_cond.global : 0.0f;
+					CpuScope cpuCols{ g_cpuCols, Settings::profiler, true };
+					WindField::BuildColumns(ctx, g_heightSrv, placeReady ? g_placeSrv : nullptr,
+						{ radGlobal, g_cond.cold, g_cond.wind, 0.0f },
+						{ g_cond.evaporation, Settings::placement ? Settings::placeSteamHeight : 0.0f, Settings::placeSteamDensity,
+							Settings::placement ? PoolDensityNow() : 0.0f },
+						g_placeGrid, { Settings::wispAmount, GeoNearNow(), Settings::surfaceResponse, Settings::bankAmount },
+						(!waterOnly && CoarseUsable()) ? g_coarseSrv : nullptr, g_coarseGrid,
+						{ Settings::coarseTolerance, 2.0f * Settings::placePoolMaxDepth, Settings::placement ? Settings::placeHollowGain : 0.0f,
+							Settings::placement ? Settings::placeSlopeAttenuation : 0.0f },
+						g_heightTexRev);
+				}
+				// FogSight (log-only probe): a CPU copy of this frame's columns for the detection threads (outdoors only)
+				{
+					CpuScope cpuSight{ g_cpuSight, Settings::profiler, true };
+					FogSight::UpdateSnapshot(ctx, WindField::ColumnTexture(), WindField::UpperTexture(), WindField::OriginX(), WindField::OriginY(), WindField::Extent(),
+						Settings::opacity * g_weatherFactor, Settings::profileSteepness, space->GetFormID());
+				}
 			}
 		}
 		if (windTimed) {
@@ -4208,6 +4804,8 @@ namespace FogRenderer
 				g_windBase = WindField::GetStats();
 				g_landCacheHitsBase = WindField::LandCacheHits();
 				g_landCacheMissesBase = WindField::LandCacheMisses();
+				g_wallCacheHitsBase = WindField::WallCacheHits();
+				g_wallCacheMissesBase = WindField::WallCacheMisses();
 			}
 			if (nowGpu - g_lastGpuLog >= std::chrono::seconds(10)) {
 				g_lastGpuLog = nowGpu;
@@ -4233,12 +4831,26 @@ namespace FogRenderer
 					const auto& now = WindField::GetStats();
 					const auto  lcH = WindField::LandCacheHits();
 					const auto  lcM = WindField::LandCacheMisses();
-					logger::info("[WIND] frames stepped {} (of them two steps {}), steps {}, frames skipped by StepEvery {} | landCache hit {} miss {} | SingleStepFps {:.0f}, LowSpec {}",
+					const auto  wcH = WindField::WallCacheHits();
+					const auto  wcM = WindField::WallCacheMisses();
+					logger::info("[WIND] frames stepped {} (of them two steps {}), steps {}, frames skipped by StepEvery {} | landCache hit {} miss {} | wallCache hit {} miss {} | SingleStepFps {:.0f}, LowSpec {}",
 						now.steps - g_windBase.steps, now.twoStepFrames - g_windBase.twoStepFrames, now.substeps - g_windBase.substeps,
-						now.skippedFrames - g_windBase.skippedFrames, lcH - g_landCacheHitsBase, lcM - g_landCacheMissesBase, Settings::windSingleStepFps, Settings::lowSpec);
+						now.skippedFrames - g_windBase.skippedFrames, lcH - g_landCacheHitsBase, lcM - g_landCacheMissesBase,
+						wcH - g_wallCacheHitsBase, wcM - g_wallCacheMissesBase, Settings::windSingleStepFps, Settings::lowSpec);
 					g_windBase = now;
 					g_landCacheHitsBase = lcH;
 					g_landCacheMissesBase = lcM;
+					g_wallCacheHitsBase = wcH;
+					g_wallCacheMissesBase = wcM;
+				}
+				if (isInterior) {
+					const auto lm = IndoorField::GetLightMaskStats();
+					logger::info("[INDOOR-LIGHTS] used {}/{} (active {}) | mask hits {} misses {} repacks {} entries {}",
+						g_lastIndoorUsedLights, g_lastIndoorPassedLights, g_lastIndoorActiveLights,
+						lm.hits - g_lightMaskBase.hits, lm.misses - g_lightMaskBase.misses, lm.repacks - g_lightMaskBase.repacks, lm.entries);
+					g_lightMaskBase = lm;
+				} else {
+					g_lightMaskBase = IndoorField::GetLightMaskStats();
 				}
 				g_cpuDraw.Reset();
 				g_cpuTerrain.Reset();
@@ -4255,6 +4867,9 @@ namespace FogRenderer
 			g_windBase = WindField::GetStats();   // the first [WIND] line after the profiler is turned on counts from here (Neon review 2026-11-27)
 			g_landCacheHitsBase = WindField::LandCacheHits();
 			g_landCacheMissesBase = WindField::LandCacheMisses();
+			g_wallCacheHitsBase = WindField::WallCacheHits();
+			g_wallCacheMissesBase = WindField::WallCacheMisses();
+			g_lightMaskBase = IndoorField::GetLightMaskStats();
 			g_lastGpuLog = {};                    // and its 10 s start when it is turned on
 		}
 		g_stats.viewportW = vp.Width;
@@ -4272,11 +4887,51 @@ namespace FogRenderer
 		}
 
 		// The screen raymarch is the only fog draw: when it cannot draw, no fog this frame (the reason is logged once).
-		UpdateSweep(player);
+		if (!isInterior) UpdateSweep(player);
 		bool drawn = false;
 		{
 			CpuScope cpuRay{ g_cpuRay, Settings::profiler, true };
-			drawn = DrawRaymarchGuarded(device, ctx, main, depth, cb, vp);
+			// Skyrim VR draws both eyes side by side into one double-wide target in one world pass: the fog is marched once
+			// per eye, in that eye's half of the scene area with that eye's camera (as CausticLight's VR pass does). The
+			// wind field and the fog columns built above are shared by both eyes.
+			if (REL::Module::IsVR()) {
+				// Both eyes get the same whole-pixel width, so they share one low-res target. With an odd scene width the
+				// last column stays without fog (the far edge of the right eye) rather than making the eyes differ.
+				D3D11_VIEWPORT eyeVp = vp;
+				eyeVp.Width = std::floor(vp.Width * 0.5f);
+				// One GPU timer sample for the frame's fog (both eyes), as the self-test's budget and the profiler expect.
+				bool timerOpen = false;
+				const auto  a0 = ShadowData(shadowState).posAdjust.getEye(0);
+				const auto  a1 = ShadowData(shadowState).posAdjust.getEye(1);
+				const float vrLightRef[3]{ 0.5f * (a0.x + a1.x), 0.5f * (a0.y + a1.y), 0.5f * (a0.z + a1.z) };
+				{
+					static bool s_logged = false;
+					if (!s_logged) {
+						s_logged = true;
+						D3D11_VIEWPORT bound{};
+						UINT           boundCount = 1;
+						ctx->RSGetViewports(&boundCount, &bound);
+						logger::info("VR: scene area {:.0f}x{:.0f} of a {}x{} target, each eye {:.0f} wide; viewport bound at the hook ({:.0f}, {:.0f}) {:.0f}x{:.0f}; "
+									 "scene target index {}; eyes {:.2f} units apart",
+							vp.Width, vp.Height, mainDesc.Width, mainDesc.Height, eyeVp.Width, boundCount ? bound.TopLeftX : 0.0f, boundCount ? bound.TopLeftY : 0.0f,
+							boundCount ? bound.Width : 0.0f, boundCount ? bound.Height : 0.0f, rawRtIndex, a0.GetDistance(a1));
+					}
+				}
+				const bool leftDrawn = DrawRaymarchGuarded(device, ctx, main, depth, cb, eyeVp, indoorDraw, 0, &timerOpen, vrLightRef);
+				FrameParams right = cb;
+				EyeCamera(right, ShadowData(shadowState).cameraData.getEye(1), a1);
+				eyeVp.TopLeftX = vp.TopLeftX + eyeVp.Width;
+				const bool rightDrawn = DrawRaymarchGuarded(device, ctx, main, depth, right, eyeVp, indoorDraw, 1, &timerOpen, vrLightRef);
+				if (timerOpen) {
+					g_timer.End(ctx);
+					g_benchTimer.End(ctx);
+				}
+				// Either eye counts as this frame's draw: if one eye failed and the frame stayed "not drawn", the next hook
+				// call of the same frame would lay the other eye's fog on a second time.
+				drawn = leftDrawn || rightDrawn;
+			} else {
+				drawn = DrawRaymarchGuarded(device, ctx, main, depth, cb, vp, indoorDraw);
+			}
 		}
 
 		if (Settings::selfTest) {
@@ -4306,9 +4961,10 @@ namespace FogRenderer
 		if (drawn && (g_stats.draws == 0 || g_logCamera)) {
 			g_logCamera = false;
 			const float* vpm = cb.viewProj;
-			const float half = grid.cell * static_cast<float>((grid.size - 1) / 2);
-			logger::info("camera: posAdjust ({:.1f}, {:.1f}, {:.1f}) player ({:.1f}, {:.1f}, {:.1f}) height grid centre ({:.1f}, {:.1f})",
-				adjust.x, adjust.y, adjust.z, player->GetPosition().x, player->GetPosition().y, player->GetPosition().z, grid.originX + half, grid.originY + half);
+			const float cx = cb.fluid[0] + 0.5f * cb.fluid[2];
+			const float cy = cb.fluid[1] + 0.5f * cb.fluid[2];
+			logger::info("camera: posAdjust ({:.1f}, {:.1f}, {:.1f}) player ({:.1f}, {:.1f}, {:.1f}) field centre ({:.1f}, {:.1f}) indoor={}",
+				adjust.x, adjust.y, adjust.z, player->GetPosition().x, player->GetPosition().y, player->GetPosition().z, cx, cy, isInterior);
 			logger::info("camera: proj _33={} _43={} depth {} with distance, viewProj row0 {:.4f} {:.4f} {:.4f} {:.4f} row3 {:.4f} {:.4f} {:.4f} {:.4f}",
 				p33, p43, p43 < 0.0f ? "grows" : "shrinks (reversed)", vpm[0], vpm[1], vpm[2], vpm[3], vpm[12], vpm[13], vpm[14], vpm[15]);
 		}
@@ -4342,13 +4998,17 @@ namespace FogRenderer
 	{
 		FogSight::Clear();   // a load or a reset: no old fog on the detection lines
 		Terrain::Reset();
+		IndoorField::Invalidate();
+		g_indoorFadeStart = {};
+		g_indoorLightLoggedCell = 0;
 		g_noDrawLogged.fill(false);   // each reason is logged again once per loaded game (written by the render thread too: a lost flag only repeats a line)
 		g_heightFogBaseSet = false;   // a load can move the player anywhere
 		g_condWind = -1.0f;           // the conditions' wind starts from the loaded game's wind
 		g_regionKnown = false;        // look the worldspace rule up again (and log it once per loaded game)
 		g_geoKnown = false;           // and the weather region's value, without easing from the old place
 		g_geoHeld = nullptr;          // a load can move the player anywhere
-		g_histValid = false;          // no temporal history from the old game (a load can keep the frame count and place)
+		g_histValid[0] = g_histValid[1] = false;          // no temporal history from the old game (a load can keep the frame count and place)
+		g_lightsCache.valid = false;
 		WeatherFog::OnGameLoad();
 		g_sweepGen.fetch_add(1);   // queued pitch tasks of the old game do nothing
 		g_sweepLoaded.store(true);

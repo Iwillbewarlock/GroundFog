@@ -14,6 +14,11 @@ namespace Terrain
 		Grid               g_grid{};
 		std::vector<float> g_heights;
 		std::vector<std::uint8_t> g_kinds;   // PlacementRules::Kind per cell
+		std::vector<LandTextureRules::SurfaceCell> g_surfaces;
+		std::vector<TexEntry>                      g_texTable;
+		std::unordered_map<RE::FormID, std::uint16_t> g_texByForm;
+		std::size_t        g_surfaceRetryCursor{ 0 };
+		bool               g_lastTextureBlend{ false };
 		bool               g_kindsDirty{ true };
 		std::uint32_t      g_generation{ 0 };   // bumped when the grid is rebuilt from scratch or reset
 		Stats              g_stats{};
@@ -47,8 +52,161 @@ namespace Terrain
 		int                g_pendingShiftX{ 0 };
 		int                g_pendingShiftY{ 0 };
 		bool               g_pendingReset{ true };
+		std::chrono::steady_clock::time_point g_surfaceReopenAt{};
+		int                g_surfaceReopenBackoffSec{ 5 };
+		bool               g_surfaceHasExhausted{ false };
 
-		float QueryHeight(RE::TES* a_tes, float a_x, float a_y, bool& a_ok, PlacementRules::Kind* a_kind = nullptr);
+		void ResetSurfaceBackoff()
+		{
+			g_surfaceHasExhausted = false;
+			g_surfaceReopenBackoffSec = 5;
+			g_surfaceReopenAt = {};
+		}
+
+		float QueryHeight(RE::TES* a_tes, float a_x, float a_y, bool& a_ok, PlacementRules::Kind* a_kind = nullptr,
+			LandTextureRules::SurfaceCell* a_surface = nullptr);
+
+		bool IsLandKind(std::uint8_t a_k)
+		{
+			const auto k = static_cast<PlacementRules::Kind>(a_k);
+			return k == PlacementRules::Kind::kLand || k == PlacementRules::Kind::kMarshLand;
+		}
+
+		void EnsureTexTable()
+		{
+			if (g_texTable.empty()) {
+				g_texTable.push_back(TexEntry{ "", "", "", LandTextureRules::SurfaceFamily::kDefault });
+			}
+		}
+
+		// Intern a TESLandTexture on the render thread (O(1) after first sight). Returns 0 for default/unclassified.
+		std::uint16_t InternLandTexture(const RE::TESLandTexture* a_tex)
+		{
+			EnsureTexTable();
+			const RE::TESLandTexture* tex = a_tex;
+			if (!tex || tex->formID == 0) {
+				tex = RE::TESLandTexture::GetDefaultLandTexture();
+				if (!tex || tex->formID == 0) {
+					return 0;
+				}
+			}
+			const RE::FormID fid = tex->formID;
+			if (const auto it = g_texByForm.find(fid); it != g_texByForm.end()) {
+				return it->second;
+			}
+			if (g_texTable.size() >= LandTextureRules::kInvalidSlot) {
+				return 0;
+			}
+			TexEntry entry;
+			entry.editorId = EditorIDOf(tex);
+			if (tex->textureSet) {
+				const auto& diff = tex->textureSet->textures[RE::BSTextureSet::Texture::kDiffuse].textureName;
+				if (diff.data()) entry.diffusePath = diff.c_str();
+			}
+			if (tex->materialType && tex->materialType->materialName.data()) {
+				entry.materialName = tex->materialType->materialName.c_str();
+			}
+			entry.family = LandTextureRules::Classify(entry.editorId, entry.diffusePath, entry.materialName);
+			if (entry.family == LandTextureRules::SurfaceFamily::kDefault && (!entry.editorId.empty() || !entry.diffusePath.empty())) {
+				logger::info("[Terrain] unclassified LTEX {:08X} edid='{}' diffuse='{}' mat='{}'", fid, entry.editorId, entry.diffusePath, entry.materialName);
+			}
+			const auto idx = static_cast<std::uint16_t>(g_texTable.size());
+			g_texTable.push_back(std::move(entry));
+			g_texByForm.emplace(fid, idx);
+			return idx;
+		}
+
+		// Reads LoadedLandData::percents[4][289][6] and quadrant texture slots once inside this render-thread call;
+		// never retains engine pointers across frames. Returns false when land or textures are still pending.
+		// Note: queuedTextures is NOT tested for null — Skyrim SE/AE keeps NiPointer<QueuedFile> non-null on loaded
+		// lands (confirmed in-game 2026-12-01; CS LandscapeSeamsFix, NGIO, SkyCraft all check only land->loadedData).
+		bool SampleCellSurface(RE::TESObjectCELL* a_cell, float a_x, float a_y, LandTextureRules::SurfaceCell& a_out)
+		{
+			a_out = {};
+			if (!a_cell) {
+				++g_stats.surfFailNoCell;
+				return false;
+			}
+			auto* land = a_cell->GetLand();
+			if (!land) land = a_cell->GetRuntimeData().cellLand;
+			if (!land) {
+				++g_stats.surfFailNoLand;
+				return false;
+			}
+			const auto* loaded = land->loadedData;
+			if (!loaded) {
+				++g_stats.surfFailNoLoaded;
+				return false;
+			}
+			const auto* coords = a_cell->GetCoordinates();
+			if (!coords) {
+				++g_stats.surfFailOob;
+				return false;
+			}
+			const float lx = a_x - static_cast<float>(coords->cellX) * LandTextureRules::kCellUnits;
+			const float ly = a_y - static_cast<float>(coords->cellY) * LandTextureRules::kCellUnits;
+			if (!std::isfinite(lx) || !std::isfinite(ly) || lx < -1.0f || lx > LandTextureRules::kCellUnits + 1.0f || ly < -1.0f ||
+				ly > LandTextureRules::kCellUnits + 1.0f) {
+				++g_stats.surfFailOob;
+				return false;
+			}
+			// Weak pending guard (Claude review 2026-12-01): if all 4 quadrants have neither a base nor any overlay pointer
+			// yet, treat as still loading rather than freezing the cell to kDefault.
+			bool anyTexPtr = false;
+			for (int q = 0; q < 4 && !anyTexPtr; ++q) {
+				if (loaded->defQuadTextures[q] != nullptr) {
+					anyTexPtr = true;
+					break;
+				}
+				for (int l = 0; l < LandTextureRules::kRenderedOverlays; ++l) {
+					if (loaded->quadTextures[q][l] != nullptr) {
+						anyTexPtr = true;
+						break;
+					}
+				}
+			}
+			if (!anyTexPtr) {
+				++g_stats.surfFailEmptyTex;
+				return false;
+			}
+			const float clx = std::clamp(lx, 0.0f, LandTextureRules::kCellUnits);
+			const float cly = std::clamp(ly, 0.0f, LandTextureRules::kCellUnits);
+
+			LandTextureRules::QuadSlots slots{};
+			for (int q = 0; q < 4; ++q) {
+				slots.base[q] = InternLandTexture(loaded->defQuadTextures[q]);
+				for (int l = 0; l < LandTextureRules::kRenderedOverlays; ++l) {
+					const auto* t = loaded->quadTextures[q][l];
+					slots.overlay[q][l] = (t == nullptr) ? LandTextureRules::kInvalidSlot : InternLandTexture(t);
+				}
+			}
+			slots.percents = &loaded->percents[0][0][0];
+			a_out = LandTextureRules::SampleQuadBlend(slots, clx, cly, true);
+			if (a_out.valid == 0) {
+				++g_stats.surfFailInvalid;
+				return false;
+			}
+			return true;
+		}
+
+		void ShiftSurfaces(int a_size, int a_dx, int a_dy)
+		{
+			const std::size_t n = static_cast<std::size_t>(a_size) * static_cast<std::size_t>(a_size);
+			if (a_size <= 0 || g_surfaces.size() != n) return;
+			std::vector<LandTextureRules::SurfaceCell> next(n);
+			for (int y = 0; y < a_size; ++y) {
+				const int oy = y + a_dy;
+				if (oy < 0 || oy >= a_size) continue;
+				for (int x = 0; x < a_size; ++x) {
+					const int ox = x + a_dx;
+					if (ox < 0 || ox >= a_size) continue;
+					auto cell = g_surfaces[static_cast<std::size_t>(oy) * a_size + ox];
+					if (cell.valid == 0) cell.retryCount = 0;   // allow late-loaded cells to retry after recenter (Codex 2026-12-01)
+					next[static_cast<std::size_t>(y) * a_size + x] = cell;
+				}
+			}
+			g_surfaces.swap(next);
+		}
 
 		// Self-test: after a recenter, ask a few cached cells again; a moved cache must agree with the game.
 		void VerifyAfterShift(RE::TES* a_tes)
@@ -75,10 +233,13 @@ namespace Terrain
 		// First fill and refills after a recenter may ask this many cells in one frame.
 		constexpr int kFillBudgetPerFrame = 1024;
 
-		float QueryHeight(RE::TES* a_tes, float a_x, float a_y, bool& a_ok, PlacementRules::Kind* a_kind)
+		float QueryHeight(RE::TES* a_tes, float a_x, float a_y, bool& a_ok, PlacementRules::Kind* a_kind, LandTextureRules::SurfaceCell* a_surface)
 		{
 			if (a_kind) {
 				*a_kind = PlacementRules::Kind::kLand;
+			}
+			if (a_surface) {
+				*a_surface = {};
 			}
 			// DTD asks with the player's height as z (SnowCoverage.cpp:353-357); a fixed z = 0 may miss land far
 			// above or below it (suspected cause of the all-unknown grid seen 2026-11-07, not proven).
@@ -120,9 +281,19 @@ namespace Terrain
 					}
 					*a_kind = PlacementRules::WaterKind(EditorIDOf(type), water, sea);
 				}
-			} else if (a_kind) {
-				if (const auto* tex = a_tes->GetLandTexture(probe); tex && PlacementRules::IsMarshLand(EditorIDOf(tex))) {
-					*a_kind = PlacementRules::Kind::kMarshLand;
+			} else if (a_kind || a_surface) {
+				// Always keep legacy GetLandTexture marsh classification in g_kinds so toggling TextureBlend 1 -> 0
+				// restores the legacy quadrant-marsh path immediately with zero re-queries (GPT review 2026-12-01).
+				// When TextureBlend is active, FogRenderer's worker derives per-cell marsh share from SurfaceCells.
+				if (a_kind) {
+					if (const auto* tex = a_tes->GetLandTexture(probe); tex && PlacementRules::IsMarshLand(EditorIDOf(tex))) {
+						*a_kind = PlacementRules::Kind::kMarshLand;
+					}
+				}
+				if (a_surface && Settings::placeTextureBlend) {
+					if (SampleCellSurface(cell, a_x, a_y, *a_surface)) {
+						++g_stats.surfaceSampled;
+					}
 				}
 			}
 			return ground;
@@ -151,12 +322,16 @@ namespace Terrain
 				const int y = static_cast<int>(index / static_cast<std::size_t>(g_grid.size));
 				bool      ok = false;
 				PlacementRules::Kind kind = PlacementRules::Kind::kLand;
-				const float h = QueryHeight(a_tes, g_grid.originX + x * g_grid.cell, g_grid.originY + y * g_grid.cell, ok, &kind);
+				LandTextureRules::SurfaceCell surf{};
+				const float h = QueryHeight(a_tes, g_grid.originX + x * g_grid.cell, g_grid.originY + y * g_grid.cell, ok, &kind, &surf);
 				++asked;
 				++g_stats.queries;
 				if (ok) {
 					g_heights[index] = h;
 					g_kinds[index] = static_cast<std::uint8_t>(kind);
+					if (index < g_surfaces.size()) {
+						g_surfaces[index] = surf;
+					}
 					g_dirty = true;
 					g_rangeDirty = true;
 					g_kindsDirty = true;
@@ -168,6 +343,71 @@ namespace Terrain
 			return asked;
 		}
 
+		constexpr std::uint8_t kMaxSurfaceRetries = 4;
+
+		std::uint64_t CountPendingSurfaces()
+		{
+			std::uint64_t n = 0;
+			const auto    count = std::min(g_heights.size(), g_surfaces.size());
+			for (std::size_t i = 0; i < count; ++i) {
+				if (IsKnown(g_heights[i]) && IsLandKind(g_kinds[i]) && g_surfaces[i].valid == 0 && g_surfaces[i].retryCount < kMaxSurfaceRetries) {
+					++n;
+				}
+			}
+			return n;
+		}
+
+		// Slow retry queue for known land cells whose LoadedLandData / queuedTextures were not ready on first query
+		// (Claude A1 + GPT #1 review 2026-12-01). Each cell retries at most kMaxSurfaceRetries times until recenter/reset
+		// so unloaded border cells do not spin forever (Claude code review #2).
+		void FillPendingSurfaces(RE::TES* a_tes)
+		{
+			if (!Settings::placeTextureBlend || Settings::heightRetriesPerFrame <= 0) {
+				return;
+			}
+			const auto count = g_surfaces.size();
+			if (count == 0 || g_fillOrder.size() != count || g_heights.size() != count || g_kinds.size() != count) {
+				return;
+			}
+			const int budget = Settings::heightRetriesPerFrame;
+			int       asked = 0;
+			int       changed = 0;
+			g_surfaceRetryCursor %= count;
+			for (std::size_t visited = 0; visited < count && asked < budget; ++visited) {
+				const std::size_t index = g_fillOrder[g_surfaceRetryCursor];
+				g_surfaceRetryCursor = (g_surfaceRetryCursor + 1) % count;
+				if (!IsKnown(g_heights[index]) || !IsLandKind(g_kinds[index]) || g_surfaces[index].valid != 0 ||
+					g_surfaces[index].retryCount >= kMaxSurfaceRetries) {
+					continue;
+				}
+				const int   x = static_cast<int>(index % static_cast<std::size_t>(g_grid.size));
+				const int   y = static_cast<int>(index / static_cast<std::size_t>(g_grid.size));
+				const float wx = g_grid.originX + x * g_grid.cell;
+				const float wy = g_grid.originY + y * g_grid.cell;
+				auto*       cell = a_tes->GetCell(RE::NiPoint3{ wx, wy, g_heights[index] });
+				++asked;
+				++g_stats.surfaceRetries;
+				LandTextureRules::SurfaceCell surf{};
+				if (SampleCellSurface(cell, wx, wy, surf)) {
+					g_surfaces[index] = surf;
+					++g_stats.surfaceSampled;
+					++changed;
+					g_kindsDirty = true;
+				} else {
+					++g_surfaces[index].retryCount;
+					if (g_surfaces[index].retryCount >= kMaxSurfaceRetries) {
+						g_surfaceHasExhausted = true;
+						++changed;
+					}
+				}
+			}
+			if (changed > 0) {
+				g_stats.surfacePending = CountPendingSurfaces();
+			} else if (asked == 0) {
+				g_stats.surfacePending = 0;
+			}
+		}
+
 		void FillPending(RE::TES* a_tes)
 		{
 			const auto start = std::chrono::steady_clock::now();
@@ -177,6 +417,7 @@ namespace Terrain
 				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 				g_stats.fillMsTotal += ms;
 				g_stats.fillMsMax = std::max(g_stats.fillMsMax, ms);
+				g_stats.surfacePending = Settings::placeTextureBlend ? CountPendingSurfaces() : 0;
 			}
 			g_stats.unknownCells = static_cast<std::uint32_t>(
 				std::count_if(g_heights.begin(), g_heights.end(), [](float a_h) { return !IsKnown(a_h); }));
@@ -207,6 +448,7 @@ namespace Terrain
 			g_grid = { wantX, wantY, cell, size };
 			g_heights.assign(static_cast<std::size_t>(size) * size, kUnknown);
 			g_kinds.assign(static_cast<std::size_t>(size) * size, 0);
+			g_surfaces.assign(static_cast<std::size_t>(size) * size, LandTextureRules::SurfaceCell{});
 			if (g_fillOrder.size() != g_heights.size()) {
 				g_fillOrder = GridMath::CentreFirstOrder(size);   // here, not in FillPending: its time is the self-test's "height fill time"
 			}
@@ -215,6 +457,10 @@ namespace Terrain
 			g_pendingReset = true;
 			g_cursor = 0;
 			g_retryCursor = 0;
+			g_surfaceRetryCursor = 0;
+			g_stats.surfacePending = 0;
+			ResetSurfaceBackoff();
+			g_lastTextureBlend = Settings::placeTextureBlend;
 			g_valid = true;
 			g_dirty = true;
 			g_rangeDirty = true;
@@ -232,6 +478,7 @@ namespace Terrain
 					std::vector<float> kinds(g_kinds.begin(), g_kinds.end());
 					GridMath::Shift(kinds, size, dx, dy, 0.0f);
 					for (std::size_t i = 0; i < kinds.size(); ++i) g_kinds[i] = static_cast<std::uint8_t>(kinds[i]);
+					ShiftSurfaces(size, dx, dy);
 					g_kindsDirty = true;
 				}
 				g_grid.originX += dx * cell;
@@ -242,6 +489,9 @@ namespace Terrain
 				g_stats.lastShiftY = static_cast<std::uint32_t>(std::abs(dy));
 				++g_stats.recenters;
 				g_cursor = 0;   // the new edge's cells nearest the centre first
+				g_surfaceRetryCursor = 0;
+				g_stats.surfacePending = Settings::placeTextureBlend ? CountPendingSurfaces() : 0;
+				ResetSurfaceBackoff();
 				g_dirty = true;
 				g_rangeDirty = true;
 				if (Settings::selfTest) {
@@ -250,8 +500,48 @@ namespace Terrain
 			}
 		}
 
+		if (Settings::placeTextureBlend && !g_lastTextureBlend) {
+			for (auto& s : g_surfaces) {
+				if (s.valid == 0) s.retryCount = 0;
+			}
+			g_surfaceRetryCursor = 0;
+			g_stats.surfacePending = CountPendingSurfaces();
+			ResetSurfaceBackoff();
+			g_kindsDirty = true;
+		}
+		g_lastTextureBlend = Settings::placeTextureBlend;
+
 		if (std::any_of(g_heights.begin(), g_heights.end(), [](float a_h) { return !IsKnown(a_h); })) {
 			FillPending(tes);
+		}
+		if (Settings::placeTextureBlend) {
+			// Backoff reopen (5s -> 15s -> 45s; reset on recenter/reset/toggle) only when at least one cell has
+			// exhausted retries, avoiding periodic 37k scans when all cells are valid (Codex + Claude 2026-12-01).
+			if (g_stats.surfacePending == 0 && g_surfaceHasExhausted && !g_surfaces.empty()) {
+				const auto now = std::chrono::steady_clock::now();
+				if (g_surfaceReopenAt.time_since_epoch().count() == 0) {
+					g_surfaceReopenAt = now;
+				} else if (now - g_surfaceReopenAt >= std::chrono::seconds(g_surfaceReopenBackoffSec)) {
+					g_surfaceReopenAt = {};
+					std::uint64_t reopened = 0;
+					const auto    count = std::min(g_heights.size(), g_surfaces.size());
+					for (std::size_t i = 0; i < count; ++i) {
+						if (IsKnown(g_heights[i]) && IsLandKind(g_kinds[i]) && g_surfaces[i].valid == 0 &&
+							g_surfaces[i].retryCount >= kMaxSurfaceRetries) {
+							g_surfaces[i].retryCount = 0;
+							++reopened;
+						}
+					}
+					g_surfaceHasExhausted = false;
+					g_stats.surfacePending = reopened;
+					if (reopened > 0) {
+						g_surfaceReopenBackoffSec = std::min(g_surfaceReopenBackoffSec * 3, 45);
+					}
+				}
+			}
+			if (g_stats.surfacePending > 0) {
+				FillPendingSurfaces(tes);
+			}
 		}
 		return true;
 	}
@@ -269,12 +559,16 @@ namespace Terrain
 		g_valid = false;
 		g_heights.clear();
 		g_kinds.clear();
+		g_surfaces.clear();
 		g_dirty = true;
 		g_rangeDirty = true;
 		g_kindsDirty = true;
 		++g_generation;
 		g_cursor = 0;
 		g_retryCursor = 0;
+		g_surfaceRetryCursor = 0;
+		g_stats.surfacePending = 0;
+		ResetSurfaceBackoff();
 		g_worldspace = nullptr;
 	}
 
@@ -313,7 +607,13 @@ namespace Terrain
 		a_hi = g_heightHi;
 		return true;
 	}
-	std::span<const std::uint8_t> Kinds() { return g_kinds; }
+	std::span<const std::uint8_t>                  Kinds() { return g_kinds; }
+	std::span<const LandTextureRules::SurfaceCell> SurfaceCells() { return g_surfaces; }
+	std::span<const TexEntry>                      TexTable()
+	{
+		EnsureTexTable();
+		return g_texTable;
+	}
 	bool                   KindsDirty() { return g_kindsDirty; }
 	void                   ClearKindsDirty() { g_kindsDirty = false; }
 	std::uint32_t          Generation() { return g_generation; }

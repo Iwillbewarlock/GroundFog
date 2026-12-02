@@ -19,6 +19,7 @@ namespace WindShaders
 	inline constexpr int   kMaxDrags = 32;
 	inline constexpr int   kMaxBlasts = 12;
 	inline constexpr int   kMaxPushers = 16;   // projectile segments pushing the air (WindField FillStreaks)
+	inline constexpr int   kMaxEddies = 16;    // alternating walk eddies shed behind actors (zelda-fog-defold MIT)
 	inline constexpr int   kGroup = 8;
 	// Upper bound of the fog amount (numerical safety against pile-up at inflow rings). The renderer's largest
 	// optical thickness is derived from the same number (FogRenderer.cpp wMax). Must match kMaxFog in the shader.
@@ -66,11 +67,13 @@ namespace WindShaders
 		// 1 / radius^2, sideways shove (peak divergence, 1/s); [2] = x evaporation (1/s, a spell's heat or chill), y = exposure scale
 		// of the velocity coupling (the frame's capsule held over the whole frame, scaled to the time the projectile really spends
 		// at a spot), zw unused.
-		float pushHead[4];             // x = pushers in use, y = follow rate (1/s: how fast the air in a capsule takes its push velocity), zw unused
+		float pushHead[4];             // x = pushers in use, y = follow rate (1/s: how fast the air in a capsule takes its push velocity), z = indoorMode (1 = indoor 4-bit SideBits), w = eddies in use (0..kMaxEddies)
 		float pushers[kMaxPushers][3][4];
+		// Alternating walk eddies (2026-12-01, inspired by paweljarosz/zelda-fog-defold MIT): xy = world pos, z = 1 / radius^2, w = signed tangential target speed (units/s)
+		float eddies[kMaxEddies][4];
 	};
 	// The same rows in the same order as the shader's cbuffer SimCB below.
-	static_assert(sizeof(SimCB) == 16 * (7 + 2 * kMaxDrags + 1 + 2 * kMaxBlasts + 1 + 3 * kMaxPushers));
+	static_assert(sizeof(SimCB) == 16 * (7 + 2 * kMaxDrags + 1 + 2 * kMaxBlasts + 1 + 3 * kMaxPushers + kMaxEddies));
 
 	// Projectile grooves for CSColumn (b3; StreakTracker.h, DESIGN-projectile-trails.md design v2). Must match cbuffer
 	// StreakCB and MAX_STREAKS (= Streaks::kMaxRows).
@@ -86,6 +89,7 @@ namespace WindShaders
 #define MAX_DRAGS 32
 #define MAX_BLASTS 12
 #define MAX_PUSHERS 16
+#define MAX_EDDIES 16
 
 static const float kMaxFog = 2.0;   // WindShaders::kMaxFogCpp
 // Column height response (CSColumn): s = q^LookP.z held to kSurfaceMin..kSurfaceMax (WindShaders::kSurfaceMinCpp,
@@ -111,8 +115,9 @@ cbuffer SimCB : register(b0)
 	float4 DragParams;
 	float4 Blasts[MAX_BLASTS];
 	float4 BlastKicks[MAX_BLASTS];
-	float4 PushHead;                   // x = pushers in use, y = follow rate (1/s)
+	float4 PushHead;                   // x = pushers in use, y = follow rate (1/s), z = indoorMode, w = eddies in use
 	float4 Pushers[MAX_PUSHERS * 3];   // per pusher: [0] from xy, to xy; [1] push velocity xy, 1 / radius^2, shove (1/s); [2] x = evaporation (1/s)
+	float4 Eddies[MAX_EDDIES];         // alternating walk eddies: xy = world pos, z = 1 / radius^2, w = signed tangential target speed (units/s)
 };
 
 )" R"(
@@ -188,7 +193,8 @@ Texture2D<float>  InCurl     : register(t5);
 Texture2D<float>  InHeight   : register(t6);
 Texture2D<float4> InAny      : register(t7);   // shift source (any format)
 Texture2D<float2> InCoarse   : register(t9);   // coarse pools: ground z, pool depth (units) per coarse cell
-Texture2D<float4> InPlace    : register(t8);   // per height cell: x radiation multiplier, y hot-spring steam, z open-water steam (PlacementRules)
+Texture2D<float4> InPlace    : register(t8);   // per height cell: x radiation multiplier, y hot-spring steam, z open-water steam (PlacementRules); indoor: FloorMeta
+Texture2D<uint>   InSideBits : register(t10);  // indoor 4-bit face block (R8_UINT): 0=E, 1=N, 2=W, 3=S (1 = blocked)
 
 RWTexture2D<float2> OutVel   : register(u0);
 RWTexture2D<float2> OutFog   : register(u1);
@@ -206,6 +212,50 @@ float2 ToWorld(float2 texel) { return Grid.xy + (texel + 0.5) * Grid.z; }
 
 bool Inside(int2 p) { return all(p >= 0) && all(p < (int)Res()); }
 float WallAt(int2 p) { return Inside(p) ? InWall[p] : 0.0; }
+bool IndoorMode() { return PushHead.z > 0.5; }
+
+// Face-block query from texel p toward dir (0=E, 1=N, 2=W, 3=S).
+// Outdoor (!IndoorMode): identical to the legacy neighbour InWall[clamp(q)] > 0.5 test.
+// Indoor (IndoorMode): checks grid bounds, symmetric 4-bit InSideBits[p], and neighbour InWall[q].
+bool SideBlocked(int2 p, int dir)
+{
+	static const int2 kOff[4] = { int2(1, 0), int2(0, 1), int2(-1, 0), int2(0, -1) };
+	const int2 q = p + kOff[dir];
+	if (IndoorMode()) {
+		if (!Inside(q)) return true;
+		if (((InSideBits[p] >> (uint)dir) & 1u) != 0u) return true;
+		return InWall[q] > 0.5;
+	}
+	return InWall[clamp(q, 0, (int)Res() - 1)] > 0.5;
+}
+
+// Whether one step from texel a to adjacent (or diagonal) texel b crosses a blocked indoor face.
+bool IndoorStepBlocked(int2 a, int2 b)
+{
+	const int dx = b.x - a.x;
+	const int dy = b.y - a.y;
+	if (dx == 0 && dy == 0) return false;
+	if (abs(dx) > 1 || abs(dy) > 1) return true;
+	const int dirX = dx > 0 ? 0 : 2;
+	const int dirY = dy > 0 ? 1 : 3;
+	if (dy == 0) return SideBlocked(a, dirX);
+	if (dx == 0) return SideBlocked(a, dirY);
+	// Diagonal step: allow only if at least one orthogonal two-step L-path around the corner is open.
+	const bool pathXY = !SideBlocked(a, dirX) && !SideBlocked(int2(b.x, a.y), dirY);
+	const bool pathYX = !SideBlocked(a, dirY) && !SideBlocked(int2(a.x, b.y), dirX);
+	return !(pathXY || pathYX);
+}
+
+// Clamps velocity components pointing into blocked indoor faces to zero (no-penetration boundary).
+float2 ClampIndoorVel(int2 p, float2 v)
+{
+	if (!IndoorMode()) return v;
+	if (SideBlocked(p, 0)) v.x = min(v.x, 0.0);
+	if (SideBlocked(p, 2)) v.x = max(v.x, 0.0);
+	if (SideBlocked(p, 1)) v.y = min(v.y, 0.0);
+	if (SideBlocked(p, 3)) v.y = max(v.y, 0.0);
+	return v;
+}
 
 uint Hash(uint2 p)
 {
@@ -328,17 +378,33 @@ void CSWall(uint3 id : SV_DispatchThreadID)
 	OutScalar[id.xy] = wall > 0.5 ? 1.0 : 0.0;
 }
 
+// ---- indoor land cache + wall initialisation (DESIGN-indoor-1a-draw.md section 3.3):
+// Reads 1:1 IndoorFloorZ (InHeight, t6) and IndoorFloorMeta (InPlace, t8: R=valid, G=openness, B=poolFactor, A=mistSuppress),
+// writes _landCache (OutAny, u4) in the same layout contract as CSLandCache and clears stale outdoor walls into _wall (OutScalar, u2).
+[numthreads(8, 8, 1)]
+void CSIndoorLand(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= Res())) return;
+	const int2   p = int2(id.xy);
+	const float  fz = InHeight[p];
+	const float4 meta = InPlace[p];
+	const bool   valid = meta.x > 0.5 && fz > kKnownLimit;
+	OutAny[p] = float4(valid ? fz : -2.0e30, meta.z, meta.y, saturate(1.0 - meta.w));
+	OutScalar[p] = valid ? 0.0 : 1.0;
+}
+
 // ---- curl (scalar vorticity) of the velocity
 [numthreads(8, 8, 1)]
 void CSCurl(uint3 id : SV_DispatchThreadID)
 {
 	if (any(id.xy >= Res())) return;
 	const int2 p = int2(id.xy);
+	if (IndoorMode() && InWall[p] > 0.5) { OutScalar[p] = 0.0; return; }
 	const int  n = (int)Res() - 1;
-	const float l = InVel[int2(max(p.x - 1, 0), p.y)].y;
-	const float r = InVel[int2(min(p.x + 1, n), p.y)].y;
-	const float b = InVel[int2(p.x, max(p.y - 1, 0))].x;
-	const float t = InVel[int2(p.x, min(p.y + 1, n))].x;
+	const float l = IndoorMode() && SideBlocked(p, 2) ? 0.0 : InVel[int2(max(p.x - 1, 0), p.y)].y;
+	const float r = IndoorMode() && SideBlocked(p, 0) ? 0.0 : InVel[int2(min(p.x + 1, n), p.y)].y;
+	const float b = IndoorMode() && SideBlocked(p, 3) ? 0.0 : InVel[int2(p.x, max(p.y - 1, 0))].x;
+	const float t = IndoorMode() && SideBlocked(p, 1) ? 0.0 : InVel[int2(p.x, min(p.y + 1, n))].x;
 	OutScalar[p] = ((r - l) - (t - b)) / (2.0 * Grid.z);
 }
 
@@ -363,10 +429,11 @@ void CSForce(uint3 id : SV_DispatchThreadID)
 
 	// Vorticity confinement keeps small swirls alive after numerical smoothing.
 	const int n = (int)Res() - 1;
-	const float cl = abs(InCurl[int2(max(p.x - 1, 0), p.y)]);
-	const float cr = abs(InCurl[int2(min(p.x + 1, n), p.y)]);
-	const float cb = abs(InCurl[int2(p.x, max(p.y - 1, 0))]);
-	const float ct = abs(InCurl[int2(p.x, min(p.y + 1, n))]);
+	const float cp = abs(InCurl[p]);
+	const float cl = IndoorMode() && SideBlocked(p, 2) ? cp : abs(InCurl[int2(max(p.x - 1, 0), p.y)]);
+	const float cr = IndoorMode() && SideBlocked(p, 0) ? cp : abs(InCurl[int2(min(p.x + 1, n), p.y)]);
+	const float cb = IndoorMode() && SideBlocked(p, 3) ? cp : abs(InCurl[int2(p.x, max(p.y - 1, 0))]);
+	const float ct = IndoorMode() && SideBlocked(p, 1) ? cp : abs(InCurl[int2(p.x, min(p.y + 1, n))]);
 	float2 grad = float2(cr - cl, ct - cb);
 	grad /= length(grad) + 1e-5;
 	v += Wind.w * InCurl[p] * float2(grad.y, -grad.x) * Grid.z * dt;
@@ -395,11 +462,29 @@ void CSForce(uint3 id : SV_DispatchThreadID)
 		v += BlastKicks[k].xy * exp(-dot(d, d) * Blasts[k].z) * dt;
 	}
 
-	OutVel[p] = v;
+	// Alternating walk eddies (2026-12-01, inspired by paweljarosz/zelda-fog-defold MIT):
+	// Relax ONLY the tangential component toward a bounded target (Eddies[m].w * profile) so growing radius never
+	// amplifies peak speed and vorticity confinement cannot feed runaway velocity (Claude + Codex review 2026-12-01).
+	const int eddyN = min((int)PushHead.w, MAX_EDDIES);
+	for (int m = 0; m < eddyN; ++m) {
+		const float2 d = world - Eddies[m].xy;
+		const float  d2 = dot(d, d);
+		const float  q = d2 * Eddies[m].z;
+		if (q > 9.0 || d2 < 1.0) continue;   // outside 3 radii or at centre singularity: skip exp()
+		const float  profile = sqrt(q) * exp(-q);   // 0 at centre, peak ~0.429 at r/sqrt(2)
+		const float2 tdir = float2(-d.y, d.x) * rsqrt(d2);
+		const float  vt = dot(v, tdir);
+		// Scale coupling rate by |w|/130 (min spin) so fading or low-strength eddies vanish continuously without braking ambient wind (Codex + Claude 2026-12-01).
+		const float  env = saturate(abs(Eddies[m].w) / 130.0);
+		const float  follow = (1.0 - exp(-2.5 * exp(-q) * dt)) * env;
+		v += tdir * ((Eddies[m].w * profile - vt) * follow);
+	}
+
+	OutVel[p] = ClampIndoorVel(p, v);
 }
 
 // Semi-Lagrangian back-trace that stops at the first wall on the way (Codex finding 1):
-// walk the path in steps of half a cell and keep the last free point.
+// walk the path in steps of half a cell and keep the last free point. In indoor mode also stops at any blocked SideBits face.
 float2 TraceBack(float2 texel, float2 vel)
 {
 	float2 path = vel * Time.x / Grid.z;                // in texels
@@ -410,26 +495,38 @@ float2 TraceBack(float2 texel, float2 vel)
 	}
 	const int steps = clamp((int)ceil(len * 2.0), 1, 32);
 	float2 pos = texel;
+	int2   curCell = int2(round(texel));
 	for (int i = 1; i <= steps; ++i) {
 		const float2 next = texel - path * (i / (float)steps);
-		if (WallAt(int2(round(next))) > 0.5) break;
+		const int2   nxtCell = int2(round(next));
+		if (IndoorMode()) {
+			if (!Inside(nxtCell) || WallAt(nxtCell) > 0.5) break;
+			if (any(nxtCell != curCell)) {
+				if (IndoorStepBlocked(curCell, nxtCell)) break;
+				curCell = nxtCell;
+			}
+		} else {
+			if (WallAt(nxtCell) > 0.5) break;
+		}
 		pos = next;
 	}
 	return pos;
 }
 
 // Bilinear sample of the fog field that leaves wall texels out and renormalises (plan 16.6: no wall values in interpolation).
+// In indoor mode, also excludes bilinear corners separated from baseCell by blocked SideBits faces (zero thin-wall bleed).
 float2 SampleFogNoWall(float2 texel, float2 fallback)
 {
 	const float2 b = floor(texel);
 	const float2 f = texel - b;
+	const int2   baseCell = clamp(int2(round(texel)), 0, (int)Res() - 1);
 	float2 sum = 0.0;
 	float  wsum = 0.0;
 	[unroll] for (int k = 0; k < 4; ++k) {
 		const int2  c = int2(b) + int2(k & 1, k >> 1);
 		const int2  cc = clamp(c, 0, (int)Res() - 1);
 		const float w = ((k & 1) ? f.x : 1.0 - f.x) * ((k >> 1) ? f.y : 1.0 - f.y);
-		if (InWall[cc] < 0.5) {
+		if (InWall[cc] < 0.5 && (!IndoorMode() || !IndoorStepBlocked(baseCell, cc))) {
 			sum += InFog[cc] * w;
 			wsum += w;
 		}
@@ -441,12 +538,13 @@ float2 SampleVelNoWall(float2 texel, float2 fallback)
 {
 	const float2 b = floor(texel);
 	const float2 f = texel - b;
+	const int2   baseCell = clamp(int2(round(texel)), 0, (int)Res() - 1);
 	float2 sum = 0.0;
 	float  wsum = 0.0;
 	[unroll] for (int k = 0; k < 4; ++k) {
 		const int2  cc = clamp(int2(b) + int2(k & 1, k >> 1), 0, (int)Res() - 1);
 		const float w = ((k & 1) ? f.x : 1.0 - f.x) * ((k >> 1) ? f.y : 1.0 - f.y);
-		if (InWall[cc] < 0.5) {
+		if (InWall[cc] < 0.5 && (!IndoorMode() || !IndoorStepBlocked(baseCell, cc))) {
 			sum += InVel[cc] * w;
 			wsum += w;
 		}
@@ -464,7 +562,7 @@ void CSAdvectVel(uint3 id : SV_DispatchThreadID)
 	const float2 from = TraceBack(float2(p), InVel[p]);
 	const float2 v = SampleVelNoWall(from, InVel[p]);
 	// Dissipate only the departure from the base wind, so steady wind reaches its full speed (reviewer).
-	OutVel[p] = Wind.xy + (v - Wind.xy) / (1.0 + Gust.w * Time.x);
+	OutVel[p] = ClampIndoorVel(p, Wind.xy + (v - Wind.xy) / (1.0 + Gust.w * Time.x));
 }
 
 )" R"(
@@ -547,16 +645,16 @@ float WakeDose(float2 world, float2 a_vel)
 	return dose;
 }
 
-// Central-difference divergence of InVel at p; a wall neighbour contributes zero velocity.
+// Central-difference divergence of InVel at p; a wall or blocked indoor face contributes zero velocity.
 float DivergenceAt(int2 p)
 {
 	const int  n = (int)Res() - 1;
 	const int2 pl = int2(max(p.x - 1, 0), p.y), pr = int2(min(p.x + 1, n), p.y);
 	const int2 pb = int2(p.x, max(p.y - 1, 0)), pt = int2(p.x, min(p.y + 1, n));
-	const float l = InWall[pl] > 0.5 ? 0.0 : InVel[pl].x;
-	const float r = InWall[pr] > 0.5 ? 0.0 : InVel[pr].x;
-	const float b = InWall[pb] > 0.5 ? 0.0 : InVel[pb].y;
-	const float t = InWall[pt] > 0.5 ? 0.0 : InVel[pt].y;
+	const float l = SideBlocked(p, 2) ? 0.0 : InVel[pl].x;
+	const float r = SideBlocked(p, 0) ? 0.0 : InVel[pr].x;
+	const float b = SideBlocked(p, 3) ? 0.0 : InVel[pb].y;
+	const float t = SideBlocked(p, 1) ? 0.0 : InVel[pt].y;
 	return ((r - l) + (t - b)) / (2.0 * Grid.z);
 }
 
@@ -567,24 +665,26 @@ void CSDivergence(uint3 id : SV_DispatchThreadID)
 {
 	if (any(id.xy >= Res())) return;
 	const int2 p = int2(id.xy);
+	if (IndoorMode() && InWall[p] > 0.5) { OutDiv[p] = 0.0; return; }
 	const float src = InWall[p] > 0.5 ? 0.0 : Source(ToWorld(float2(p)));
 	OutDiv[p] = DivergenceAt(p) - src;
 }
 
-// ---- one Jacobi iteration; a wall neighbour takes the centre pressure (no flow through the wall)
+// ---- one Jacobi iteration; a wall or blocked indoor face takes the centre pressure (no flow through the wall)
 [numthreads(8, 8, 1)]
 void CSPressure(uint3 id : SV_DispatchThreadID)
 {
 	if (any(id.xy >= Res())) return;
 	const int2 p = int2(id.xy);
+	if (IndoorMode() && InWall[p] > 0.5) { OutScalar[p] = 0.0; return; }
 	const int  n = (int)Res() - 1;
 	const float pc = InPressure[p];
 	const int2 pl = int2(max(p.x - 1, 0), p.y), pr = int2(min(p.x + 1, n), p.y);
 	const int2 pb = int2(p.x, max(p.y - 1, 0)), pt = int2(p.x, min(p.y + 1, n));
-	const float l = InWall[pl] > 0.5 ? pc : InPressure[pl];
-	const float r = InWall[pr] > 0.5 ? pc : InPressure[pr];
-	const float b = InWall[pb] > 0.5 ? pc : InPressure[pb];
-	const float t = InWall[pt] > 0.5 ? pc : InPressure[pt];
+	const float l = SideBlocked(p, 2) ? pc : InPressure[pl];
+	const float r = SideBlocked(p, 0) ? pc : InPressure[pr];
+	const float b = SideBlocked(p, 3) ? pc : InPressure[pb];
+	const float t = SideBlocked(p, 1) ? pc : InPressure[pt];
 	OutScalar[p] = (l + r + b + t - InDiv[p] * Grid.z * Grid.z) * 0.25;
 }
 
@@ -599,13 +699,13 @@ void CSSubtract(uint3 id : SV_DispatchThreadID)
 	const float pc = InPressure[p];
 	const int2 pl = int2(max(p.x - 1, 0), p.y), pr = int2(min(p.x + 1, n), p.y);
 	const int2 pb = int2(p.x, max(p.y - 1, 0)), pt = int2(p.x, min(p.y + 1, n));
-	const float l = InWall[pl] > 0.5 ? pc : InPressure[pl];
-	const float r = InWall[pr] > 0.5 ? pc : InPressure[pr];
-	const float b = InWall[pb] > 0.5 ? pc : InPressure[pb];
-	const float t = InWall[pt] > 0.5 ? pc : InPressure[pt];
-	OutVel[p] = InVel[p] - float2(r - l, t - b) / (2.0 * Grid.z);
+	const float l = SideBlocked(p, 2) ? pc : InPressure[pl];
+	const float r = SideBlocked(p, 0) ? pc : InPressure[pr];
+	const float b = SideBlocked(p, 3) ? pc : InPressure[pb];
+	const float t = SideBlocked(p, 1) ? pc : InPressure[pt];
+	OutVel[p] = ClampIndoorVel(p, InVel[p] - float2(r - l, t - b) / (2.0 * Grid.z));
 }
-
+)" R"(
 // ---- carry the fog amount rho with the projected velocity u (InVel).
 // rho obeys the continuity equation D(rho)/Dt = -rho div(u). It is stored as delta = rho - rho_eq, where
 // rho_eq (EqFog) is a fixed pattern riding the base wind U: d(rho_eq)/dt + U . grad(rho_eq) = 0 (its slow change
@@ -688,7 +788,7 @@ void CSAdvectFog(uint3 id : SV_DispatchThreadID)
 	const float2 vel = InVel[p];
 	const float2 from = TraceBack(float2(p), vel);
 #if FOG_SAMPLING == 1
-	float delta = SampleDeltaCubic(from, InFog[p].y, vel);
+	float delta = IndoorMode() ? SampleFogNoWall(from, InFog[p]).y : SampleDeltaCubic(from, InFog[p].y, vel);
 #else
 	float delta = SampleFogNoWall(from, InFog[p]).y;
 #endif
@@ -820,6 +920,36 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 	const float4 lc = InAny[p];
 	const float  known = lc.x > kKnownLimit ? 1.0 : 0.0;
 	const float  ground = known > 0.5 ? lc.x : 0.0;
+	// Indoor branch (DESIGN-indoor-1a-draw.md section 3.3): point-loaded CSIndoorLand cache (floorZ, poolFactor, openness,
+	// 1 - mistSuppress), no outdoor bilinear placement / coarse pools / streaks; invalid or walled texels write zero.
+	if (IndoorMode()) {
+		const float k = known * (InWall[p] > 0.5 ? 0.0 : 1.0);
+		if (k < 0.5) {
+			OutAny[p] = float4(0.0, 0.0, 0.0, 0.0);
+			OutUpper[p] = float2(0.0, 0.0);
+			OutRelief[p] = 0.0;
+			return;
+		}
+		const float  rho = InFog[p].x;
+		const float  shape = LayerShape(world - Iter.zw, Iter.y);
+		const float  r = length(ToUv(float2(p)) - 0.5) * 2.0;
+		const float  edge = 1.0 - smoothstep(0.80, 0.95, r);
+		const float  H = max(Iter.x * lerp(0.85, 1.15, shape), 1.001);
+		const float  poolFactor = lc.y;
+		const float  openness = lc.z;
+		const float  mistKeep = lc.w;
+		const float  W = (H / 70.0) * rho * edge * PlaceP.x * (1.0 + poolFactor * SteamP.w) * mistKeep;
+		float        upperH = 0.0;
+		float        upperW = 0.0;
+		if (SteamP.y > 0.0 && SteamP.z > 0.0) {
+			upperH = SteamP.y;
+			upperW = (upperH / 70.0) * SteamP.z * edge * openness * mistKeep;
+		}
+		OutAny[p] = float4(H, W, ground, 1.0);
+		OutUpper[p] = float2(upperH, upperW);
+		OutRelief[p] = openness;
+		return;
+	}
 	// Fog amount from the wind field (CSAdvectFog): 1 = the undisturbed layer, banks and gaps included.
 	const float2 fogS = InFog[p];   // x = rho, y = rho - rho_eq
 	const float  rho = fogS.x;
@@ -897,6 +1027,7 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 	// an even ground opacity; hollowDense and slopeRad hug narrow hollows and fade out slopes and cliffs (1.0 when off).
 	const float  W = (baseH / 70.0) * lerp(1.0, bank, FluffP.x) * rho * edge * (radiation * hollowDense * slopeRad + (SteamP.y > 0.0 ? 0.0 : steam));
 	// The tall layer is its own column (OutUpper), marched next to the low one: one H per column either stretched
+)" R"(
 	// the low layer or, scaled back to its ground density, invented optical depth (GPT design review 2026-11-08).
 	// Its parts add their W and take the taller H. Pooled fog: PlacementRules bakes the depth to a level lid into
 	// p.w (closing of the terrain, lowered toward the basin floor as the fog weakens).
@@ -1014,6 +1145,25 @@ void CSColumn(uint3 id : SV_DispatchThreadID)
 	// For the composite's relief shading (RaymarchShaders CompositeOut, ReliefGain): x known and 0 at walls like the
 	// rest, so filtering next to them fades it. 0 everywhere while the response is off.
 	OutRelief[p] = (s - 1.0) * k;
+}
+
+// Precomputed 2D velocity gradient for FlowNoise shear guard (replaces 4 VelCols reads/step in RaymarchShaders::FlowGradient).
+// Runs once per frame after the final velocity projection (outdoors and indoors alike) writing scalar gradient to R16_FLOAT.
+[numthreads(8, 8, 1)]
+void CSFlowGrad(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= Res())) return;
+	const int2   p = int2(id.xy);
+	const int    n = (int)Res() - 1;
+	const float2 vc = InVel[p];
+	const float2 xp = InVel[int2(min(p.x + 1, n), p.y)];
+	const float2 xm = InVel[int2(max(p.x - 1, 0), p.y)];
+	const float2 yp = InVel[int2(p.x, min(p.y + 1, n))];
+	const float2 ym = InVel[int2(p.x, max(p.y - 1, 0))];
+	const float  d = max(Grid.z, 1.0);
+	const float  gx = length(xp - xm) / (2.0 * d) + length(xp + xm - 2.0 * vc) / d;
+	const float  gy = length(yp - ym) / (2.0 * d) + length(yp + ym - 2.0 * vc) / d;
+	OutScalar[p] = 0.5 * (gx + gy);
 }
 )";
 }

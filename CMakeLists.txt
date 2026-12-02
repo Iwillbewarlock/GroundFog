@@ -2,9 +2,19 @@ cmake_minimum_required(VERSION 3.21)
 
 project(GroundFog VERSION 0.4.2 LANGUAGES CXX)
 
-set(ENABLE_SKYRIM_SE ON  CACHE BOOL "" FORCE)
-set(ENABLE_SKYRIM_AE ON  CACHE BOOL "" FORCE)
-set(ENABLE_SKYRIM_VR OFF CACHE BOOL "" FORCE)
+# Two builds from one source: SE + AE (preset release) and Skyrim VR alone (preset release-vr, GF_VR), so the SE/AE
+# DLL stays what it was. VR needs extern/CommonLibSSE-NG/extern/openvr
+# (git clone --depth 1 https://github.com/ValveSoftware/openvr.git). Same scheme as CausticLight.
+option(GF_VR "Build the Skyrim VR plugin instead of the SE/AE one" OFF)
+if(GF_VR)
+    set(ENABLE_SKYRIM_SE OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SKYRIM_AE OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SKYRIM_VR ON  CACHE BOOL "" FORCE)
+else()
+    set(ENABLE_SKYRIM_SE ON  CACHE BOOL "" FORCE)
+    set(ENABLE_SKYRIM_AE ON  CACHE BOOL "" FORCE)
+    set(ENABLE_SKYRIM_VR OFF CACHE BOOL "" FORCE)
+endif()
 set(BUILD_TESTS      OFF CACHE BOOL "" FORCE)
 set(SKSE_SUPPORT_XBYAK ON CACHE BOOL "" FORCE)
 
@@ -29,6 +39,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/WeatherFog.cpp
     src/Menu.cpp
     src/IndoorProbe.cpp
+    src/IndoorField.cpp
+    src/InteriorGate.cpp
 )
 
 # The shipped ini as a byte array (Settings::ResetToDefaults writes it back). Regenerated when the ini changes.
@@ -63,7 +75,7 @@ option(BUILD_OFFLINE_TOOLS "Build the offline shader check" ON)
 
 if(BUILD_OFFLINE_TOOLS)
     # Offline checks: compiles the wind and raymarch shaders and runs them on WARP, plus the CPU-side rules.
-    add_executable(FogShaderCheck tools/offline/FogShaderCheck.cpp tools/offline/WindSimCheck.cpp tools/offline/RaymarchCheck.cpp tools/offline/ProfileBodyCheck.cpp tools/offline/SceneRatioCheck.cpp tools/offline/StreakCheck.cpp tools/offline/FogSightCheck.cpp tools/offline/FogSightFingerprintCheck.cpp tools/offline/LowSpecCheck.cpp tools/offline/CsLinearCheck.cpp tools/offline/IndoorNavCheck.cpp tools/offline/ResidentialCheck.cpp src/CallScan.cpp src/WindSim.cpp)
+    add_executable(FogShaderCheck tools/offline/FogShaderCheck.cpp tools/offline/WindSimCheck.cpp tools/offline/RaymarchCheck.cpp tools/offline/ProfileBodyCheck.cpp tools/offline/SceneRatioCheck.cpp tools/offline/StreakCheck.cpp tools/offline/FogSightCheck.cpp tools/offline/FogSightFingerprintCheck.cpp tools/offline/LowSpecCheck.cpp tools/offline/CsLinearCheck.cpp tools/offline/IndoorNavCheck.cpp tools/offline/ResidentialCheck.cpp tools/offline/GateCheck.cpp tools/offline/KindCheck.cpp tools/offline/IndoorFieldCheck.cpp tools/offline/LandTextureCheck.cpp src/CallScan.cpp src/WindSim.cpp)
     # generated/: DefaultIni.h, the shipped ini LowSpecCheck reads (LowSpec presets against the real keys)
     target_include_directories(FogShaderCheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_compile_features(FogShaderCheck PRIVATE cxx_std_23)

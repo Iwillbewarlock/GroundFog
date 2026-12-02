@@ -119,6 +119,39 @@ namespace NoiseVolume
 
 	inline Volume BuildValue() { return { kSize, BuildRG8() }; }
 
+	// Single-fetch value volume (64^3 R8G8): R = 4-cell clumps, G = 12-cell detail shifted by +0.13 so one 3D fetch at p
+	// reads both octaves without tile seams (roxorvic NOISE_ONE_FETCH).
+	inline Volume BuildValueOneFetch()
+	{
+		constexpr UINT    kN = 64;
+		const std::size_t count = static_cast<std::size_t>(kN) * kN * kN;
+		std::vector<float> values(count * 2);
+		for (UINT z = 0; z < kN; ++z) {
+			const float w = (static_cast<float>(z) + 0.5f) / static_cast<float>(kN);
+			for (UINT y = 0; y < kN; ++y) {
+				const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kN);
+				for (UINT x = 0; x < kN; ++x) {
+					const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kN);
+					const float clump = std::clamp(0.5f + (PeriodicValueNoise(u, v, w, 4, 0x1a2b3c4du) - 0.5f) * 1.45f, 0.0f, 1.0f);
+					const float detail = std::clamp(0.5f + (PeriodicValueNoise(u + 0.13f, v + 0.13f, w + 0.13f, 12, 0x9e3779b9u) - 0.5f) * 1.45f, 0.0f, 1.0f);
+					const std::size_t idx = (static_cast<std::size_t>(z) * kN * kN + static_cast<std::size_t>(y) * kN + x) * 2;
+					values[idx + 0] = clump;
+					values[idx + 1] = detail;
+				}
+			}
+		}
+		Volume out{ kN, std::vector<std::uint8_t>(count * 2) };
+		for (int c = 0; c < 2; ++c) {
+			double sum = 0.0;
+			for (std::size_t i = 0; i < count; ++i) sum += values[i * 2 + c];
+			const float shift = 0.5f - static_cast<float>(sum / static_cast<double>(count));
+			for (std::size_t i = 0; i < count; ++i) {
+				out.rg[i * 2 + c] = static_cast<std::uint8_t>(std::lround(std::clamp(values[i * 2 + c] + shift, 0.0f, 1.0f) * 255.0f));
+			}
+		}
+		return out;
+	}
+
 	// Mean and standard deviation of one channel's texels.
 	inline std::array<double, 2> ChannelStats(const Volume& a_v, int a_channel)
 	{
@@ -140,7 +173,7 @@ namespace NoiseVolume
 	// noise the same way), so FluffNoise's thresholds keep their meaning.
 	// Cost: 64^3 texels x (3 + 3) Worley octaves x 27 cells + 3 gradient octaves; built on a worker thread (FogRenderer),
 	// timed by the offline check.
-	inline Volume BuildPerlinWorley()
+	inline Volume BuildPerlinWorley(bool a_oneFetch = false)
 	{
 		constexpr std::uint32_t kPW = 64;
 		const auto hash = [](std::uint32_t a_x, std::uint32_t a_y, std::uint32_t a_z, std::uint32_t a_cells, std::uint32_t a_seed) {
@@ -191,7 +224,8 @@ namespace NoiseVolume
 				for (std::uint32_t x = 0; x < kPW; ++x) {
 					const std::size_t i = (static_cast<std::size_t>(z) * kPW + y) * kPW + x;
 					// lattice units at the base octave (4 cells across the texture)
-					const float px = (x + 0.5f) / kPW * 4.0f, py = (y + 0.5f) / kPW * 4.0f, pz = (z + 0.5f) / kPW * 4.0f;
+					const float u = (x + 0.5f) / kPW, v = (y + 0.5f) / kPW, w = (z + 0.5f) / kPW;
+					const float px = u * 4.0f, py = v * 4.0f, pz = w * 4.0f;
 					const auto  fbm = [&](auto&& a_noise, std::uint32_t a_octave0, std::uint32_t a_seed, const std::array<float, 3>& a_weights) {
 						float sum = 0.0f;
 						for (std::uint32_t o = 0; o < 3; ++o) {
@@ -200,7 +234,17 @@ namespace NoiseVolume
 						}
 						return sum;
 					};
-					noise[1][i] = fbm(worley, 8u, 20u, { 0.625f, 0.25f, 0.125f });   // detail
+					if (a_oneFetch) {
+						// One-fetch detail (roxorvic NOISE_ONE_FETCH): 2-octave Worley at 12 & 24 cells/tile (5.3 & 2.7 texels/cell
+						// on 64^3, safely above Nyquist; Claude review 2026-12-01), shifted by +0.13 to decorrelate from channel R.
+						const float du = std::fmod(u + 0.13f, 1.0f);
+						const float dv = std::fmod(v + 0.13f, 1.0f);
+						const float dw = std::fmod(w + 0.13f, 1.0f);
+						noise[1][i] = worley(12u, 20u, du * 12.0f, dv * 12.0f, dw * 12.0f) * 0.70f +
+						              worley(24u, 21u, du * 24.0f, dv * 24.0f, dw * 24.0f) * 0.30f;
+					} else {
+						noise[1][i] = fbm(worley, 8u, 20u, { 0.625f, 0.25f, 0.125f });   // detail
+					}
 					const float cells = fbm(worley, 4u, 10u, { 0.625f, 0.25f, 0.125f });
 					const float perlin = fbm(gradient, 4u, 5u, { 1.0f / 1.75f, 0.5f / 1.75f, 0.25f / 1.75f }) * 0.5f + 0.5f;
 					noise[0][i] = (perlin - (cells - 1.0f)) / std::max(2.0f - cells, 1e-3f);   // remap(perlin, cells - 1, 1, 0, 1)
@@ -285,7 +329,8 @@ namespace NoiseVolume
 
 	// a_corr = false skips the 32^2 x 1024 correlation table when only the mix distribution and channel variances are needed
 	// (TopClumps without FlowNoise); the table can be computed later if FlowNoise turns on.
-	inline Stats Measure(const Volume& a_vol, bool a_corr = true)
+	// a_oneFetch = true measures the mixed distribution at the SAME point p (matching single-fetch RG sampling; Claude + Codex #8).
+	inline Stats Measure(const Volume& a_vol, bool a_corr = true, bool a_oneFetch = false)
 	{
 		Stats                                 s;
 		std::mt19937                          rng(0x5eed1234u);
@@ -345,7 +390,7 @@ namespace NoiseVolume
 		int                over = 0;
 		for (float& m : many) {
 			const std::array<float, 3> p{ u01(rng), u01(rng), u01(rng) };
-			const std::array<float, 3> q{ u01(rng), u01(rng), u01(rng) };
+			const std::array<float, 3> q = a_oneFetch ? p : std::array<float, 3>{ u01(rng), u01(rng), u01(rng) };
 			m = 0.6f * clumpAt(p, 0.0f, 0.0f) + 0.4f * detailAt(q, 0.0f, 0.0f);
 			sum += m;
 			squares += static_cast<double>(m) * m;

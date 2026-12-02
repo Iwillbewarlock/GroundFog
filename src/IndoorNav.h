@@ -108,7 +108,13 @@ namespace IndoorNav
 		[[nodiscard]] std::size_t size() const { return centroid.size(); }
 	};
 
-	inline Graph Build(const Snapshot& a_snap)
+	struct BuildOptions
+	{
+		bool allowEnableDisablePortal{ true };   // 1a: true; weather-depth (5a): false
+		bool dropOneWay{ false };                // 1a: false; weather-depth (5a): true
+	};
+
+	inline Graph Build(const Snapshot& a_snap, const BuildOptions& a_opt = {})
 	{
 		Graph g;
 		// node id per (mesh, triangle); -1 for triangles left out
@@ -180,7 +186,7 @@ namespace IndoorNav
 						++g.stats.ledges;
 						continue;
 					}
-					if (info.type != kEdgePortal && info.type != kEdgeEnableDisablePortal) continue;
+					if (info.type != kEdgePortal && (!a_opt.allowEnableDisablePortal || info.type != kEdgeEnableDisablePortal)) continue;
 					const auto other = meshByForm.find(info.otherMesh);
 					if (other == meshByForm.end()) {
 						++g.stats.linkOutside;
@@ -221,6 +227,7 @@ namespace IndoorNav
 				const auto ou = static_cast<std::size_t>(o);
 				if (g.nbr[ou * 3] != static_cast<int>(n) && g.nbr[ou * 3 + 1] != static_cast<int>(n) && g.nbr[ou * 3 + 2] != static_cast<int>(n)) {
 					++g.stats.oneWay;
+					if (a_opt.dropOneWay) g.nbr[n * 3 + e] = -1;
 				}
 			}
 		}
@@ -261,7 +268,43 @@ namespace IndoorNav
 		return best;
 	}
 
-	// The middle of the edge node a_n shares with node a_o (the edge whose slot names a_o), else a_n's centroid.
+	// Fallback when TriangleUnder finds nothing directly beneath the player (e.g. Severio Pelagia's House in Step 0):
+	// picks the nearest triangle centroid within horizontal radius a_maxRadius (preferring |dz| <= a_maxDz first;
+	// only falls back to unbounded Z when a_allowUnbounded is true, so FloorSwitchTracker never latches onto another floor).
+	inline int TriangleNear(const Graph& a_g, float a_x, float a_y, float a_z, float a_maxRadius = 256.0f, float a_maxDz = 192.0f,
+		bool a_allowUnbounded = true)
+	{
+		const float maxR2 = a_maxRadius * a_maxRadius;
+		int         bestBand = -1;
+		float       bestBandD2 = std::numeric_limits<float>::infinity();
+		int         bestAny = -1;
+		float       bestAnyD2 = std::numeric_limits<float>::infinity();
+		for (std::size_t n = 0; n < a_g.size(); ++n) {
+			const auto& c = a_g.centroid[n];
+			const float dx = c.x - a_x;
+			const float dy = c.y - a_y;
+			const float dz = c.z - a_z;
+			const float r2 = dx * dx + dy * dy;
+			if (r2 > maxR2) continue;
+			const float d3 = r2 + dz * dz;
+			if (std::fabs(dz) <= a_maxDz && d3 < bestBandD2) {
+				bestBandD2 = d3;
+				bestBand = static_cast<int>(n);
+			}
+			if (a_allowUnbounded && d3 < bestAnyD2) {
+				bestAnyD2 = d3;
+				bestAny = static_cast<int>(n);
+			}
+		}
+		return bestBand >= 0 ? bestBand : (a_allowUnbounded ? bestAny : -1);
+	}
+
+	inline int StartTriangle(const Graph& a_g, float a_x, float a_y, float a_z, float a_above = 48.0f, float a_below = 128.0f,
+		float a_fallbackRadius = 256.0f, bool a_allowUnbounded = true)
+	{
+		const int under = TriangleUnder(a_g, a_x, a_y, a_z, a_above, a_below);
+		return under >= 0 ? under : TriangleNear(a_g, a_x, a_y, a_z, a_fallbackRadius, 192.0f, a_allowUnbounded);
+	}
 	inline Vec3 SharedEdgeMiddle(const Graph& a_g, std::size_t a_n, int a_o)
 	{
 		const Vec3 v[3] = { a_g.a[a_n], a_g.b[a_n], a_g.c[a_n] };

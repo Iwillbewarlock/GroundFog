@@ -10,12 +10,15 @@
 // rim, capped at the basin floor + poolMaxDepth, and lowered toward the floor by poolFill (NatGeo: valley fog is
 // trapped in the bowl of the valley; photos 2026-11-08: lake and valley fog fill low ground with a near-level top).
 
+#include "LandTextureRules.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,7 +92,7 @@ namespace PlacementRules
 	// still match by "marsh" or "swamp" (RP_LMarshMud01, CYRLSwampMud01).
 	inline bool IsMarshLand(std::string_view a_landTextureEditorID)
 	{
-		return HasAny(LowerCopy(a_landTextureEditorID), { "marsh", "swamp", "bog" });
+		return LandTextureRules::IsMarshName(a_landTextureEditorID);
 	}
 
 	struct Params
@@ -114,6 +117,9 @@ namespace PlacementRules
 		float poolFill{ 1.0f };       // 0..1: lid height between the basin floor (0) and the rim (1); from the conditions
 		float minMultiplier{ 0.5f };  // limits of the terrain part (shore x valley); the kind multiplier is kept as set
 		float maxMultiplier{ 3.0f };
+		// true: restrict radiation fog to water, marsh land (continuous marsh share), and shores fading to 0 at
+		// shoreDistance; dry land, unknown cells, outer grid border (prevents shader clamp bleed), and pools are 0.
+		bool  waterAndMarshOnly{ false };
 	};
 
 	// Sliding-window maximum (a_max) or minimum over a (2r+1)^2 square, separable, O(n) with monotonic deques. Cells
@@ -179,22 +185,32 @@ namespace PlacementRules
 	}
 
 	// a_ground: size*size heights (water surface where there is water; values <= -1e29 unknown), a_kinds same layout.
-	inline std::vector<std::array<float, 4>> Build(const std::vector<float>& a_ground, const std::vector<Kind>& a_kinds, int a_size, float a_cell,
-		const Params& a_p)
+	// a_surface: optional size*size per-cell land multiplier from LoadedLandData vertex blends (values >= 0.0f valid;
+	// negative = pending/fallback, so Land = 0.0f stays valid). Empty span runs the legacy quadrant-marsh path bit-identically.
+	// a_marshShare: optional size*size continuous marsh weight (0..1) per cell from vertex blends (used by waterAndMarshOnly).
+	inline std::vector<std::array<float, 4>> Build(const std::vector<float>& a_ground, const std::vector<Kind>& a_kinds,
+		std::span<const float> a_surface, int a_size, float a_cell, const Params& a_p,
+		std::span<const float> a_marshShare = {})
 	{
 		const std::size_t n = static_cast<std::size_t>(a_size) * static_cast<std::size_t>(a_size);
-		std::vector<std::array<float, 4>> out(n, { 1.0f, 0.0f, 0.0f, 0.0f });
+		std::vector<std::array<float, 4>> out(n, { a_p.waterAndMarshOnly ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f });
 		if (a_size <= 0 || a_ground.size() != n || a_kinds.size() != n) {
 			return out;
 		}
+		const bool useSurface = a_surface.size() == n;
+		const bool useMarshShare = a_marshShare.size() == n;
 		auto known = [&](std::size_t i) { return a_ground[i] > -1.0e29f; };
 		auto water = [&](Kind k) { return k == Kind::kLake || k == Kind::kRiver || k == Kind::kMarshWater || k == Kind::kHotSpring || k == Kind::kSea; };
+		auto hasSurface = [&](std::size_t i) { return useSurface && std::isfinite(a_surface[i]) && a_surface[i] >= 0.0f; };
 
 		// Valley = below the mean of the known land heights within valleyRadius (a fixed world neighbourhood, so a
 		// spot keeps its value as the grid moves; GPT review 2026-11-08: the whole-window mean followed the player).
 		// Summed-area tables of height and count: O(n). A neighbourhood less than half known is weighted down.
+		// sumS / sumSC carry the sum and count of valid per-vertex surface multipliers so fallback cells blend smoothly
+		// into neighbouring sampled land cells (Claude E + GPT #2 review 2026-12-01).
 		const std::size_t s1 = static_cast<std::size_t>(a_size) + 1;
 		std::vector<double> sumH(s1 * s1, 0.0), sumC(s1 * s1, 0.0), sumM(s1 * s1, 0.0);   // sumM: marsh land among them
+		std::vector<double> sumS(useSurface ? s1 * s1 : 0, 0.0), sumSC(useSurface ? s1 * s1 : 0, 0.0);
 		for (int y = 0; y < a_size; ++y) {
 			for (int x = 0; x < a_size; ++x) {
 				const std::size_t i = static_cast<std::size_t>(y) * a_size + x;
@@ -203,6 +219,11 @@ namespace PlacementRules
 				sumH[j] = (use ? a_ground[i] : 0.0) + sumH[j - 1] + sumH[j - s1] - sumH[j - s1 - 1];
 				sumC[j] = (use ? 1.0 : 0.0) + sumC[j - 1] + sumC[j - s1] - sumC[j - s1 - 1];
 				sumM[j] = (use && a_kinds[i] == Kind::kMarshLand ? 1.0 : 0.0) + sumM[j - 1] + sumM[j - s1] - sumM[j - s1 - 1];
+				if (useSurface) {
+					const bool hs = use && hasSurface(i);
+					sumS[j] = (hs ? static_cast<double>(a_surface[i]) : 0.0) + sumS[j - 1] + sumS[j - s1] - sumS[j - s1 - 1];
+					sumSC[j] = (hs ? 1.0 : 0.0) + sumSC[j - 1] + sumSC[j - s1] - sumSC[j - s1 - 1];
+				}
 			}
 		}
 		const int r = std::max(1, static_cast<int>(std::lround(a_p.valleyRadius / std::max(a_cell, 1.0f))));
@@ -275,7 +296,7 @@ namespace PlacementRules
 		// heights take no part; beyond the grid nothing is known, so a rim outside it is missed (fewer pools there).
 		// Limit: valleys wider than 2 x poolRadius, or wider than the grid, are not filled (upgrade: priority-flood).
 		std::vector<float> pool(n, 0.0f);
-		const int poolR = a_p.poolRadius > 0.0f ? std::max(1, static_cast<int>(std::lround(a_p.poolRadius / std::max(a_cell, 1.0f)))) : 0;
+		const int poolR = (!a_p.waterAndMarshOnly && a_p.poolRadius > 0.0f) ? std::max(1, static_cast<int>(std::lround(a_p.poolRadius / std::max(a_cell, 1.0f)))) : 0;
 		if (poolR > 0 && a_p.poolMaxDepth > 0.0f) {
 			// Worked on a grid padded by r on every side: the max pass runs out to the pad (from the data inside), so
 			// the min pass near the edge sees the low values just outside it. Clipping both passes at the edge made a
@@ -427,13 +448,32 @@ namespace PlacementRules
 			default: break;
 			}
 			float terrain = 1.0f;
+			float marshFrac = k == Kind::kMarshLand ? 1.0f : 0.0f;
 			if (!water(k)) {
-				{
+				if (hasSurface(i)) {
+					m = a_surface[i];
+					if (useMarshShare && std::isfinite(a_marshShare[i])) {
+						marshFrac = std::clamp(a_marshShare[i], 0.0f, 1.0f);
+					}
+				} else {
 					const int x = static_cast<int>(i % a_size), y = static_cast<int>(i / a_size);
 					const int x0 = std::max(x - rm, 0), y0 = std::max(y - rm, 0);
 					const int x1 = std::min(x + rm + 1, a_size), y1 = std::min(y + rm + 1, a_size);
 					const double c = boxSum(sumC, x0, y0, x1, y1);
-					if (c > 0.0) m = a_p.land + (a_p.marshLand - a_p.land) * static_cast<float>(boxSum(sumM, x0, y0, x1, y1) / c);
+					if (c > 0.0) {
+						const float mRatio = std::clamp(static_cast<float>(boxSum(sumM, x0, y0, x1, y1) / c), 0.0f, 1.0f);
+						marshFrac = mRatio;
+						const float mLegacy = a_p.land + (a_p.marshLand - a_p.land) * mRatio;
+						m = mLegacy;
+						if (useSurface) {
+							const double sc = boxSum(sumSC, x0, y0, x1, y1);
+							if (sc > 0.0) {
+								const double mSurface = boxSum(sumS, x0, y0, x1, y1) / sc;
+								const double t = std::clamp(sc / c, 0.0, 1.0);
+								m = static_cast<float>(static_cast<double>(mLegacy) * (1.0 - t) + mSurface * t);
+							}
+						}
+					}
 				}
 				if (shore && dist[i] > 0) {
 					const float t = std::clamp(static_cast<float>(dist[i] - 1) / static_cast<float>(band), 0.0f, 1.0f);
@@ -451,19 +491,6 @@ namespace PlacementRules
 				terrain = std::clamp(terrain, a_p.minMultiplier, a_p.maxMultiplier);
 			}
 			o[0] = std::max(m * terrain, 0.0f);
-			// Bank cap (bankCap, off by default): shore x valley stack on the bank (0.7 x 1.3 x 1.8 = 1.64 on a 20-degree
-			// bank) while the water beside it keeps its plain multiplier (river 1.1 to 1.4), so the fog stood thicker on the
-			// bank than over the water (DEBUG-LEDGER.md 2026-11-14 22:xx). Land touching the water is held to
-			// C = max(that water's multiplier, the cell's own land multiplier m); the limit is released linearly across
-			// the band, t = 0 at the cell touching the water, 1 at the band's outermost cell (which is thus untouched, so
-			// nothing new appears at the band's edge). Only ever lowers: a cell at or under C keeps its value bit for bit.
-			// max(.., m): flat marsh land beside a river keeps its own marsh multiplier. Limits: a band one cell wide has
-			// t = 0 (held to C, with the step to the land behind it); along the bank C steps where the nearest water
-			// changes kind, as the water itself does. The cap is NOT "bank never above its water": the limit is released
-			// from the first land cell on, so on a steep bank the land a few cells in still stands above the water (the
-			// 20-degree test bank, river 1.1: 1.1 at the water, then about 1.15 / 1.18 / 1.20 / 1.21 at cells 2 to 5, a
-			// ridge about 0.1 above the river some 320 units from it; printed by the offline check). Whether that ridge
-			// shows in game is not known yet; holding C across the whole band and fading over the last cells would remove it.
 			if (bankCap && !water(k) && dist[i] > 0) {
 				const float c = std::max(bankWater[i], m);
 				if (c < o[0]) {
@@ -471,8 +498,27 @@ namespace PlacementRules
 					o[0] = c * (1.0f - t) + o[0] * t;
 				}
 			}
+			if (a_p.waterAndMarshOnly) {
+				if (!water(k)) {
+					const float shoreFade = (shore && dist[i] > 0)
+						? (band > 1 ? (1.0f - std::clamp(static_cast<float>(dist[i]) / static_cast<float>(band), 0.0f, 1.0f)) : 0.5f)
+						: 0.0f;
+					const float wetMask = std::clamp(std::max(marshFrac, shoreFade), 0.0f, 1.0f);
+					o[0] *= wetMask;
+				}
+				const int bx = static_cast<int>(i % a_size), by = static_cast<int>(i / a_size);
+				if (bx == 0 || by == 0 || bx == a_size - 1 || by == a_size - 1) {
+					o[0] = 0.0f;   // prevent LinearClamp border replication from bleeding fog past the placement grid
+				}
+			}
 		}
 		return out;
+	}
+
+	inline std::vector<std::array<float, 4>> Build(const std::vector<float>& a_ground, const std::vector<Kind>& a_kinds, int a_size, float a_cell,
+		const Params& a_p)
+	{
+		return Build(a_ground, a_kinds, std::span<const float>{}, a_size, a_cell, a_p);
 	}
 
 	// Diagnosis only (profiler / self-test log): does bank land exceed the water beside it? Read from a Build output

@@ -2,8 +2,11 @@
 // tools/offline/residential_fixture.txt, written by residential_fixture.py from the indoor-residential handoff folder (the
 // 577 cells of cells_primary.csv with configuration Q of provisional2.py, model names with the signals the table counted
 // them toward, static model paths with the table's kit key), plus synthetic cases for the tie rule, line 0 and A9's
-// unresolved-door condition.
+// unresolved-door condition. TestGateFixture runs the same cells through the interior gate (src/GateRule.h), alone and with the
+// [InteriorCells] list of the shipped ini (DefaultIni.h, generated from dist/SKSE/Plugins/GroundFog.ini).
 
+#include "DefaultIni.h"
+#include "GateRule.h"
 #include "ResidentialRule.h"
 
 #include <cstdio>
@@ -252,6 +255,106 @@ namespace
 			std::format("A9 cell {} -> with an unresolved door {}; dungeon cell {} -> listed on {}; cemetery {} -> listed off {}; no light {}", a9.line, unresolved.line,
 				outside.line, forcedOn.line, a1.line, forcedOff.line, noLight.line));
 	}
+
+	// The 577 cells through the gate's decide step, compared cell by cell: rule only, then with the shipped list read from the
+	// shipped ini through the real list parser. The expected values are fixed here (the fixture's line, the two cells the
+	// shipped list names), so a changed rule or a removed list entry fails on the cells it changes.
+	void TestGateFixture()
+	{
+		namespace G = GateRule;
+		const auto    path = std::filesystem::path(GROUNDFOG_SOURCE_DIR) / "tools" / "offline" / "residential_fixture.txt";
+		std::ifstream in{ path };
+		if (!in) {
+			Check(false, "interior gate: the fixture is readable", path.string());
+			return;
+		}
+		struct Cell
+		{
+			std::string name, line;
+			G::CellKey  key;
+			G::Input    input;
+		};
+		std::vector<Cell> cells;
+		std::string       text;
+		while (std::getline(in, text)) {
+			if (text.empty() || text[0] == '#') continue;
+			const auto f = Split(text, '|');
+			if (f[0] != "C" || f.size() != 21) continue;
+			Cell c;
+			c.name = f[2];
+			c.line = f[19];
+			const auto colon = f[1].find(':');
+			c.key = { G::LowerAscii(f[1].substr(colon + 1)), static_cast<std::uint32_t>(std::stoul(f[1].substr(0, colon), nullptr, 16)) };
+			c.input.chain.push_back({ List(f[3]), true });
+			c.input.directParent = { List(f[4]), true };
+			if (!c.input.directParent.keywords.empty()) c.input.chain.push_back(c.input.directParent);
+			auto&      s = c.input.signals;
+			int* const nums[] = { &s.lights, &s.beds, &s.bedrolls, &s.crafting, &s.fire, &s.coffins, &s.merchantContainers, &s.doorsExterior, &s.doorsInterior,
+				&s.doorsSame, &s.doorsUnresolved };
+			for (std::size_t i = 0; i < std::size(nums); ++i) *nums[i] = std::stoi(f[5 + i]);
+			std::vector<std::pair<std::string, int>> counts;
+			if (f[17] != "-") {
+				for (const auto& kv : Split(f[17], ';')) {
+					const auto eq = kv.rfind('=');
+					counts.push_back({ kv.substr(0, eq), std::stoi(kv.substr(eq + 1)) });
+				}
+			}
+			s.kits = R::RankKits(counts);
+			cells.push_back(std::move(c));
+		}
+		static constexpr const char* kListed[] = { "DLC2RRTempleTomb", "WhiterunUnderforge" };   // the shipped list's two cells
+		static constexpr const char* kSanctuaries[] = { "DarkBrotherhoodSanctuary", "DawnstarSanctuary", "WyrmstoothDBSanctuary" };
+		auto listed = [](const std::string& a_name) {
+			for (const auto* n : kListed) {
+				if (a_name == n) return true;
+			}
+			return false;
+		};
+		// every differing cell is named, so a mutation shows exactly which cells it changes
+		auto run = [&](const G::CellList& a_list, bool a_withList, std::size_t& a_on, std::string& a_differ, std::string& a_detail) {
+			std::size_t sanctuariesOff = 0, listOn = 0, listResidential = 0;
+			std::string kinds;
+			for (auto& c : cells) {
+				c.input.listed = G::Lookup(a_list, c.key);
+				const auto r = G::Decide(c.input);
+				const bool isListed = a_withList && listed(c.name);
+				const bool wantOn = isListed || c.line[0] == 'A';
+				const auto wantTag = isListed ? std::string("list-on") : "res:" + c.line;
+				a_on += r.state == G::State::kOn;
+				if ((r.state == G::State::kOn) != wantOn || r.tag != wantTag) {
+					a_differ += std::format("{}{} ({} {}, expected {})", a_differ.empty() ? "" : ", ", c.name, G::StateText(r.state), r.tag, wantTag);
+				}
+				for (const auto* n : kSanctuaries) sanctuariesOff += c.name == n && r.state == G::State::kOff;
+				if (isListed && r.state == G::State::kOn) {
+					++listOn;
+					listResidential += r.kind == G::Kind::kResidential;   // the fixture: no dungeon keyword on their own or parent locations
+					kinds += std::format("{}{} kind {}", kinds.empty() ? "" : ", ", c.name, G::KindText(r.kind));
+				}
+			}
+			a_detail = std::format("sanctuaries off {} of 3; listed cells on {}{}{}", sanctuariesOff, listOn, kinds.empty() ? "" : ": ", kinds);
+			return listResidential;
+		};
+		std::size_t on = 0;
+		std::string differ, detail;
+		run({}, false, on, differ, detail);
+		Check(cells.size() == 577 && on == 68 && differ.empty(), "interior gate: rule only, every one of the 577 cells decides as its fixture line (68 on)",
+			std::format("{} cells, {} on, {}; differ: {}", cells.size(), on, detail, differ.empty() ? "none" : differ));
+		// through Settings' own list step (BuildList), with no user file
+		const std::string_view shipped(reinterpret_cast<const char*>(kDefaultIni), sizeof(kDefaultIni));
+		const auto             built = G::BuildList(shipped, "");
+		const auto&            list = built.cells;
+		std::string            warnings;
+		for (const auto& w : built.warnings) warnings += (warnings.empty() ? "" : " | ") + w;
+		Check(built.warnings.empty() && list.size() == 2, "interior gate: the shipped ini's [InteriorCells] reads without a warning",
+			std::format("{} entries, warnings: {}", list.size(), warnings.empty() ? "none" : warnings));
+		on = 0;
+		differ.clear();
+		const auto residential = run(list, true, on, differ, detail);
+		Check(cells.size() == 577 && on == 70 && differ.empty() && residential == 2,
+			"interior gate: with the shipped list the two listed cells are list-on with kind residential, every other cell unchanged (70 on)",
+			std::format("{} cells, {} on, {} listed cells of kind residential (2 expected), {}; differ: {}", cells.size(), on, residential, detail,
+				differ.empty() ? "none" : differ));
+	}
 }
 
 int RunResidentialChecks()
@@ -261,5 +364,6 @@ int RunResidentialChecks()
 	TestTies();
 	TestPatterns();
 	TestLines();
+	TestGateFixture();
 	return g_fail;
 }

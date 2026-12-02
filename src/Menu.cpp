@@ -162,8 +162,13 @@ namespace Menu
 					{ "The fog lies thicker in some places and thinner in others over hundreds of metres (0 = off).",
 						"수백 m에 걸쳐 안개가 어떤 곳은 짙게, 어떤 곳은 옅게 깔립니다 (0 = 끔)." });
 				FlagInt({ "Fog hides actors", "안개 속 잠입" }, "Gameplay", "FogSight", Settings::fogSight,
+#if defined(EXCLUSIVE_SKYRIM_VR)
+					{ "Actors seen through fog are seen in less light. VR experimental: detection addresses are unverified in VR (guarded by a byte check; logs and stays off if unmatched). Turning it on for the first time needs a restart.",
+						"안개 너머의 상대를 더 어두운 곳에 있는 것으로 봅니다. VR 실험 기능: VR 주소가 미검증 상태이며(지문 검사로 불일치 시 자동 꺼짐) 처음 켤 때는 게임 재시작이 필요합니다." });
+#else
 					{ "Actors seen through fog are seen in less light. Turning it on for the first time needs a restart; after that it follows this box at once.",
 						"안개 너머의 상대를 더 어두운 곳에 있는 것으로 봅니다. 처음 켤 때는 게임을 다시 시작해야 하고, 그 뒤로는 이 칸을 따라 바로 바뀝니다." });
+#endif
 				Float({ "Fog hiding strength", "안개 잠입 세기" }, "Gameplay", "FogSightStrength", Settings::fogSightStrength, 0.0f, 1.0f, "%.2f",
 					{ "How much of the fog's hiding is used (1 = thick fog counts as full darkness).", "안개가 가려 주는 정도 (1 = 짙은 안개는 완전한 어둠과 같음)" });
 				Float({ "Scene shadows", "장면 그림자" }, "Render", "SceneShadow", Settings::sceneShadow, 0.0f, 1.0f, "%.2f",
@@ -207,6 +212,11 @@ namespace Menu
 						"터널 벽이 얼마나 잘게 찢겨 보이는지와 안쪽에 남는 가는 안개 (0 = 매끈하게 잘림)." });
 				Float({ "Groove time", "홈 유지 시간" }, "Wind", "ProjectileDuration", Settings::projectileDuration, 0.3f, 10.0f, "%.1f",
 					{ "Seconds until an arrow's groove has closed (spells 1.4 x, fire 2 x).", "화살 홈이 다 메워질 때까지의 초 (마법 1.4배, 불 2배)." });
+#if defined(EXCLUSIVE_SKYRIM_VR)
+				FlagInt({ "Impact & explosion hooks (VR experimental)", "착탄·폭발 훅 (VR 실험)" }, "Wind", "VRProjectileHooks", Settings::vrProjectileHooks,
+					{ "Experimental VR opt-in (off by default): installs the projectile impact and explosion vtable hooks (0xBD / 0xA2, unverified in VR). Needs a game restart; turn back off in GroundFog.ini if it crashes.",
+						"VR 실험용 선택 기능 (기본 끔): 투사체 착탄·폭발 vtable 훅(0xBD / 0xA2, VR 미검증)을 설치합니다. 게임 재시작이 필요하며, 튕길 경우 GroundFog.ini에서 VRProjectileHooks = 0으로 끄세요." });
+#endif
 			}
 			if (Header({ "Quality", "품질" }, "HeaderQuality")) {
 				Choice({ "Low-spec mode", "저사양 모드" }, "General", "LowSpec", Settings::lowSpec,
@@ -250,6 +260,15 @@ namespace Menu
 						"켬: 낮은 해상도 안개로 채울 수 있는 점을 먼저 그리고, 나머지 점만 따로 계산합니다. 화면은 같고 더 가볍습니다. 끔: 한 번에 그리기(예전 방식)." });
 			}
 			if (Header({ "Light", "빛" }, "HeaderLight")) {
+				Float({ "Sun colour mix", "햇빛 색 비중" }, "Render", "SunMix", Settings::sunMix, 0.0f, 2.0f, "%.2f",
+					{ "How much direct sunlight tints the fog by day (0 = sky colour only; attenuated automatically in rain, snow and cloud).",
+						"낮에 직사광선 색이 안개에 섞이는 비율 (0 = 하늘색만, 비·눈·흐림에서는 자동으로 줄어듭니다)." });
+				Float({ "Colour saturation", "안개 채도" }, "Render", "ColorSaturation", Settings::colorSaturation, 0.0f, 1.0f, "%.2f",
+					{ "Desaturates outdoor ground fog colour toward neutral grey while keeping brightness (1 = weather colour as lit, 0 = neutral).",
+						"야외 땅안개의 밝기는 유지하면서 색감만 차분하게 줄입니다 (1 = 날씨 색 그대로, 0 = 무채색)." });
+				Float({ "Match game haze hue", "게임 원경 안개 색 맞춤" }, "Render", "FogColorMatch", Settings::fogColorMatch, 0.0f, 1.0f, "%.2f",
+					{ "Blends outdoor ground fog hue toward the game's near distance-fog colour (0 = sky & sun lighting, 1 = match game fog hue).",
+						"야외 땅안개의 색조를 게임의 기본 안개(헤이즈) 색에 맞춥니다 (0 = 하늘·햇빛 조명, 1 = 게임 안개 색조)." });
 				Float({ "Sun shadow", "햇빛 가림" }, "Render", "SunShadow", Settings::sunShadow, 0.0f, 4.0f, "%.2f",
 					{ "The fog shades itself from the sun: lit tops, bluer depths (0 = off; 1 = physical).",
 						"안개가 스스로 햇빛을 가립니다. 윗면은 밝고 깊은 곳은 푸르게 (0 = 끔, 1 = 물리 기준)." });
@@ -277,6 +296,59 @@ namespace Menu
 				Flag({ "Spell lights", "마법 빛" }, "Render", "LocalLightSpells", Settings::localLightSpells,
 					{ "On: spells and staffs held ready light the fog round them. Off: only torches and fires do.",
 						"켬: 손에 든 마법과 지팡이의 빛도 주변 안개를 비춤. 끔: 횃불과 불만 비춤." });
+			}
+			if (Header({ "Conditions & Placement", "시간·조건·배치" }, "HeaderConditions")) {
+				Flag({ "Time & wind conditions", "시간·바람 조건 사용" }, "Conditions", "Enable", Settings::conditions,
+					{ "Vary radiation fog by time of day, wind, season and random-day chance.",
+						"시간대, 바람, 계절, 날짜 확률에 따라 복사 안개 양을 바꿉니다." });
+				Float({ "Night level", "밤 안개량" }, "Conditions", "NightLevel", Settings::condNight, 0.0f, 4.0f, "%.2f",
+					{ "Radiation fog multiplier through the night.", "밤 시간대의 안개 배율." });
+				Float({ "Morning peak", "아침 최대치" }, "Conditions", "MorningPeak", Settings::condMorningPeak, 0.0f, 4.0f, "%.2f",
+					{ "Radiation fog multiplier just after sunrise (~06:30).", "해 뜬 직후(약 06:30)의 안개 배율." });
+				Float({ "Afternoon level", "낮 안개량" }, "Conditions", "AfternoonLevel", Settings::condAfternoon, 0.0f, 4.0f, "%.2f",
+					{ "Radiation fog multiplier around midday (11:00-16:00). Set to 0 to clear daytime radiation fog.",
+						"한낮(11:00~16:00)의 안개 배율. 0으로 두면 낮 복사 안개가 걷힙니다." });
+				Float({ "Daytime evaporation", "낮 증발량" }, "Conditions", "Evaporation", Settings::condEvaporation, 0.0f, 2.0f, "%.2f",
+					{ "Subtracted from weaker fog during the day so dry ground clears before water and marshes.",
+						"낮에 옅은 안개부터 먼저 걷히게 빼는 값(마른 땅이 물가·늪보다 먼저 맑아짐)." });
+				Float({ "Random day chance", "무작위 날짜 확률" }, "Conditions", "RandomDayChance", Settings::condRandomDayChance, 0.0f, 1.0f, "%.2f",
+					{ "Share of calendar days with radiation fog (1 = every day, 0.4 = ~40% of days). Blends across 13:00-15:00; hot-spring and cold-water steam stay active. Needs Time & wind conditions enabled.",
+						"복사 안개가 끼는 날짜 비율 (1 = 매일, 0.4 = 약 40%). 13~15시에 부드럽게 바뀌며 온천·수면 증기는 유지됩니다. '시간·바람 조건 사용'이 켜져 있어야 적용됩니다." });
+				if (Settings::placement) {
+					Flag({ "Water, marshes & shores only", "물가·늪·해안에만 표시" }, "Placement", "WaterAndMarshOnly", Settings::placeWaterAndMarshOnly,
+						{ "Restricts outdoor radiation fog to lakes, rivers, sea, marshes and shores; hides dry-land fog, region bonuses, far land fog and basin pools.",
+							"호수·강·바다·늪·해안에만 야외 안개를 표시하고 마른 땅 안개·지역 가산·먼 육지 안개·웅덩이를 숨깁니다." });
+				} else {
+					UI::TextWrapped("%s", T({ "Water, marshes & shores only requires [Placement] Enable = 1 in GroundFog.ini.",
+											  "'물가·늪·해안에만 표시' 옵션은 GroundFog.ini의 [Placement] Enable = 1이 켜져 있어야 쓸 수 있습니다." }));
+				}
+			}
+			if (Header({ "Interior", "실내 안개" }, "HeaderInterior")) {
+				Flag({ "Enable (restart required)", "실내 안개 켜기 (재시작 필요)" }, "Interior", "Enable", Settings::interiorEnable,
+					{ "Draw ground fog in interior dungeons, caves, ruins and mines. Read at game start: restart the game after changing.",
+						"던전·동굴·유적·광산 등 실내에 바닥 안개를 그립니다. 게임 시작 시 적용되므로 바꾼 뒤 재시작하세요." });
+				{
+					int idx = std::clamp(Settings::interiorStyle - 1, 0, 2);
+					if (UI::Combo(Label({ "Style", "스타일" }, "InteriorStyle").c_str(), &idx,
+							T({ "1: Realistic cave\0002: Atmospheric (upper haze)\0003: Hybrid (default)\0\0",
+								"1: 실제 동굴식\0002: 분위기식 (상부 연무 포함)\0003: 혼합식 (기본값)\0\0" }), -1) &&
+						idx + 1 != Settings::interiorStyle) {
+						Settings::interiorStyle = idx + 1;
+						Settings::WriteValue("Interior", "Style", std::to_string(Settings::interiorStyle));
+					}
+					Hint({ "1 = thin floor, 0 dark glow; 2 = adds soft room-wide upper haze; 3 = balanced floor layer (default).",
+						"1 = 얇은 바닥·어둠 발광 없음, 2 = 방 전체 상부 연무 포함, 3 = 균형 잡힌 바닥층(기본값)." });
+				}
+				Flag({ "Residential cellars & crypts", "주거·공공 건물 지하실 허용" }, "Interior", "ResidentialFog", Settings::interiorResidentialFog,
+					{ "Allow fog in cellars and crypts of residential/civic cells while keeping lived-in rooms clear.",
+						"집·여관·신전의 생활 공간은 비워 두고 지하실과 납골당에만 안개를 허용합니다." });
+				Float({ "Density scale", "실내 밀도 배율" }, "Interior", "DensityScale", Settings::interiorDensityScale, 0.0f, 3.0f, "%.2f",
+					{ "Multiplies the indoor fog density across all cell kinds.", "모든 실내 종류의 안개 밀도에 곱해지는 배율." });
+				Float({ "Height scale", "실내 높이 배율" }, "Interior", "HeightScale", Settings::interiorHeightScale, 0.3f, 2.5f, "%.2f",
+					{ "Multiplies the indoor fog layer thickness across all cell kinds.", "모든 실내 종류의 안개 층 높이에 곱해지는 배율." });
+				Float({ "Vanilla mist suppression", "바닐라 안개 겹침 감쇠" }, "Interior", "VanillaMistSuppression", Settings::interiorVanillaMistSuppression, 0.0f, 1.0f, "%.2f",
+					{ "Thins ground fog inside authored vanilla mist boxes so overlapping mist does not over-brighten.",
+						"바닐라 안개(Mist) 상자가 있는 자리의 바닥 안개를 줄여 겹쳐 뿌얘지지 않게 합니다." });
 			}
 			if (Header({ "Debug", "디버그" }, "HeaderDebug")) {
 				Choice({ "Language", "언어" }, "General", "MenuLanguage", Settings::menuLanguage, { "English\0한국어\0\0", "English\0한국어\0\0" });

@@ -1,5 +1,11 @@
 #pragma once
 
+#include "LandTextureRules.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+
 // Player-centred grid of ground heights (land, raised to the water surface where there is water),
 // filled on the CPU with TES::GetLandHeight. Cells that could not be read stay "unknown" and are
 // asked again on later frames; the shader hides fog over unknown cells.
@@ -24,6 +30,24 @@ namespace Terrain
 		std::uint32_t worldspaceResets{ 0 };
 		std::uint64_t waterRaised{ 0 };       // queries where the water surface was above the land
 		float         waterRaiseMax{ 0.0f };  // largest water - land among them (units)
+		std::uint64_t surfaceSampled{ 0 };    // cells filled from LoadedLandData vertex blends
+		std::uint64_t surfacePending{ 0 };    // land cells waiting for loadedData
+		std::uint64_t surfaceRetries{ 0 };    // slow retry queries for pending surface cells
+		std::uint64_t surfFailNoCell{ 0 };    // SampleCellSurface: null cell
+		std::uint64_t surfFailNoLand{ 0 };    // SampleCellSurface: null land (GetLand & cellLand)
+		std::uint64_t surfFailNoLoaded{ 0 };  // SampleCellSurface: null loadedData
+		std::uint64_t surfFailEmptyTex{ 0 };  // SampleCellSurface: all quad base+overlay pointers null
+		std::uint64_t surfFailOob{ 0 };       // SampleCellSurface: local coords out of cell range
+		std::uint64_t surfFailInvalid{ 0 };   // SampleCellSurface: SampleQuadBlend returned valid=0
+	};
+
+	// Settings-independent metadata for each interned TESLandTexture (index 0 = default land texture).
+	struct TexEntry
+	{
+		std::string                     editorId;
+		std::string                     diffusePath;
+		std::string                     materialName;
+		LandTextureRules::SurfaceFamily family{ LandTextureRules::SurfaceFamily::kDefault };
 	};
 
 	// World position of grid cell (0, 0) and the spacing between cells, in game units.
@@ -50,8 +74,12 @@ namespace Terrain
 	// Min and max of known cells in Heights(), cached until the heights change; false if no cell is known.
 	bool                      HeightRange(float& a_lo, float& a_hi);
 	// Same layout: PlacementRules::Kind of each cell (land, marsh land, lake, river, marsh water, hot spring, sea).
-	std::span<const std::uint8_t> Kinds();
-	bool                      KindsDirty();   // kinds or heights changed since the last ClearKindsDirty
+	std::span<const std::uint8_t>              Kinds();
+	// Same layout: settings-free per-cell landscape texture blend (valid == 0 means pending/fallback or water).
+	std::span<const LandTextureRules::SurfaceCell> SurfaceCells();
+	// Interned LTEX table indexed by SurfaceCell::texIdx (render thread only; copy/evaluate before async worker).
+	std::span<const TexEntry>                  TexTable();
+	bool                      KindsDirty();   // kinds, surfaces or heights changed since the last ClearKindsDirty
 	void                      ClearKindsDirty();
 	std::uint32_t             Generation();   // changes when the grid is rebuilt from scratch or reset (new worldspace, size)
 	const Stats&              GetStats();

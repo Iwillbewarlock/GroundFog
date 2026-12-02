@@ -62,10 +62,12 @@ namespace RaymarchShaders
 		                        // z, w = the bound volume's clump and detail variance as sampled (NoiseVolume::Stats::var)
 		float flow2[4];         // x = TopClumps, y, z = the bound volume's 10th and 90th percentile of the mix (Stats::q10 / q90),
 		                        // w = BillowShade
-		float body[4];          // x = BodyProfile (Settings::bodyProfile, 2 since 0.4.2, 0 = the 0.4.1 cut; ProfileSpan), y = 1: far fog from half-res pass (FarFogHalfRes), z, w unused
+		float body[4];          // x = BodyProfile (Settings::bodyProfile, 2 since 0.4.2, 0 = the 0.4.1 cut; ProfileSpan), y = 1: far fog from half-res pass (FarFogHalfRes), z = indoorMode (1 = indoor point-load/cap/mask), w = indoorDarkAlphaCap
+		float indoor[4];        // indoor 1a (DESIGN-indoor-1a-draw.md section 4): x = floorFloor working-space (>0 Style 3 lower 35%, <0 Style 2 full layer, 0 Style 1), y = indoorRes (N), z = 1 if IndoorLightMask (t21) bound, w = indoorFade (0..1)
+		float stereo[4];        // x = eyeX (left pixel of the scene area in the target: 0 on SE/AE and VR left eye, eye width on VR right eye), yzw unused
 	};
 	inline constexpr int kMaxTubes = 24;   // = Streaks::kMaxRows and MAX_TUBES in the shader
-	static_assert(sizeof(RayCB) == 16 * (83 + 2 * kMaxTubes));
+	static_assert(sizeof(RayCB) == 16 * (85 + 2 * kMaxTubes));
 	inline constexpr int kMaxLocalLights = 16;
 
 	inline constexpr float kUpperSteepnessCpp = 1.0f;   // the HLSL kUpperSteepness (the tall layer's profile)
@@ -114,7 +116,9 @@ cbuffer RayCB : register(b0)
 	float4 Fluff3;         // xy = base wind, z = gust allowance (churn), w = BankDensity
 	float4 Flow;           // x = FlowNoise (0 = off), y = FlowNoiseSpeed, z, w = clump and detail variance (NoiseVolume::Stats)
 	float4 Flow2;          // x = TopClumps (0 = off), y, z = the noise mix's 10th / 90th percentile, w = BillowShade (0 = off)
-	float4 Body;           // x = BodyProfile (0 = the cut exponential of 0.4.1; 1 = roxorvic's soft top; 2 = the far tier's profile, the default)
+	float4 Body;           // x = BodyProfile (0 = the cut exponential of 0.4.1; 1 = roxorvic's soft top; 2 = the far tier's profile, the default), y = FarFogHalfRes, z = indoorMode, w = indoorDarkAlphaCap
+	float4 IndoorP;        // indoor 1a: x = floorFloor (>0 lower 35%, <0 full layer), y = indoorRes, z = IndoorLightMask bound, w = indoorFade
+	float4 Stereo;         // x = eyeX (target X offset of this eye's scene area; 0 on SE/AE and VR left eye), yzw unused
 };
 
 static const float kUnitsPerMetre = 70.0;
@@ -266,10 +270,27 @@ Texture2D<float2> VelCols    : register(t15);  // wind velocity (units/s) for ch
 Texture2D<float2> FogField   : register(t16);  // simulated fog (x = rho, y = delta) for settled-depth self-shadow; read when Fluff2.z > 0.5
 Texture2D<float2> NoiseCorr  : register(t18);  // FlowNoise: the bound volume's clump (R) and detail (G) correlation with itself shifted by
                                                // uv x one period (NoiseVolume::Stats::corr), texel (i, j) at shift (i, j) / size; read when Flow.x > 0.5
+Texture2D<uint>   IndoorLightMask : register(t21);   // indoor 1a: N x N R16_UINT per-texel 16-light visibility mask (read when Body.z > 0.5 && IndoorP.z > 0.5)
+Texture2D<float>  FlowGrad        : register(t22);   // precomputed 2D FlowGradient scalar (R16_FLOAT, CSFlowGrad; read when Fluff2.y > 1.5)
 SamplerState      LinearClamp : register(s0);
 SamplerComparisonState ShadowCmp : register(s1);      // less-equal comparison, linear
 SamplerState      LinearWrap  : register(s2);  // wrapping linear sampler for NoiseVol
 static const float kUpperSteepness = 1.0;      // gentler than the low layer: pooled fog and steam keep more density up high
+
+bool IsIndoor() { return Body.z > 0.5; }
+int2 IndoorCoord(float2 a_cuv)
+{
+	const int n = max((int)IndoorP.y, 1);
+	return clamp(int2(floor(a_cuv * (float)n)), int2(0, 0), int2(n - 1, n - 1));
+}
+float4 ReadColumns(float2 a_cuv)
+{
+	return IsIndoor() ? Columns.Load(int3(IndoorCoord(a_cuv), 0)) : Columns.SampleLevel(LinearClamp, a_cuv, 0);
+}
+float2 ReadUpperCols(float2 a_cuv)
+{
+	return IsIndoor() ? UpperCols.Load(int3(IndoorCoord(a_cuv), 0)) : UpperCols.SampleLevel(LinearClamp, a_cuv, 0);
+}
 
 // 3D volumetric shape constants (after roxorvic's Community Shaders fluid-field/fog-v3, GroundFogCS.hlsl, GPL-3.0, used with permission).
 static const float kFluffSpanXY    = 320.0;
@@ -308,25 +329,42 @@ static const float2 kFluffDetailFade = float2(160.0, 400.0);   // ... and the de
 float FlowCorrelation(float2 a_shift, float a_clumpFade, float a_detailFade)
 {
 	const float2 centre = 0.5 / kCorrTexels;   // texel (i, j) holds the shift (i, j) / size: its centre at + 0.5
-	float        rc = 0.0;
-	[branch] if (a_clumpFade > 0.0) rc = NoiseCorr.SampleLevel(LinearWrap, a_shift / kFluffSpanXY + centre, 0).r;
 	const bool   detailOn = a_detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);   // AutoBench "detail noise off" holds the detail at 0.5
+	float        rc = 0.0;
 	float        rd = 0.0;
-	[branch] if (detailOn) rd = NoiseCorr.SampleLevel(LinearWrap, a_shift * (kDetailScale / kFluffSpanXY) + centre, 0).g;
+	[branch] if (Fluff2.x > 1.5) {
+		// NoiseOneFetch: both R (clump) and G (baked detail) share the same clump tile period, so 1 fetch reads both.
+		if (a_clumpFade > 0.0 || detailOn) {
+			const float2 corr = NoiseCorr.SampleLevel(LinearWrap, a_shift / kFluffSpanXY + centre, 0).rg;
+			if (a_clumpFade > 0.0) rc = corr.r;
+			if (detailOn) rd = corr.g;
+		}
+	} else {
+		[branch] if (a_clumpFade > 0.0) rc = NoiseCorr.SampleLevel(LinearWrap, a_shift / kFluffSpanXY + centre, 0).r;
+		[branch] if (detailOn) rd = NoiseCorr.SampleLevel(LinearWrap, a_shift * (kDetailScale / kFluffSpanXY) + centre, 0).g;
+	}
 	const float  vc = 0.36 * Flow.z * a_clumpFade * a_clumpFade;
 	const float  vd = detailOn ? 0.16 * Flow.w * a_detailFade * a_detailFade : 0.0;
 	return (vc * rc + vd * rd) / max(vc + vd, 1e-8);
 }
 
 // The two-scale noise (clumps 0.6 + fine detail 0.4) at volume position a_p, the detail and then the clumps faded toward
-// 0.5 for long march steps (no far shimmer).
+// 0.5 for long march steps (no far shimmer). Fluff2.x > 1.5 uses roxorvic NOISE_ONE_FETCH (1 3D read for both channels).
 float FluffNoiseAt(float3 a_p, float a_clumpFade, float a_detailFade)
 {
+	const bool detailOn = a_detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);
+	[branch] if (Fluff2.x > 1.5) {
+		if (a_clumpFade <= 0.0 && !detailOn) return 0.5;
+		const float2 ng = NoiseVol.SampleLevel(LinearWrap, a_p, 0).rg;
+		const float  c = a_clumpFade > 0.0 ? lerp(0.5, ng.r, a_clumpFade) : 0.5;
+		const float  d = detailOn ? lerp(0.5, ng.g, a_detailFade) : 0.5;
+		return c * 0.6 + d * 0.4;
+	}
 	float c = 0.5;
 	[branch] if (a_clumpFade > 0.0) c = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p, 0).r, a_clumpFade);
 	// AutoBench "detail noise off" (Tune2.w bit 1): what the second volume read costs
 	float d = 0.5;
-	[branch] if (a_detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5)) d = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p * kDetailScale + 0.13, 0).g, a_detailFade);
+	[branch] if (detailOn) d = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p * kDetailScale + 0.13, 0).g, a_detailFade);
 	return c * 0.6 + d * 0.4;
 }
 
@@ -352,6 +390,7 @@ float FluffNoiseAt(float3 a_p, float a_clumpFade, float a_detailFade)
 float FlowGradient(float2 a_cuv, float2 a_vel)
 {
 	if (!(Fluff2.y > 0.5)) return 0.0;   // no velocity field: the air is the base wind everywhere
+	[branch] if (Fluff2.y > 1.5) return FlowGrad.SampleLevel(LinearClamp, a_cuv, 0);   // precomputed by CSFlowGrad (t22)
 	float w, h;
 	VelCols.GetDimensions(w, h);
 	const float2 du = float2(1.0 / max(w, 1.0), 1.0 / max(h, 1.0));
@@ -539,6 +578,12 @@ float MarchJitter(float2 p)
 // works), so every 2 x 2 texel group tends to hold both a leaf and what is behind it; the
 // composite already picks taps by distance. The block can be 5 pixels wide where z is not a whole number. Ties (the sky,
 // any block at one depth) keep the lower-right pixel, which the temporal pass's NearestMarchTexel assumes (Codex review).
+// Target-space depth read from an eye-local pixel coordinate (Stereo.x = 0 on SE/AE and VR left eye; eye width on VR right eye).
+float ReadSceneDepth(int2 px)
+{
+	return SceneDepth.Load(int3(px + int2((int)Stereo.x, 0), 0));
+}
+
 int2 MarchSourcePixel(float2 a_low)
 {
 	const int2 fixedPx = int2(min(a_low * LowRes.z, DepthP.zw - 1.0));
@@ -548,10 +593,10 @@ int2 MarchSourcePixel(float2 a_low)
 	const int2 hi = max(min(int2(floor(float2(t + 1) * LowRes.z)), int2(DepthP.zw)) - 1, lo);
 	const bool wantMin = ((t.x + t.y) & 1) == 0;
 	int2  best = clamp(fixedPx, lo, hi);
-	float bestD = SceneDepth.Load(int3(best, 0));
+	float bestD = ReadSceneDepth(best);
 	[loop] for (int y = lo.y; y <= hi.y; ++y) {
 		[loop] for (int x = lo.x; x <= hi.x; ++x) {
-			const float d = SceneDepth.Load(int3(x, y, 0));
+			const float d = ReadSceneDepth(int2(x, y));
 			if (wantMin ? d < bestD : d > bestD) {
 				bestD = d;
 				best = int2(x, y);
@@ -569,9 +614,11 @@ float3 EyeRel()
 }
 
 // Ray from the eye through pixel px: direction and distance to the scene surface (1e9 for an infinite far plane).
+// px counts from the scene area's own corner (DepthP.zw is its size); Body.z is where that area starts in the
+// target, so one eye of Skyrim VR's side-by-side target reads its own half of the depth buffer.
 void PixelRay(int2 px, float3 eye, out float3 dir, out float sceneDist)
 {
-	const float  d = SceneDepth.Load(int3(px, 0));
+	const float  d = ReadSceneDepth(px);
 	const float2 ndc = float2((px.x + 0.5) / DepthP.z * 2.0 - 1.0, 1.0 - (px.y + 0.5) / DepthP.w * 2.0);
 	const float4 farH = mul(float4(ndc, d, 1.0), InvViewProj);
 	if (farH.w > 1e-6) {
@@ -1038,9 +1085,9 @@ float FogSigmaAt(float3 a_w)
 {
 	const float2 cuv = (a_w.xy - Field.xy) / Field.z;
 	if (Field.w < 0.5 || any(cuv < 0.0) || any(cuv > 1.0)) return 0.0;
-	const float4 col = Columns.SampleLevel(LinearClamp, cuv, 0);
+	const float4 col = ReadColumns(cuv);
 	if (col.w < 0.05) return 0.0;
-	const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
+	const float2 up = ReadUpperCols(cuv);
 	const float  ground = col.z / col.w;
 	const float  h = a_w.z - ground;
 	if (h < -1.0) return 0.0;   // under the ground
@@ -1075,12 +1122,12 @@ float GlowSigmaAt(float3 a_w)
 	const float2 cuv = (a_w.xy - Field.xy) / Field.z;
 	float        s = 0.0;
 	[branch] if (Field.w >= 0.5 && all(cuv >= 0.0) && all(cuv <= 1.0)) {
-		const float4 col = Columns.SampleLevel(LinearClamp, cuv, 0);
+		const float4 col = ReadColumns(cuv);
 		if (col.w >= 0.05) {
 			const float ground = col.z / col.w;
 			const float h = a_w.z - ground;
 			[branch] if (h >= -1.0) {
-				const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
+				const float2 up = ReadUpperCols(cuv);
 				if (col.x >= 1.0 && col.y > 0.0 && h < col.x * kFluffReachMax) {
 					const float baseSigma = col.w * col.y / (col.x / kUnitsPerMetre);
 					// 0 under the band, 1 from the plain top up (smoothstep's own ends; col.x >= 1, so the band is not empty)
@@ -1188,8 +1235,29 @@ float3 LocalGlowFog(float3 eye, float3 dir, float dist, float aF)
 		const float dth = (th1 - th0) / kGlowSamples;
 		float       acc = 0.0;
 		[loop] for (int j = 0; j < kGlowSamples; ++j) {
-			const float t = tc + aa * tan(th0 + (j + 0.5) * dth);
-			const float sigma = GlowSigmaAt(origin + dir * t) * (1.0 - InTubeAt(t));
+			const float  t = tc + aa * tan(th0 + (j + 0.5) * dth);
+			const float3 sampleW = origin + dir * t;
+			float        vis = 1.0;
+			[branch] if (IsIndoor() && IndoorP.z > 0.5) {
+				const float2 scuv = (sampleW.xy - Field.xy) / Field.z;
+				if (all(scuv >= 0.0) && all(scuv <= 1.0)) {
+					const int2   ic = IndoorCoord(scuv);
+					const float  texel = Field.z / max(IndoorP.y, 1.0);
+					const float2 txy = Field.xy + (float2(ic) + 0.5) * texel;
+					const float2 lxy = PosAdjust.xy + LightPos[i].xy;
+					const float  maxR = 3.0 * max(LightInfo.z, 0.25) * max(LightPos[i].w, 1.0) + texel;
+					const float2 dxy = txy - lxy;
+					if (dot(dxy, dxy) <= maxR * maxR) {
+						const uint mask = IndoorLightMask.Load(int3(ic, 0));
+						vis = ((mask >> (uint)i) & 1u) != 0u ? 1.0 : 0.0;
+					} else {
+						vis = 0.0;
+					}
+				} else {
+					vis = 0.0;
+				}
+			}
+			const float sigma = vis > 0.5 ? GlowSigmaAt(sampleW) * (1.0 - InTubeAt(t)) : 0.0;
 			acc += sigma * exp(logClear * saturate((t - tA) / span));
 		}
 		const float fade = 1.0 - smoothstep(R, 3.0 * R, sqrt(h2));
@@ -1307,9 +1375,9 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 		const float  t = ta + jitter * stepLen;
 		const float3 world = origin + dir * t;
 		const float2 cuv = (world.xy - Field.xy) / Field.z;
-		const float4 col = Columns.SampleLevel(LinearClamp, cuv, 0);
+		const float4 col = ReadColumns(cuv);
 		if (col.w < 0.05) continue;
-		const float2 up = UpperCols.SampleLevel(LinearClamp, cuv, 0);
+		const float2 up = ReadUpperCols(cuv);
 		const float ground = col.z / col.w;
 		const float ha = origin.z + dir.z * ta - ground;
 		const float hb = ha + dz;
@@ -1411,7 +1479,11 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			break;
 		}
 	}
-	const float fog = 1.0 - transmit;
+	float fog = 1.0 - transmit;
+	if (IsIndoor()) {
+		// Cap first, then multiply by 0.3s fade so dark rooms fade smoothly over the full 300 ms instead of saturating early (GPT review #5)
+		fog = min(fog, saturate(Body.w)) * saturate(IndoorP.w);
+	}
 	float       bright = sumWeight > 1e-5 ? sumBright / sumWeight : 0.0;
 	const float meanDist = sumWeight > 1e-5 ? sumDist / sumWeight : sceneDist;
 	// Scene shadows ([Render] SceneShadow = ShadowUse.w, 0 = off; A1, 2026-11-21): trees, terrain and actors shading the
@@ -2094,7 +2166,7 @@ float4 CompositeM(int2 full, float2 noisePos)
 	const bool glowTex = LightInfo.x > 0.5 && LightInfo.w > 0.5;
 	const bool farTex = Body.y > 0.5;
 	// Match SkyPixel(full) exactly (raw depth clear value, not dist >= 1e8, so finite far planes never mix sky and land).
-	const float myDepthRaw = SceneDepth.Load(int3(full, 0));
+	const float myDepthRaw = ReadSceneDepth(full);
 	const bool  mySky = DepthP.y < 0.0 ? myDepthRaw >= 1.0 - 1e-7 : myDepthRaw <= 1e-7;
 	float3 sumG = 0.0;   // the glow of the taps at this pixel's distance
 	float4 sumFar = 0.0;
@@ -2837,7 +2909,7 @@ float3 HeightFogColour(float tau, float L)
 // DepthP.y < 0: depth grows with distance (far plane at 1); otherwise it is reversed (far plane at 0).
 bool SkyPixel(int2 full)
 {
-	const float depthRaw = SceneDepth.Load(int3(full, 0));
+	const float depthRaw = ReadSceneDepth(full);
 	return DepthP.y < 0.0 ? depthRaw >= 1.0 - 1e-7 : depthRaw <= 1e-7;
 }
 )"
@@ -2853,7 +2925,7 @@ Texture2D<float> ReliefCols : register(t7);
 // Layered front to back: wind field fog, far ground layer, height fog: alpha = 1 - (1 - aF)(1 - aG)(1 - aH).
 float4 CompositeOut(float4 m, int2 full)
 {
-	const float aF = saturate(m.x);
+	const float aF = IsIndoor() ? min(saturate(m.x), saturate(Body.w) * saturate(IndoorP.w)) : saturate(m.x);
 	const float3 eye = EyeRel();
 	float3 dir;
 	float  dist;
@@ -2920,6 +2992,22 @@ float4 CompositeOut(float4 m, int2 full)
 	if (!(a >= 1e-3)) return float4(0.0, 0.0, 0.0, 0.0);
 	if (FogP.w > 0.5 && FogP.w < 1.5) return float4(1.0, 0.0, 1.0, 0.5 * step(0.01, aF));   // debug: magenta where the field fog is
 	float3 cF = FogColour(m);
+	if (IsIndoor()) {
+		if (Field.w > 0.5) {
+			const float3 pm = PosAdjust.xyz + eye + dir * m.z;
+			const float2 rcuv = (pm.xy - Field.xy) / Field.z;
+			if (all(rcuv >= 0.0) && all(rcuv <= 1.0)) {
+				const float open = saturate(ReliefCols.Load(int3(IndoorCoord(rcuv), 0)));
+				cF *= lerp(0.50, 1.0, open);
+			}
+		}
+		if (IndoorP.x != 0.0) {
+			// Style 3 (> 0): working-space floor lift only in lower 35% of layer height (<= 1.5/255 sRGB);
+			// Style 2 (< 0): soft room-wide silhouette lift across the layer.
+			const float lift = IndoorP.x > 0.0 ? (IndoorP.x * (1.0 - smoothstep(0.0, 0.35, saturate(m.y)))) : (-IndoorP.x);
+			cF = max(cF, float3(lift, lift, lift));
+		}
+	}
 	if (ColorHigh.w > 0.0 && Field.w > 0.5) {
 		// read where this pixel's field fog lies along its ray (m.z, the absorption-weighted distance)
 		const float3 pm = PosAdjust.xyz + eye + dir * m.z;
@@ -3049,7 +3137,7 @@ Texture2D<float4> NoMatchMarch  : register(t2);    // the march the composite re
 Texture2D<float>  NoMatchFarLit : register(t20);   // FarFogHalfRes: sign encodes SkyPixel of each low-res tap
 float4 main(VSOut i) : SV_TARGET
 {
-	const int2   full = int2(i.pos.xy);
+	const int2   full = int2(i.pos.xy) - int2((int)Stereo.x, 0);
 	const float  myDist = SceneDistance(full);
 	const float2 lowPos = (float2(full) + 0.5) / LowRes.z - 0.5;
 	const bool   tent = Tune.y > 0.5;
@@ -3057,7 +3145,7 @@ float4 main(VSOut i) : SV_TARGET
 	const float  edgeTol = Fluff.w > 0.0 ? Fluff.w : 0.15;
 	const bool   farTex = Body.y > 0.5;
 	const float  farTol = min(edgeTol, 0.06);
-	const float  myDepthRaw = SceneDepth.Load(int3(full, 0));
+	const float  myDepthRaw = ReadSceneDepth(full);
 	const bool   mySky = DepthP.y < 0.0 ? myDepthRaw >= 1.0 - 1e-7 : myDepthRaw <= 1e-7;
 	// CompositeM's weights and its threshold (including FarFogHalfRes strict sky/depth match when Body.y > 0.5)
 	float wsum = 0.0;
@@ -3251,6 +3339,9 @@ float4 main(VSOut i) : SV_TARGET
 	const float a = TemporalP.x;
 	float4      o;
 	o.x = lerp(hx, c.x, a);
+	if (IsIndoor()) {
+		o.x = min(o.x, saturate(Body.w) * saturate(IndoorP.w));   // enforce indoor darkAlphaCap after temporal blend (GPT review #2)
+	}
 	// brightness and fog distance weighted by fog amount, as everywhere else; the history's by the fog it really held
 	// (not the clamped amount), so an empty history adds no brightness or distance of its own (Codex review 2026-11-16)
 	const float wh = (1.0 - a) * min(hx, hs.x);
@@ -3267,11 +3358,13 @@ float4 main(VSOut i) : SV_TARGET
 #endif
 float4 main(VSOut i) : SV_TARGET
 {
+	const int2   px = int2(i.pos.xy) - int2((int)Stereo.x, 0);   // target pixel -> pixel of the scene area
+	const float2 noisePos = float2(px) + 0.5;                  // eye-local noise so both VR eyes share the same pattern
 #if GROUNDFOG_SPLIT_PASS == 0
-	if (FogP.w > 3.5 && FogP.w < 4.5) return ShadowDebugOut(int2(i.pos.xy));
+	if (FogP.w > 3.5 && FogP.w < 4.5) return ShadowDebugOut(px);
 #endif
 #if GROUNDFOG_SPLIT_PASS == 1
-	const float4 m = CompositeM(int2(i.pos.xy), i.pos.xy);
+	const float4 m = CompositeM(px, noisePos);
 #if GROUNDFOG_FAR_HALF
 	if (gSplitNoMatch || gFarOwn > 0.5) {
 #else
@@ -3280,12 +3373,12 @@ float4 main(VSOut i) : SV_TARGET
 		discard;
 		return float4(0.0, 0.0, 0.0, 0.0);   // discard alone may keep the lane running through CompositeOut (reviewer, Neon 2026-11-22)
 	}
-	const float4 o = CompositeOut(m, int2(i.pos.xy));
+	const float4 o = CompositeOut(m, px);
 	// the light pass marks every pixel it keeps: where the one pass discards (alpha 0 or NaN) it writes 0, which the blend
 	// (SRC_ALPHA / INV_SRC_ALPHA, alpha ZERO / ONE) turns into the scene as it was; rgb 0, so no NaN reaches the blend
 	return o.a > 0.0 ? o : float4(0.0, 0.0, 0.0, 0.0);
 #else
-	const float4 o = CompositeOut(CompositeM(int2(i.pos.xy), i.pos.xy), int2(i.pos.xy));
+	const float4 o = CompositeOut(CompositeM(px, noisePos), px);
 	if (!(o.a > 0.0)) discard;
 	return o;
 #endif
@@ -3323,19 +3416,20 @@ void main(uint3 t : SV_GroupThreadID)
 	const uint i = t.y * kCols + t.x;
 	const uint b = i * kSlots;
 	const int2 px = int2((float2(t.xy) + 0.5) / float2(kCols, kRows) * DepthP.zw);
+	const int3 tp = int3(px + int2((int)Stereo.x, 0), 0);   // the same pixel in the target (see ReadSceneDepth)
 	if (ProbeP.x > 0.5) {
-		ProbeOut[b + 7] = SceneTex.Load(int3(px, 0));
+		ProbeOut[b + 7] = SceneTex.Load(tp);
 		return;
 	}
 	const float3 eye = EyeRel();
 	float3 dir;
 	float  dist;
 	PixelRay(px, eye, dir, dist);
-	const float  d = SceneDepth.Load(int3(px, 0));
+	const float  d = ReadSceneDepth(px);
 	const float3 world = PosAdjust.xyz + eye + dir * min(dist, 1e6);
 	const float2 cuv = (world.xy - Field.xy) / Field.z;
 	const bool   inField = all(cuv >= 0.0) && all(cuv <= 1.0) && dist < 1e6;
-	const float4 col = inField ? Columns.SampleLevel(LinearClamp, cuv, 0) : float4(0.0, 0.0, 0.0, 0.0);
+	const float4 col = inField ? ReadColumns(cuv) : float4(0.0, 0.0, 0.0, 0.0);
 	const float4 c = CompositeM(px, float2(px) + 0.5);
 	ProbeOut[b + 0] = float4(float2(px), d, dist);
 	float brightP, meanP;
@@ -3344,7 +3438,7 @@ void main(uint3 t : SV_GroupThreadID)
 	ProbeOut[b + 3] = col;
 	ProbeOut[b + 4] = MarchPixel(px, float2(px) + 0.5, (int)Box.w);
 	ProbeOut[b + 5] = FogP.w > 3.5 && FogP.w < 4.5 ? ShadowDebugOut(px) : CompositeOut(c, px);   // as the composite draws it (Codex review 2026-11-17)
-	ProbeOut[b + 6] = SceneTex.Load(int3(px, 0));
+	ProbeOut[b + 6] = SceneTex.Load(tp);
 	ProbeOut[b + 7] = float4(0.0, 0.0, 0.0, 0.0);
 	{
 		// x = 1 on the sky (the composite gives it no far layer), y = the far layer's optical depth as the composite has it.

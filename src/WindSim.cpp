@@ -19,7 +19,7 @@ namespace
 	}
 
 	constexpr const char* kEntries[] = { "CSShift", "CSWall", "CSCurl", "CSForce", "CSAdvectVel", "CSDivergence",
-		"CSPressure", "CSSubtract", "CSAdvectFog", "CSLandCache", "CSColumn" };
+		"CSPressure", "CSSubtract", "CSAdvectFog", "CSLandCache", "CSIndoorLand", "CSColumn", "CSFlowGrad" };
 
 	constexpr UINT kSrvSlots = ComputeGuard::kSrvSlots;
 	constexpr UINT kUavSlots = ComputeGuard::kUavSlots;
@@ -115,6 +115,7 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _column) &&
 	     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _upper) &&
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _relief) &&   // typed R16 UAV, as _wall and _curl
+	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _flowGrad) && // precomputed 2D FlowGradient scalar
 	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _landCache);
 	if (!ok) {
 		a_error = "texture, buffer or sampler creation failed";
@@ -122,6 +123,8 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 		return false;
 	}
 	_landCacheValid = false;
+	_wallCacheValid = false;
+	_indoorLandReady = false;
 	_landCacheHits = 0;
 	_landCacheMisses = 0;
 	_ready = true;
@@ -145,8 +148,11 @@ void WindSim::Release()
 	ReleaseTarget(_column);
 	ReleaseTarget(_upper);
 	ReleaseTarget(_relief);
+	ReleaseTarget(_flowGrad);
 	ReleaseTarget(_landCache);
 	_landCacheValid = false;
+	_wallCacheValid = false;
+	_indoorLandReady = false;
 	_ready = false;
 	++_colRevision;
 }
@@ -183,44 +189,50 @@ void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 	a_ctx->ClearUnorderedAccessViewFloat(_column.uav, zero);
 	a_ctx->ClearUnorderedAccessViewFloat(_upper.uav, zero);
 	a_ctx->ClearUnorderedAccessViewFloat(_relief.uav, zero);
+	a_ctx->ClearUnorderedAccessViewFloat(_flowGrad.uav, zero);
 	_landCacheValid = false;
+	_wallCacheValid = false;
+	_indoorLandReady = false;
 	++_colRevision;
 }
 
 void WindSim::BuildColumns(ID3D11DeviceContext* a_ctx, ID3D11ShaderResourceView* a_heights, float a_thickness, float a_time,
 	float a_travelX, float a_travelY, ID3D11ShaderResourceView* a_place, std::array<float, 4> a_placeParams, std::array<float, 4> a_steamParams,
 	std::array<float, 4> a_placeGrid, std::array<float, 4> a_look, ID3D11ShaderResourceView* a_coarse, std::array<float, 4> a_coarseGrid,
-	std::array<float, 4> a_coarseParams, std::uint64_t a_heightRev)
+	std::array<float, 4> a_coarseParams, std::uint64_t a_heightRev, bool a_indoor)
 {
 	if (!_ready) {
 		return;
 	}
 	const ComputeGuard guard(a_ctx);
 	_lastCb.heightGrid[3] = a_heights ? 1.0f : 0.0f;
+	_lastCb.pushHead[2] = a_indoor ? 1.0f : 0.0f;
 	a_ctx->UpdateSubresource(_cb, 0, nullptr, &_lastCb, 0, 0);
 
-	// Rebuild _landCache only when height texture, grid placement, or wallSlope changed (a_heightRev == 0 forces rebuild).
-	LandCacheKey key{};
-	key.heights = a_heights;
-	key.heightRev = a_heightRev;
-	key.res = _res;
-	for (std::size_t i = 0; i < 4; ++i) {
-		key.grid[i] = _lastCb.grid[i];
-		key.heightGrid[i] = _lastCb.heightGrid[i];
-	}
-	key.heightSize = _lastCb.shift[3];
-	key.wallSlope = _lastCb.counts[2];
-	const bool cacheHit = _landCacheValid && a_heightRev != 0 && key == _landKey;
-	if (!cacheHit) {
-		a_ctx->CSSetConstantBuffers(0, 1, &_cb);
-		a_ctx->CSSetShaderResources(6, 1, &a_heights);
-		a_ctx->CSSetUnorderedAccessViews(4, 1, &_landCache.uav, nullptr);
-		Run(a_ctx, kLandCache);   // Run unbinds all SRV/UAV slots before CSColumn binds its own inputs
-		_landKey = key;
-		_landCacheValid = (a_heightRev != 0);
-		++_landCacheMisses;
-	} else {
-		++_landCacheHits;
+	if (!a_indoor) {
+		// Rebuild _landCache only when height texture, grid placement, or wallSlope changed (a_heightRev == 0 forces rebuild).
+		LandCacheKey key{};
+		key.heights = a_heights;
+		key.heightRev = a_heightRev;
+		key.res = _res;
+		for (std::size_t i = 0; i < 4; ++i) {
+			key.grid[i] = _lastCb.grid[i];
+			key.heightGrid[i] = _lastCb.heightGrid[i];
+		}
+		key.heightSize = _lastCb.shift[3];
+		key.wallSlope = _lastCb.counts[2];
+		const bool cacheHit = _landCacheValid && a_heightRev != 0 && key == _landKey;
+		if (!cacheHit) {
+			a_ctx->CSSetConstantBuffers(0, 1, &_cb);
+			a_ctx->CSSetShaderResources(6, 1, &a_heights);
+			a_ctx->CSSetUnorderedAccessViews(4, 1, &_landCache.uav, nullptr);
+			Run(a_ctx, kLandCache);   // Run unbinds all SRV/UAV slots before CSColumn binds its own inputs
+			_landKey = key;
+			_landCacheValid = (a_heightRev != 0);
+			++_landCacheMisses;
+		} else {
+			++_landCacheHits;
+		}
 	}
 
 	SetIter(a_ctx, a_thickness, a_time, a_travelX, a_travelY);
@@ -284,16 +296,42 @@ void WindSim::Shift(ID3D11DeviceContext* a_ctx, int a_sx, int a_sy)
 	ShiftOne(a_ctx, _fog, _fogCur, { 1, 0, 0, 0 });   // rho 1, delta 0 (w must stay 0: fill, not edge copy); pressure is not carried between frames
 	_lastCb.shift[0] = _lastCb.shift[1] = 0.0f;
 	_landCacheValid = false;
+	_wallCacheValid = false;
+}
+
+void WindSim::UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_floorZ,
+	ID3D11ShaderResourceView* a_floorMeta)
+{
+	if (!_ready || !a_floorZ || !a_floorMeta) {
+		return;
+	}
+	const ComputeGuard guard(a_ctx);
+	WindShaders::SimCB cb = a_cb;
+	cb.grid[3] = static_cast<float>(_res);
+	cb.pushHead[2] = 1.0f;
+	// Keep only Grid.xyzw in _lastCb so a paused-frame indoor upload provides valid coordinates to BuildColumns
+	// without zeroing the remaining SimCB fields (Claude review #5).
+	for (int i = 0; i < 4; ++i) _lastCb.grid[i] = cb.grid[i];
+	a_ctx->UpdateSubresource(_cb, 0, nullptr, &cb, 0, 0);
+	a_ctx->CSSetConstantBuffers(0, 1, &_cb);
+	a_ctx->CSSetShaderResources(6, 1, &a_floorZ);
+	a_ctx->CSSetShaderResources(8, 1, &a_floorMeta);
+	a_ctx->CSSetUnorderedAccessViews(4, 1, &_landCache.uav, nullptr);
+	a_ctx->CSSetUnorderedAccessViews(2, 1, &_wall.uav, nullptr);
+	Run(a_ctx, kIndoorLand);
+	_indoorLandReady = true;
+	_landCacheValid = false;   // force outdoor CSLandCache / CSWall rebuild if we later return outdoors
+	_wallCacheValid = false;
 }
 
 void WindSim::Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
-	int a_pressureIterations)
+	int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits, std::uint64_t a_heightRev)
 {
-	StepMulti(a_ctx, &a_cb, 1, a_heights, a_pressureIterations);
+	StepMulti(a_ctx, &a_cb, 1, a_heights, a_pressureIterations, a_sideBits, a_heightRev);
 }
 
 void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_cbs, int a_count, ID3D11ShaderResourceView* a_heights,
-	int a_pressureIterations)
+	int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits, std::uint64_t a_heightRev)
 {
 	if (!_ready || !a_cbs || a_count <= 0) {
 		return;
@@ -309,18 +347,42 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 	for (int s = 0; s < a_count; ++s) {
 		_lastCb = a_cbs[s];
 		_lastCb.grid[3] = static_cast<float>(_res);
-		_lastCb.heightGrid[3] = a_heights ? _lastCb.heightGrid[3] : 0.0f;
+		const bool indoor = _lastCb.pushHead[2] > 0.5f;
+		_lastCb.heightGrid[3] = (!indoor && a_heights) ? _lastCb.heightGrid[3] : 0.0f;
 		a_ctx->UpdateSubresource(_cb, 0, nullptr, &_lastCb, 0, 0);
 
-		// walls: heights, grid, and wallSlope do not change between substeps of one frame
-		if (s == 0) {
-			srv(6, a_heights);
-			uav(2, _wall.uav);
-			Run(a_ctx, kWall);
+		// Outdoor walls: heights, grid, and wallSlope do not change between substeps or frames with the same heightRev.
+		// Indoor mode populates _wall once via UpdateIndoorLand() and skips CSWall here.
+		if (s == 0 && !indoor) {
+			LandCacheKey wkey{};
+			wkey.heights = a_heights;
+			wkey.heightRev = a_heightRev;
+			wkey.res = _res;
+			for (std::size_t i = 0; i < 4; ++i) {
+				wkey.grid[i] = _lastCb.grid[i];
+				wkey.heightGrid[i] = _lastCb.heightGrid[i];
+			}
+			wkey.heightSize = _lastCb.shift[3];
+			wkey.wallSlope = _lastCb.counts[2];
+			const bool wallHit = _wallCacheValid && a_heightRev != 0 && wkey == _wallKey;
+			if (!wallHit) {
+				srv(6, a_heights);
+				uav(2, _wall.uav);
+				Run(a_ctx, kWall);
+				_wallKey = wkey;
+				_wallCacheValid = (a_heightRev != 0);
+				++_wallCacheMisses;
+			} else {
+				++_wallCacheHits;
+			}
 		}
 
 		// curl
 		srv(0, _vel[_velCur].srv);
+		if (indoor) {
+			srv(4, _wall.srv);
+			srv(10, a_sideBits);
+		}
 		uav(2, _curl.uav);
 		Run(a_ctx, kCurl);
 
@@ -328,6 +390,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		srv(0, _vel[_velCur].srv);
 		srv(4, _wall.srv);
 		srv(5, _curl.srv);
+		if (indoor) srv(10, a_sideBits);
 		uav(0, _vel[1 - _velCur].uav);
 		Run(a_ctx, kForce);
 		_velCur = 1 - _velCur;
@@ -335,6 +398,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		// advect velocity
 		srv(0, _vel[_velCur].srv);
 		srv(4, _wall.srv);
+		if (indoor) srv(10, a_sideBits);
 		uav(0, _vel[1 - _velCur].uav);
 		Run(a_ctx, kAdvectVel);
 		_velCur = 1 - _velCur;
@@ -342,17 +406,19 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		// divergence (with blast sources)
 		srv(0, _vel[_velCur].srv);
 		srv(4, _wall.srv);
+		if (indoor) srv(10, a_sideBits);
 		uav(3, _div.uav);
 		Run(a_ctx, kDivergence);
 
-		// pressure: Jacobi from a zero guess every frame (GPU Gems 1 ch. 38). Keep shader, _div, and _wall bound
-		// across iterations and only swap the pressure ping-pong slot 2 (uav null -> srv cur -> uav next -> Dispatch).
+		// pressure: Jacobi from a zero guess every frame (GPU Gems 1 ch. 38). Keep shader, _div, _wall, and (indoor)
+		// SideBits bound across iterations and only swap the pressure ping-pong slot 2.
 		const float zero[4]{ 0, 0, 0, 0 };
 		a_ctx->ClearUnorderedAccessViewFloat(_pressure[_pressureCur].uav, zero);
 		if (a_pressureIterations > 0) {
 			a_ctx->CSSetShader(_cs[kPressure], nullptr, 0);
 			srv(3, _div.srv);
 			srv(4, _wall.srv);
+			if (indoor) srv(10, a_sideBits);
 			ID3D11UnorderedAccessView* noUav = nullptr;
 			for (int i = 0; i < a_pressureIterations; ++i) {
 				if (i > 0) a_ctx->CSSetUnorderedAccessViews(2, 1, &noUav, nullptr);
@@ -368,6 +434,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		srv(0, _vel[_velCur].srv);
 		srv(2, _pressure[_pressureCur].srv);
 		srv(4, _wall.srv);
+		if (indoor) srv(10, a_sideBits);
 		uav(0, _vel[1 - _velCur].uav);
 		Run(a_ctx, kSubtract);
 		_velCur = 1 - _velCur;
@@ -376,8 +443,16 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		srv(0, _vel[_velCur].srv);
 		srv(1, _fog[_fogCur].srv);
 		srv(4, _wall.srv);
+		if (indoor) srv(10, a_sideBits);
 		uav(1, _fog[1 - _fogCur].uav);
 		Run(a_ctx, kAdvectFog);
 		_fogCur = 1 - _fogCur;
+
+		// precompute 2D FlowGradient once per frame on the final projected velocity (outdoors & indoors alike)
+		if (s == a_count - 1) {
+			srv(0, _vel[_velCur].srv);
+			uav(2, _flowGrad.uav);
+			Run(a_ctx, kFlowGrad);
+		}
 	}
 }

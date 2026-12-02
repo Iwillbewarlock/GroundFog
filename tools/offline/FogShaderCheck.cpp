@@ -9,6 +9,7 @@
 //      the fog columns and the screen raymarch on WARP, and the CPU rules they use.
 
 #include "CallScan.h"
+#include "FogConditions.h"
 #include "FogLight.h"
 #include "GridMath.h"
 
@@ -334,6 +335,103 @@ namespace
 			"purp (" + std::to_string(purp[0]) + "," + std::to_string(purp[1]) + "," + std::to_string(purp[2]) + ") gain " + std::to_string(gPurp) +
 				", bluePeak B/Y " + std::to_string(bluePeakOnly[2] / 0.0722f) +
 				", negG (" + std::to_string(neg[0]) + "," + std::to_string(neg[1]) + "," + std::to_string(neg[2]) + ")");
+		// Regression (2026-12-02 rain orange bug + black-ambient w=0 preservation):
+		// WeatherSunShare attenuates direct sun in rain/snow/cloud, and black ambient with w=0 must stay neutral grey (never resurrect sun hue).
+		const float wsRain = FogLight::WeatherSunShare(true, false, true, false, true);
+		const float wsSnow = FogLight::WeatherSunShare(false, true, true, false, true);
+		const float wsCloud = FogLight::WeatherSunShare(false, false, true, false, true);
+		const float wsClear = FogLight::WeatherSunShare(false, false, false, true, true);
+		const float wsNone = FogLight::WeatherSunShare(false, false, false, false, true);
+		const float wsNull = FogLight::WeatherSunShare(false, false, false, false, false);
+		const float wRain = FogLight::SunWeight(30.0f, 1.0f, 1.0f, wsRain);
+		const float wCloud = FogLight::SunWeight(30.0f, 1.0f, 1.0f, wsCloud);
+		const auto  rainBlackAmb = FogLight::Colour({ 0.0f, 0.0f, 0.0f }, sun, 0.0f, 0.3f);
+		const bool  okWeatherSun = wsRain == 0.0f && std::fabs(wsSnow - 0.10f) < 1e-5f && std::fabs(wsCloud - 0.30f) < 1e-5f &&
+		                           wsClear == 1.0f && std::fabs(wsNone - 0.5f) < 1e-5f && wsNull == 1.0f && wRain == 0.0f &&
+		                           std::fabs(wCloud - 0.82f * 0.30f) < 1e-3f &&
+		                           std::fabs(rainBlackAmb[0] - 0.3f) < 1e-5f && std::fabs(rainBlackAmb[1] - 0.3f) < 1e-5f &&
+		                           std::fabs(rainBlackAmb[2] - 0.3f) < 1e-5f;
+		Check(okWeatherSun, "fog light attenuates direct sun by weather flags and preserves w=0 on black ambient",
+			"rain=" + std::to_string(wRain) + ", cloud=" + std::to_string(wCloud) + ", blackAmb=(" + std::to_string(rainBlackAmb[0]) + "," +
+				std::to_string(rainBlackAmb[1]) + "," + std::to_string(rainBlackAmb[2]) + ")");
+		// ColorSaturation & FogColorMatch (2026-12-02): defaults bit-identical, saturation 0 neutralises with exact luminance,
+		// FogColorMatch blends hue toward kFogNear while keeping luminance and rejecting black/corrupt kFogNear.
+		const FogLight::Rgb fogNearBlue{ 0.15f, 0.25f, 0.55f };
+		const auto          optDefault = FogLight::ApplyColorOptions(day, fogNearBlue, false, 0.0f, 1.0f);
+		const auto          optDesat0 = FogLight::ApplyColorOptions(day, fogNearBlue, false, 0.0f, 0.0f);
+		const auto          optDesatHalf = FogLight::ApplyColorOptions(day, fogNearBlue, false, 0.0f, 0.5f);
+		const auto          optMatch = FogLight::ApplyColorOptions(day, fogNearBlue, false, 1.0f, 1.0f);
+		const auto          optMatchDesat0 = FogLight::ApplyColorOptions(day, fogNearBlue, false, 1.0f, 0.0f);
+		const auto          optMatchBad = FogLight::ApplyColorOptions(day, { 0.0f, 0.0f, 0.0f }, false, 1.0f, 1.0f);
+		const bool          okOpts = optDefault == day &&
+		                    std::fabs(optDesat0[0] - 0.5f) < 1e-5f && std::fabs(optDesat0[1] - 0.5f) < 1e-5f && std::fabs(optDesat0[2] - 0.5f) < 1e-5f &&
+		                    std::fabs(FogLight::Luminance(optDesatHalf) - 0.5f) < 1e-4f && sat(optDesatHalf) < sat(day) &&
+		                    std::fabs(FogLight::Luminance(optMatch) - 0.5f) < 1e-4f && optMatch[2] > optMatch[0] &&
+		                    std::fabs(optMatchDesat0[0] - 0.5f) < 1e-5f && std::fabs(optMatchDesat0[2] - 0.5f) < 1e-5f &&
+		                    std::fabs(optMatchBad[0] - day[0]) < 1e-5f && std::fabs(optMatchBad[2] - day[2]) < 1e-5f;
+		Check(okOpts, "fog light ApplyColorOptions (FogColorMatch + ColorSaturation) preserves luminance and defaults",
+			"desat0=(" + std::to_string(optDesat0[0]) + "," + std::to_string(optDesat0[1]) + "," + std::to_string(optDesat0[2]) +
+				"), match=(" + std::to_string(optMatch[0]) + "," + std::to_string(optMatch[1]) + "," + std::to_string(optMatch[2]) + ")");
+	}
+
+	void TestFogConditionsDayGate()
+	{
+		// Consecutive calendar ordinals across month and year boundaries (Skyrim 365-day calendar).
+		const bool okOrd = FogConditions::DayOrdinal(201, 0, 31) + 1 == FogConditions::DayOrdinal(201, 1, 1) &&
+		                   FogConditions::DayOrdinal(201, 1, 28) + 1 == FogConditions::DayOrdinal(201, 2, 1) &&
+		                   FogConditions::DayOrdinal(201, 11, 31) + 1 == FogConditions::DayOrdinal(202, 0, 1);
+		// Exact endpoints: chance 1 -> 1.0, chance 0 -> 0.0.
+		const bool okEnds = FogConditions::DayGate(201, 7, 17, 6.0f, 1.0f) == 1.0f &&
+		                    FogConditions::DayGate(201, 7, 17, 14.0f, 0.0f) == 0.0f;
+		// Distribution and smooth 13:00-15:00 transition with zero midnight jump across real Skyrim calendar dates.
+		constexpr int kDaysInMonth[12]{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+		int           y = 201, m = 10, dom = 1;   // spans Sun's Dusk -> Evening Star -> Morning Star -> Sun's Dawn -> First Seed
+		int           onDays = 0;
+		bool          foundFlip = false;
+		bool          flipSmooth = false;
+		bool          midnightContinuous = true;
+		for (int step = 0; step < 120; ++step) {
+			const float gBefore = FogConditions::DayGate(y, m, dom, 12.0f, 0.5f);
+			const float gMid = FogConditions::DayGate(y, m, dom, 14.0f, 0.5f);
+			const float gAfter = FogConditions::DayGate(y, m, dom, 16.0f, 0.5f);
+			if (gAfter > 0.5f) ++onDays;
+			if (!foundFlip && std::fabs(gAfter - gBefore) > 0.9f) {
+				foundFlip = true;
+				flipSmooth = std::fabs(gMid - 0.5f) < 1e-4f;
+			}
+			int nextY = y, nextM = m, nextDom = dom + 1;
+			if (nextDom > kDaysInMonth[m]) {
+				nextDom = 1;
+				++nextM;
+				if (nextM >= 12) {
+					nextM = 0;
+					++nextY;
+				}
+			}
+			// Midnight continuity: day d at 23:59 must match day d+1 at 00:01 (both evaluate ord(d)).
+			const float gLate = FogConditions::DayGate(y, m, dom, 23.99f, 0.5f);
+			const float gEarly = FogConditions::DayGate(nextY, nextM, nextDom, 0.01f, 0.5f);
+			if (std::fabs(gLate - gEarly) > 1e-5f) midnightContinuous = false;
+			y = nextY;
+			m = nextM;
+			dom = nextDom;
+		}
+		// Compute integration: chance=0 zeros global while preserving cold & wind.
+		FogConditions::Sky sky{};
+		sky.hour = 6.5f;
+		sky.month = 11;
+		sky.year = 201;
+		sky.day = 17;
+		sky.hasCalendarDate = true;
+		sky.pleasant = true;
+		FogConditions::Params p{};
+		p.randomDayChance = 0.0f;
+		const auto res0 = FogConditions::Compute(sky, p);
+		const bool okCompute = res0.dayGate == 0.0f && res0.global == 0.0f && res0.cold > 0.0f && res0.wind == 1.0f;
+		Check(okOrd && okEnds && onDays >= 35 && onDays <= 85 && foundFlip && flipSmooth && midnightContinuous && okCompute,
+			"fog conditions RandomDayChance calendar ordinal, midday transition and midnight continuity",
+			"onDays/120=" + std::to_string(onDays) + ", flipSmooth=" + std::to_string(flipSmooth) +
+				", midnightCont=" + std::to_string(midnightContinuous) + ", cold@0=" + std::to_string(res0.cold));
 	}
 }
 
@@ -348,28 +446,59 @@ int RunLowSpecChecks();   // LowSpecCheck.cpp: [General] LowSpec against the shi
 int RunCsLinearChecks();   // CsLinearCheck.cpp: Community Shaders Linear Lighting from its settings files
 int RunIndoorNavChecks();   // IndoorNavCheck.cpp: indoor floors from navmeshes (src/IndoorNav.h)
 int RunResidentialChecks();   // ResidentialCheck.cpp: the residential fog rule against its table (src/ResidentialRule.h)
+int RunGateChecks();   // GateCheck.cpp: the interior gate (src/GateRule.h)
+int RunKindChecks();   // KindCheck.cpp: indoor kind classification + VanillaLgtmTable + IndoorPresets
+int RunIndoorFieldChecks(bool a_soak);   // IndoorFieldCheck.cpp: IndoorFieldMath + WARP indoor WindSim (CSIndoorLand + SideBits)
+int RunLandTextureChecks();   // LandTextureCheck.cpp: outdoor LTEX vertex-blend rules (src/LandTextureRules.h)
 int WaivedSamplingFailures();   // WindSimCheck.cpp: the one known FogSampling 1 line, printed as FAIL but not counted
 
-int main()
+int main(int a_argc, char** a_argv)
 {
-	TestCallScan();
-	TestShift();
-	TestLandTable();
-	TestCentreFirstOrder();
-	TestNearestFirst();
-	TestCoarseGate();
-	TestFogLight();
-	g_fail += RunWindSimChecks();
-	g_fail += RunRaymarchChecks();
-	g_fail += RunProfileBodyChecks();
-	g_fail += RunSceneRatioChecks();
-	g_fail += RunStreakTrackerChecks();
-	g_fail += RunFogSightChecks();
-	g_fail += RunFogSightFingerprintChecks();
-	g_fail += RunLowSpecChecks();
-	g_fail += RunCsLinearChecks();
-	g_fail += RunIndoorNavChecks();
-	g_fail += RunResidentialChecks();
+	bool indoorSoak = false;
+	bool indoorOnly = false;
+	bool ltexOnly = false;
+	bool raymarchOnly = false;
+	for (int i = 1; i < a_argc; ++i) {
+		if (std::strcmp(a_argv[i], "--indoor-soak") == 0) indoorSoak = true;
+		if (std::strcmp(a_argv[i], "--indoor-only") == 0) indoorOnly = true;
+		if (std::strcmp(a_argv[i], "--ltex-only") == 0) ltexOnly = true;
+		if (std::strcmp(a_argv[i], "--raymarch-only") == 0) raymarchOnly = true;
+	}
+	if (ltexOnly) {
+		g_fail += RunLandTextureChecks();
+		std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);
+		return g_fail == 0 ? 0 : 1;
+	}
+	if (raymarchOnly) {
+		g_fail += RunRaymarchChecks();
+		std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);
+		return g_fail == 0 ? 0 : 1;
+	}
+	if (!indoorOnly) {
+		TestCallScan();
+		TestShift();
+		TestLandTable();
+		TestCentreFirstOrder();
+		TestNearestFirst();
+		TestCoarseGate();
+		TestFogLight();
+		TestFogConditionsDayGate();
+		g_fail += RunWindSimChecks();
+		g_fail += RunRaymarchChecks();
+		g_fail += RunProfileBodyChecks();
+		g_fail += RunSceneRatioChecks();
+		g_fail += RunStreakTrackerChecks();
+		g_fail += RunFogSightChecks();
+		g_fail += RunFogSightFingerprintChecks();
+		g_fail += RunLowSpecChecks();
+		g_fail += RunCsLinearChecks();
+		g_fail += RunIndoorNavChecks();
+		g_fail += RunResidentialChecks();
+		g_fail += RunGateChecks();
+		g_fail += RunKindChecks();
+		g_fail += RunLandTextureChecks();
+	}
+	g_fail += RunIndoorFieldChecks(indoorSoak);
 	if (WaivedSamplingFailures() > 0) {
 		std::printf("%s (%d failures; %d known FogSampling 1 failure not counted, see its FAIL line)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail,
 			WaivedSamplingFailures());

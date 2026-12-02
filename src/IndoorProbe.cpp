@@ -329,6 +329,7 @@ namespace IndoorProbe
 		struct ResidentialSession
 		{
 			std::unordered_set<RE::FormID> merchantContainers;   // references a vendor faction names as its merchant container
+			bool                           built{ false };       // the data handler was there: the index can be trusted
 		};
 
 		// Built and logged once per session, at the first capture (a function-local static: nothing of it exists at
@@ -340,6 +341,7 @@ namespace IndoorProbe
 				ResidentialSession s;
 				std::size_t        factions = 0, vendors = 0, withChest = 0;
 				if (auto* data = RE::TESDataHandler::GetSingleton()) {
+					s.built = true;
 					for (const auto* f : data->GetFormArray<RE::TESFaction>()) {
 						if (!f) continue;
 						++factions;
@@ -393,35 +395,45 @@ namespace IndoorProbe
 			}
 		}
 
-		std::vector<std::string> LocationKeywords(const RE::BGSLocation* a_loc)
+		// The editor ids of a location's keywords (a keyword without one as its form id); false when the array cannot be read.
+		bool LocationKeywords(const RE::BGSLocation* a_loc, std::vector<std::string>& a_out)
 		{
-			std::vector<std::string> out;
-			if (!a_loc || !a_loc->keywords) return out;
+			a_out.clear();
+			if (!a_loc) return true;
+			if (!a_loc->keywords) return a_loc->numKeywords == 0;
+			bool readable = true;
 			for (std::uint32_t i = 0; i < a_loc->numKeywords; ++i) {
 				if (const auto* k = a_loc->keywords[i]) {
 					const char* e = k->GetFormEditorID();
-					out.emplace_back(e && *e ? std::string(e) : Hex(k->GetFormID()));
+					a_out.emplace_back(e && *e ? std::string(e) : Hex(k->GetFormID()));
+				} else {
+					readable = false;
 				}
 			}
-			return out;
+			return readable;
 		}
 
 		// Which references count (draft 4): every reference the cell holds, enabled or not; deleted ones and ones created at run
 		// time (0xFF...) do not. Copied under the cell's lock, read after (as ScanReferences). The ini exception list is not read.
-		void ReadResidential(RE::TESObjectCELL* a_cell, IndoorDump::Dump& a_dump)
+		// a_rows: the dump's residential records (the probe), or null (the interior gate).
+		ResidentialRead ReadSignals(RE::TESObjectCELL* a_cell, IndoorDump::Residential* a_rows)
 		{
-			logger::info("[Indoor] begin residential");
 			namespace RR = ResidentialRule;
-			const auto& session = Session();
-			auto&       out = a_dump.residential;
-			out = {};
-			out.present = true;
-			RR::Signals s;
+			const auto&     session = Session();
+			ResidentialRead read;
+			auto&           s = read.signals;
+			auto            unread = [&read](const char* a_signal) {
+				if (read.unread.empty()) read.unread = a_signal;
+			};
 			const auto* loc = a_cell->GetLocation();
-			s.own = LocationKeywords(loc);
-			s.parent = LocationKeywords(loc ? loc->parentLoc : nullptr);
-			out.own = s.own;
-			out.parent = s.parent;
+			const bool  ownRead = LocationKeywords(loc, s.own);
+			const bool  parentRead = LocationKeywords(loc ? loc->parentLoc : nullptr, s.parent);
+			if (!ownRead || !parentRead) unread("location");
+			if (!session.built) unread("vendors");
+			if (a_rows) {
+				a_rows->own = s.own;
+				a_rows->parent = s.parent;
+			}
 			std::vector<RE::NiPointer<RE::TESObjectREFR>> held;
 			held.reserve(4096);
 			a_cell->ForEachReference([&held](RE::TESObjectREFR* a_ref) {
@@ -429,8 +441,7 @@ namespace IndoorProbe
 				return RE::BSContainer::ForEachResult::kContinue;
 			});
 			std::map<std::string, int> kits;
-			std::size_t                counted = 0, deleted = 0, created = 0, disabled = 0, noBase = 0, vendorActors = 0, byParent = 0, bySave = 0, byNone = 0,
-			            routesDiffer = 0;
+			auto& [counted, deleted, created, disabled, noBase, vendorActors, byParent, bySave, byNone, routesDiffer] = read.counts;
 			for (const auto& ptr : held) {
 				RE::TESObjectREFR* ref = ptr.get();
 				if (!ref) continue;
@@ -447,7 +458,9 @@ namespace IndoorProbe
 				const int  off = (ref->GetFormFlags() & RE::TESObjectREFR::RecordFlags::kInitiallyDisabled) != 0 ? 1 : 0;
 				auto*      base = ref->GetBaseObject();
 				const auto id = ref->GetFormID(), baseId = base ? base->GetFormID() : 0u;
-				auto       row = [&](std::string a_signal) { out.refs.push_back({ id, baseId, std::move(a_signal), off }); };
+				auto       row = [&](std::string a_signal) {
+					if (a_rows) a_rows->refs.push_back({ id, baseId, std::move(a_signal), off });
+				};
 				disabled += off;
 				if (session.merchantContainers.contains(id)) {
 					++s.merchantContainers;
@@ -464,8 +477,10 @@ namespace IndoorProbe
 					(viaParent ? byParent : viaSave ? bySave : byNone)++;
 					routesDiffer += viaParent && viaSave && viaParent != viaSave;
 					(!target ? s.doorsUnresolved : target == a_cell ? s.doorsSame : target->IsInteriorCell() ? s.doorsInterior : s.doorsExterior)++;
-					out.doors.push_back({ id, cls, target ? target->GetFormID() : 0u, target && target->cellState == RE::TESObjectCELL::CellState::kAttached ? 1 : 0,
-						viaParent ? "parent" : viaSave ? "save" : "none" });
+					if (a_rows) {
+						a_rows->doors.push_back({ id, cls, target ? target->GetFormID() : 0u, target && target->cellState == RE::TESObjectCELL::CellState::kAttached ? 1 : 0,
+							viaParent ? "parent" : viaSave ? "save" : "none" });
+					}
 				}
 				if (auto* actor = ref->As<RE::Actor>()) {   // placed actors: counted for the merchant line only (the rule reads no NPCs)
 					if (const auto* npc = actor->GetActorBase()) {
@@ -481,6 +496,7 @@ namespace IndoorProbe
 				}
 				if (!base) {
 					++noBase;
+					unread("base");
 					continue;
 				}
 				RR::Base b;
@@ -513,9 +529,25 @@ namespace IndoorProbe
 				}
 			}
 			const std::vector<std::pair<std::string, int>> kitList(kits.begin(), kits.end());
-			for (const auto& [key, n] : kitList) out.kits.push_back({ n, key });
+			if (a_rows) {
+				for (const auto& [key, n] : kitList) a_rows->kits.push_back({ n, key });
+			}
 			s.kits = RR::RankKits(kitList);
-			const auto d = RR::Decide(s);
+			read.kitKeys = kits.size();
+			return read;
+		}
+
+		void ReadResidential(RE::TESObjectCELL* a_cell, IndoorDump::Dump& a_dump)
+		{
+			logger::info("[Indoor] begin residential");
+			namespace RR = ResidentialRule;
+			auto& out = a_dump.residential;
+			out = {};
+			out.present = true;
+			const auto  read = ReadSignals(a_cell, &out);
+			const auto& s = read.signals;
+			const auto& [counted, deleted, created, disabled, noBase, vendorActors, byParent, bySave, byNone, routesDiffer] = read.counts;
+			const auto d = RR::Decide(s);   // as in step 0, an unread signal included (named at the end of the line)
 			const auto& k = s.kits;
 			auto list = [](const std::vector<std::string>& a_v) {
 				std::string t;
@@ -534,11 +566,11 @@ namespace IndoorProbe
 						 "containers {}, vendor actors {}; load doors exterior {} interior {} same {} unresolved {} (target cell by parent cell {}, by save parent "
 						 "{}, none {}; the two differ {}); kits {} (cave first {}, mine first {}, Nordic first {}, Imperial first {}, Riften first {}, cave in the "
 						 "top three {}); own keywords {}; parent {}; decided: fog {} by line {} (exception list not read); references counted {} (disabled now "
-						 "{}), deleted {} and created at run time {} left out, no base {}",
+						 "{}), deleted {} and created at run time {} left out, no base {}{}",
 				Hex(a_cell->GetFormID()), CellTag(a_cell), RR::ScopeText(d.scope), s.lights, s.beds, s.bedrolls, s.crafting, s.fire, s.coffins, s.merchantContainers,
-				vendorActors, s.doorsExterior, s.doorsInterior, s.doorsSame, s.doorsUnresolved, byParent, bySave, byNone, routesDiffer, kits.size(), k.caveFirst,
+				vendorActors, s.doorsExterior, s.doorsInterior, s.doorsSame, s.doorsUnresolved, byParent, bySave, byNone, routesDiffer, read.kitKeys, k.caveFirst,
 				k.mineFirst, k.nordicFirst, k.imperialFirst, k.riftenFirst, k.caveTop3, list(s.own), list(s.parent), d.fog ? "on" : "off", d.line, counted, disabled,
-				deleted, created, noBase);
+				deleted, created, noBase, read.unread.empty() ? std::string{} : "; unread signal: " + read.unread);
 		}
 
 		// ---- navmesh ----
@@ -1157,6 +1189,10 @@ namespace IndoorProbe
 		};
 		LoadedSink g_sink;
 	}
+
+	ResidentialRead ReadResidentialSignals(RE::TESObjectCELL* a_cell) { return ReadSignals(a_cell, nullptr); }
+
+	bool ReadLocationKeywords(const RE::BGSLocation* a_loc, std::vector<std::string>& a_out) { return LocationKeywords(a_loc, a_out); }
 
 	void Latch(int a_mode) { g_mode = a_mode; }
 	bool Active() { return g_mode != 0; }
