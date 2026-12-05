@@ -29,6 +29,7 @@
 #include "IndoorField.h"
 #include "IndoorPresets.h"
 #include "IndoorProbe.h"
+#include "IndoorVariation.h"
 #include "InteriorGate.h"
 
 namespace FogRenderer
@@ -47,10 +48,22 @@ namespace FogRenderer
 			float              upperHeight{ 0.0f };
 			float              ambLum{ 0.0f };
 			float              fade{ 1.0f };
+			float              densityVar{ 1.0f };
 		};
 
 		std::chrono::steady_clock::time_point g_indoorFadeStart{};
+		std::uint32_t                         g_indoorFadeCell{ 0 };
 		std::uint32_t                         g_indoorLightLoggedCell{ 0 };
+		std::uint32_t                         g_indoorVarLoggedCell{ 0 };
+		std::atomic<bool>                     g_lastExtResetReq{ false };
+		float                                 g_lastExtWeatherFactor{ 1.0f };
+		float                                 g_lastExtAirCold{ 0.0f };
+		bool                                  g_lastExtHasCold{ false };
+		bool                                  g_lastExtHasWeather{ false };
+		bool                                  g_lastExtRainy{ false };
+		bool                                  g_lastExtSnow{ false };
+		bool                                  g_lastExtCloudy{ false };
+		bool                                  g_lastExtPleasant{ false };
 		bool                                  g_lastDrawInterior{ false };   // resets temporal history on indoor<->outdoor switch (Claude review #6)
 		// This frame's camera, lighting and field facts, filled in Draw and read by the raymarch and the logs.
 		struct FrameParams
@@ -1132,7 +1145,7 @@ namespace FogRenderer
 				amb.green * (1.0f + (tint.green - 1.0f) * ts),
 				amb.blue * (1.0f + (tint.blue - 1.0f) * ts)
 			};
-			CopyColour(a_cb.fogColor, baseCol, Settings::brightness);
+			CopyColour(a_cb.fogColor, baseCol, Settings::interiorBrightness);
 			for (int c = 0; c < 4; ++c) a_cb.fogShade[c] = 0.0f;
 			a_cb.distFog[0] = 1.0e6f;
 			a_cb.distFog[1] = 2.0e6f;
@@ -1703,7 +1716,7 @@ namespace FogRenderer
 		// low-res march can be read; the caller's StateGuard restores them, ComputeGuard restores the compute
 		// bindings. Debug only.
 		bool RunProbe(ID3D11DeviceContext* a_ctx, float a_phase, ID3D11ShaderResourceView* a_depthSrv, ID3D11ShaderResourceView* a_sceneSrv,
-			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false)
+			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false, bool a_bindSideBits = false, bool a_bindCarry = false)
 		{
 			const ComputeGuard guard(a_ctx);
 			a_ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1756,7 +1769,27 @@ namespace FogRenderer
 			a_ctx->CSGetShaderResources(22, 1, &savedFlowGrad);
 			ID3D11ShaderResourceView* fgIn = WindField::FlowGradSrv();
 			a_ctx->CSSetShaderResources(22, 1, &fgIn);
+			ID3D11ShaderResourceView* savedSideBits = nullptr;   // t23: IndoorSideBits (bound independently of LightMask, matching PS)
+			if (a_bindSideBits) {
+				a_ctx->CSGetShaderResources(23, 1, &savedSideBits);
+				ID3D11ShaderResourceView* sbIn = IndoorField::SideBitsSrv();
+				a_ctx->CSSetShaderResources(23, 1, &sbIn);
+			}
+			ID3D11ShaderResourceView* savedCarry = nullptr;   // t24: same reference map as the pixel passes
+			if (a_bindCarry) {
+				a_ctx->CSGetShaderResources(24, 1, &savedCarry);
+				ID3D11ShaderResourceView* carryIn = WindField::CarrySrv();
+				a_ctx->CSSetShaderResources(24, 1, &carryIn);
+			}
 			a_ctx->Dispatch(1, 1, 1);
+			if (a_bindCarry) {
+				a_ctx->CSSetShaderResources(24, 1, &savedCarry);
+				SafeRelease(savedCarry);
+			}
+			if (a_bindSideBits) {
+				a_ctx->CSSetShaderResources(23, 1, &savedSideBits);
+				SafeRelease(savedSideBits);
+			}
 			a_ctx->CSSetShaderResources(22, 1, &savedFlowGrad);
 			SafeRelease(savedFlowGrad);
 			if (a_bindLightMask) {
@@ -2075,9 +2108,77 @@ namespace FogRenderer
 			p.randomDayChance = Settings::condRandomDayChance;
 			g_condSky = in;
 			g_cond = FogConditions::Compute(in, p);
+			g_lastExtResetReq.store(false, std::memory_order_relaxed);
+			g_lastExtAirCold = g_cond.air;
+			g_lastExtHasCold = true;
+			g_lastExtRainy = in.rainy;
+			g_lastExtSnow = in.snow;
+			g_lastExtCloudy = in.cloudy;
+			g_lastExtPleasant = in.pleasant;
+			g_lastExtHasWeather = in.rainy || in.snow || in.cloudy || in.pleasant;
 			if (g_regionRule.kind == WorldspaceRules::Kind::kAlways) {
 				g_cond = {};   // a fixed amount: no time of day, wind or season, no steam over cold water (hot springs keep theirs)
 			}
+		}
+
+		IndoorVariation::Result ComputeIndoorVariation(RE::TESObjectCELL* a_cell, GateRule::Kind a_kind)
+		{
+			if (g_lastExtResetReq.exchange(false, std::memory_order_acquire)) {
+				g_lastExtWeatherFactor = 1.0f;
+				g_lastExtAirCold = 0.0f;
+				g_lastExtHasCold = false;
+				g_lastExtHasWeather = false;
+				g_lastExtRainy = false;
+				g_lastExtSnow = false;
+				g_lastExtCloudy = false;
+				g_lastExtPleasant = false;
+			}
+			IndoorVariation::Input in;
+			in.cellFormId = a_cell ? a_cell->GetFormID() : 0u;
+			in.kind = a_kind;
+			in.randomVariation = Settings::interiorRandomVariation;
+			in.weatherCoupling = Settings::interiorWeatherCoupling;
+			if (auto* cal = RE::Calendar::GetSingleton()) {
+				in.year = static_cast<int>(cal->GetYear());
+				in.month = static_cast<int>(cal->GetMonth());
+				in.day = static_cast<int>(cal->GetDay());
+				in.hour = cal->GetHour();
+				in.hasCalendarDate = true;
+			}
+			// Prefer live Sky weather flags when available indoors; fall back to latched exterior weather/cold.
+			bool liveFlags = false;
+			if (auto* sky = RE::Sky::GetSingleton()) {
+				if (const auto* w = sky->currentWeather) {
+					const auto f = w->data.flags;
+					in.pleasant = f.any(RE::TESWeather::WeatherDataFlag::kPleasant);
+					in.cloudy = f.any(RE::TESWeather::WeatherDataFlag::kCloudy);
+					in.rainy = f.any(RE::TESWeather::WeatherDataFlag::kRainy);
+					in.snow = f.any(RE::TESWeather::WeatherDataFlag::kSnow);
+					liveFlags = in.pleasant || in.cloudy || in.rainy || in.snow;
+				}
+			}
+			if (!liveFlags && g_lastExtHasWeather) {
+				in.pleasant = g_lastExtPleasant;
+				in.cloudy = g_lastExtCloudy;
+				in.rainy = g_lastExtRainy;
+				in.snow = g_lastExtSnow;
+			}
+			in.exteriorWeatherFactor = g_lastExtWeatherFactor;
+			if (g_lastExtHasCold) {
+				in.airCold = g_lastExtAirCold;
+			} else if (in.hasCalendarDate) {
+				FogConditions::Params cp;
+				const int             mi = ((in.month % 12) + 12) % 12;
+				in.airCold = in.snow ? 1.0f : cp.airCold[static_cast<std::size_t>(mi)];
+			}
+			const auto res = IndoorVariation::Compute(in);
+			if (in.cellFormId != 0 && in.cellFormId != g_indoorVarLoggedCell) {
+				g_indoorVarLoggedCell = in.cellFormId;
+				logger::info("[Indoor] variation {:08X} (kind {}): density x{:.2f} (rand {:.2f}, weather {:.2f}, breath {:.2f}) height x{:.2f} (wisp {:.2f}, bank {:.2f})",
+					in.cellFormId, GateRule::KindText(a_kind), res.densityScale, res.randomMul, res.weatherMul, res.breathMul,
+					res.heightScale, Settings::interiorWispStrength, Settings::interiorBankAmount);
+			}
+			return res;
 		}
 
 		// Radiation-fog strength after evaporation (global, wind included): the pooled fog's density scale, and its
@@ -2926,9 +3027,11 @@ namespace FogRenderer
 					indoorQueries.push_back(q);
 				}
 			}
+			const auto  csFog = WeatherFog::GetCsFogState();
+			const float csLightScale = (Settings::weatherCsAutoCompat && csFog.csLoaded && csFog.volumetricLocalLight) ? 0.35f : 1.0f;
 			a_rc.lightInfo[0] = static_cast<float>(n);
 			if (a_indoor.active) {
-				a_rc.lightInfo[1] = Settings::localLightStrength * IndoorPresets::ForStyle(Settings::interiorStyle).localLightScale;
+				a_rc.lightInfo[1] = Settings::localLightStrength * csLightScale * IndoorPresets::ForStyle(Settings::interiorStyle).localLightScale;
 				if (n > 0) {
 					const bool maskOk = IndoorField::UpdateLightMask(a_device, a_ctx, indoorQueries, Settings::localLightReach);
 					a_rc.indoor[2] = maskOk ? 1.0f : 0.0f;
@@ -2937,7 +3040,7 @@ namespace FogRenderer
 					a_rc.indoor[2] = 0.0f;
 				}
 			} else {
-				a_rc.lightInfo[1] = Settings::localLightStrength * (1.0f - kLocalLightDayDim * std::clamp(a_daylight, 0.0f, 1.0f));
+				a_rc.lightInfo[1] = Settings::localLightStrength * csLightScale * (1.0f - kLocalLightDayDim * std::clamp(a_daylight, 0.0f, 1.0f));
 			}
 			a_rc.lightInfo[2] = Settings::localLightReach;
 			if (REL::Module::IsVR()) {
@@ -3233,7 +3336,11 @@ namespace FogRenderer
 				return false;
 			}
 			// The wind field may be missing (first frames, Wind Enable=0): the far and height tiers still draw (outdoors only).
-			const bool farTiers = !a_indoor.active && (Settings::farFog || (Settings::heightFog && Settings::heightFogDensity > 0.0f));
+			const auto csFogDraw = WeatherFog::GetCsFogState();
+			const bool csYieldFarHeight = Settings::weatherCsAutoCompat && csFogDraw.csLoaded && csFogDraw.heightFogOn;
+			const bool farFogActive = Settings::farFog && !csYieldFarHeight;
+			const bool heightFogActive = Settings::heightFog && Settings::heightFogDensity > 0.0f && !csYieldFarHeight;
+			const bool farTiers = !a_indoor.active && (farFogActive || heightFogActive);
 			bool       fieldOk = WindField::ColumnSrv() != nullptr && a_cb.fluid[3] > 0.5f;
 			const UINT fullW = static_cast<UINT>(a_vp.Width);
 			const UINT fullH = static_cast<UINT>(a_vp.Height);
@@ -3270,21 +3377,31 @@ namespace FogRenderer
 			rc.field[2] = a_cb.fluid[2];
 			rc.field[3] = fieldOk ? 1.0f : 0.0f;
 			if (a_indoor.active) {
-				const float maxH = std::max(a_indoor.thickness * 1.25f, a_indoor.upperHeight);
+				const float indoorWisp = std::clamp(Settings::interiorWispStrength, 0.0f, 20.0f);
+				const bool  indoorNoiseReady = indoorWisp > 0.0f && BoundNoiseSrv() && g_wrapSampler;
+				const float indoorReach = indoorNoiseReady ? 2.05f : 1.0f;   // matches RaymarchShaders kIndoorFluffReachMax
+				const float indoorSurfMax = Settings::interiorSurfaceResponse > 0.0f ? 1.25f : 1.0f;
+				const float maxBoxH = std::max(a_indoor.thickness * 1.15f * indoorSurfMax * indoorReach, a_indoor.upperHeight);
+				const float maxGlowH = std::max(a_indoor.thickness * 1.25f * indoorSurfMax, a_indoor.upperHeight);
 				rc.box[0] = lo - 16.0f;
-				rc.box[1] = hi + maxH + 32.0f;
-				rc.fluff2[3] = maxH + 32.0f;
+				rc.box[1] = hi + maxBoxH + 16.0f;
+				rc.fluff2[3] = maxGlowH + 32.0f;   // keep LocalGlowFog band independent of wisp reach (Claude review #1)
 				rc.misc[0] = 0.0f;
 				rc.misc[1] = 0.0f;
 				rc.misc[2] = 0.0f;
 				rc.misc[3] = WindField::SimTime();
-				rc.fluff[0] = 0.0f;
+				rc.fluff[0] = indoorNoiseReady ? std::min(indoorWisp, 1.0f) : 0.0f;
 				rc.fluff[1] = 0.0f;
 				rc.fluff[2] = a_indoor.thickness;
 				rc.fluff[3] = Settings::edgeTolerance;
-				rc.fluff2[0] = 0.0f;
-				rc.fluff2[1] = 0.0f;
+				rc.fluff2[0] = indoorNoiseReady ? (BoundNoiseIsOneFetch() ? 2.0f : 1.0f) : 0.0f;
+				rc.flow[0] = std::clamp(Settings::interiorParticleScale, 0.2f, 20.0f);
+				rc.flow[1] = std::clamp(Settings::interiorFlowSpeed, 0.0f, 20.0f);
+				rc.flow[2] = std::clamp(Settings::interiorCoarseShare, 0.0f, 1.0f);
+				rc.flow[3] = (indoorNoiseReady && Settings::flowNoise > 0 && WindField::CarrySrv() != nullptr) ? 1.0f : 0.0f;
+				rc.fluff2[1] = (indoorNoiseReady && WindField::VelSrv()) ? (rc.flow[3] < 0.5f && WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
 				rc.fluff2[2] = 0.0f;
+				WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
 			} else {
 				rc.box[0] = lo - 1.0f;
 				// CSColumn: the low layer's H <= Thickness, scaled by SurfaceResponse, Banks, Hollow, and Fluff reach (LowLayerTop)
@@ -3304,7 +3421,8 @@ namespace FogRenderer
 					// roxorvic fog-v3 port: FlowNoise, TopClumps, BillowShade (each 0 = as before); the statistics of the bound volume
 					const NoiseKind& nk = g_noiseKinds[BoundNoiseKind()];
 					const bool       stats = nk.haveStats && rc.fluff2[0] > 0.5f;
-					rc.flow[0] = Settings::flowNoise && stats && nk.corrSrv ? 1.0f : 0.0f;
+					const bool       outdoorCarry = Settings::flowNoise > 0 && rc.fluff2[0] > 0.5f && WindField::CarrySrv() != nullptr;
+					rc.flow[0] = outdoorCarry ? 2.0f : (Settings::flowNoise && stats && nk.corrSrv ? 1.0f : 0.0f);
 					rc.flow[1] = Settings::flowNoiseSpeed;
 					rc.flow[2] = stats ? nk.stats.var[0] : 0.0f;
 					rc.flow[3] = stats ? nk.stats.var[1] : 0.0f;
@@ -3313,21 +3431,26 @@ namespace FogRenderer
 					rc.flow2[2] = stats ? nk.stats.q90 : 0.75f;
 					rc.flow2[3] = Settings::billowShade;
 				}
-				rc.fluff2[1] = WindField::VelSrv() ? (WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
+				rc.fluff2[1] = WindField::VelSrv() ? (rc.flow[0] > 0.5f && rc.flow[0] < 1.5f && WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
 				rc.fluff2[2] = WindField::FogSrv() ? 1.0f : 0.0f;
 				WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
 				rc.fluff3[3] = Settings::bankDensity;
+				rc.stereo[2] = std::clamp(Settings::particleScale, 0.2f, 20.0f);
+				const float cs = std::clamp(Settings::coarseShare, 0.0f, 1.0f);
+				rc.stereo[3] = (std::fabs(cs - 0.6f) < 1e-6f) ? 0.0f : (cs + 2.0f);
 				if (CoarseUsable() && g_coarseTop > -1.0e29f) rc.box[1] = std::max(rc.box[1], g_coarseTop + 2.0f);   // wide-valley pool lids
 			}
 			rc.box[2] = a_cb.fluid[2];   // never march further than the field size
 			rc.box[3] = static_cast<float>(Settings::raymarchSteps);
 			rc.fog[0] = a_indoor.active ? Settings::opacity : (Settings::opacity * g_weatherFactor);
-			rc.fog[1] = Settings::profileSteepness;
+			rc.fog[1] = a_indoor.active ? Settings::interiorSteepness : Settings::profileSteepness;
 			rc.body[0] = static_cast<float>(Settings::bodyProfile);
 			if (a_indoor.active) {
 				const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
 				const float tDark = std::clamp(a_indoor.ambLum / IndoorPresets::kDarkAmbThreshold, 0.0f, 1.0f);
-				const float darkAlphaCap = IndoorPresets::kDarkAlphaFloor + (styleP.opacityCap - IndoorPresets::kDarkAlphaFloor) * tDark;
+				const float effDarkFloor = Settings::interiorDarkAlphaFloor >= 0.0f ? Settings::interiorDarkAlphaFloor : IndoorPresets::kDarkAlphaFloor;
+				const float effOpacityCap = Settings::interiorOpacityCap >= 0.0f ? std::max(Settings::interiorOpacityCap, effDarkFloor) : std::max(styleP.opacityCap, effDarkFloor);
+				const float darkAlphaCap = effDarkFloor + (effOpacityCap - effDarkFloor) * tDark;
 				const float floorWork = ToWorking(styleP.floorFloorSrgb);
 				rc.body[2] = 1.0f;
 				rc.body[3] = darkAlphaCap;
@@ -3336,6 +3459,9 @@ namespace FogRenderer
 				rc.indoor[1] = static_cast<float>(a_indoor.resolution);
 				rc.indoor[2] = 0.0f;   // set by FillLocalLights when IndoorLightMask is ready
 				rc.indoor[3] = std::clamp(a_indoor.fade, 0.0f, 1.0f);
+				rc.stereo[1] = IndoorField::SideBitsSrv() ? 1.0f : 0.0f;   // t23 IndoorSideBits independent of LightMask (0-light rooms included)
+				rc.stereo[2] = styleP.hasUpperHaze ? 1.0f : 0.0f;          // Style 2 upper haze active (skips 4x UpperCols.Load in Style 1/3)
+				rc.stereo[3] = rc.fluff2[0] > 0.5f ? std::clamp(Settings::interiorWispStrength, 0.0f, 20.0f) : 0.0f;
 			}
 			rc.fog[2] = static_cast<float>(Settings::fixedNoisePhase >= 0 ? static_cast<std::uint64_t>(Settings::fixedNoisePhase) : g_frame % 64);
 			rc.fog[3] = static_cast<float>(Settings::debugView);   // 1 magenta where the near fog is, 2 / 3 every pixel marches its own ray at 64 / RaymarchSteps (CompositeM)
@@ -3401,7 +3527,7 @@ namespace FogRenderer
 			rc.posAdjust[1] = a_cb.posAdjust[1];
 			rc.posAdjust[2] = a_cb.posAdjust[2];
 			const bool waterOnly = WaterOnlyActive();
-			if (!a_indoor.active && !waterOnly && Settings::heightFog && Settings::heightFogDensity > 0.0f) {
+			if (!a_indoor.active && !waterOnly && heightFogActive) {
 				// Base = the player's feet height, low-pass filtered (time constant kHeightFogBaseSeconds).
 				// Limit: one base for the whole view, so a far valley and a far plateau share it.
 				const auto now = std::chrono::steady_clock::now();
@@ -3431,7 +3557,7 @@ namespace FogRenderer
 			rc.farNoise[0] = WindField::GustX();
 			rc.farNoise[1] = WindField::GustY();
 			rc.farNoise[2] = WindField::SimTime();
-			if (!a_indoor.active && !waterOnly && Settings::farFog) {
+			if (!a_indoor.active && !waterOnly && farFogActive) {
 				// Radiation-fog conditions as CSColumn has them on plain dry ground (no placement grid out there), so the
 				// two meet at the field edge: G x (Land + region) (with placement) minus evaporation (GPT review 2026-11-08).
 				// The region's far value: the placed field's value has the water-and-terrain overlap taken out, and there is
@@ -3458,7 +3584,7 @@ namespace FogRenderer
 			// AutoBench "far layer off": its density only (FarNoise also moves the near field's fluff; Codex 2026-11-22)
 			if (g_benchNoFar > 0.5f) rc.farFog[0] = 0.0f;
 			// Far pools: the coarse grid's pools beyond the field, at the field's pool density (CSColumn SteamP.w).
-			if (!a_indoor.active && !waterOnly && Settings::farFog && Settings::farPools && g_benchNoPools < 0.5f && Settings::placement && CoarseUsable() && g_coarseLidMax > -1.0e29f && Settings::placePoolMaxDepth >= 1.0f) {
+			if (!a_indoor.active && !waterOnly && farFogActive && Settings::farPools && g_benchNoPools < 0.5f && Settings::placement && CoarseUsable() && g_coarseLidMax > -1.0e29f && Settings::placePoolMaxDepth >= 1.0f) {
 				for (int c = 0; c < 4; ++c) rc.poolGrid[c] = g_coarseGrid[c];
 				rc.poolFar[0] = PoolDensityNow();
 				rc.poolFar[1] = 2.0f * Settings::placePoolMaxDepth;
@@ -3504,7 +3630,7 @@ namespace FogRenderer
 			}
 			// The far layer's land table: bound at t6 and described in landGrid together, or neither (an unbound SRV reads as
 			// ground 0 and share 0 everywhere; landGrid all zero makes the shader use the level farFog[1]).
-			ID3D11ShaderResourceView* const landSrv = (!a_indoor.active && Settings::farFog && LandUsable()) ? g_landSrv : nullptr;
+			ID3D11ShaderResourceView* const landSrv = (!a_indoor.active && farFogActive && LandUsable()) ? g_landSrv : nullptr;
 			if (landSrv) {
 				for (int c = 0; c < 4; ++c) rc.landGrid[c] = g_landGrid[c];
 			}
@@ -3643,9 +3769,9 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(14, 3, fluffIn);
 				a_ctx->PSSetSamplers(2, 1, &g_wrapSampler);
 			}
-			// t18 (NoiseCorr) for FlowNoise, put back after the composite
+			// t18 (NoiseCorr) for outdoor FlowNoise, put back after the composite (indoors reuses rc.flow for particle scale/speed)
 			ID3D11ShaderResourceView* savedCorr = nullptr;
-			const bool                corrBound = rc.flow[0] > 0.5f;
+			const bool                corrBound = !a_indoor.active && rc.flow[0] > 0.5f;
 			if (corrBound) {
 				a_ctx->PSGetShaderResources(18, 1, &savedCorr);
 				ID3D11ShaderResourceView* corrIn = BoundNoiseCorr();
@@ -3666,6 +3792,23 @@ namespace FogRenderer
 				a_ctx->PSGetShaderResources(22, 1, &savedFlowGrad);
 				ID3D11ShaderResourceView* fgIn = WindField::FlowGradSrv();
 				a_ctx->PSSetShaderResources(22, 1, &fgIn);
+			}
+			// t23 (IndoorSideBits) for wall- and height-aware 2x2 indoor column/light/openness interpolation (independent of LightMask)
+			ID3D11ShaderResourceView* savedSideBits = nullptr;
+			const bool                sideBitsBound = a_indoor.active && rc.stereo[1] > 0.5f && IndoorField::SideBitsSrv() != nullptr;
+			if (sideBitsBound) {
+				a_ctx->PSGetShaderResources(23, 1, &savedSideBits);
+				ID3D11ShaderResourceView* sbIn = IndoorField::SideBitsSrv();
+				a_ctx->PSSetShaderResources(23, 1, &sbIn);
+			}
+
+			// t24 (CarryCols), saved/restored outside StateGuard like t22/t23 (indoors when Flow.w > 0.5, outdoors when Flow.x > 1.5).
+			ID3D11ShaderResourceView* savedCarry = nullptr;
+			const bool carryBound = ((a_indoor.active && rc.flow[3] > 0.5f) || (!a_indoor.active && rc.flow[0] > 1.5f)) && WindField::CarrySrv() != nullptr;
+			if (carryBound) {
+				a_ctx->PSGetShaderResources(24, 1, &savedCarry);
+				ID3D11ShaderResourceView* carryIn = WindField::CarrySrv();
+				a_ctx->PSSetShaderResources(24, 1, &carryIn);
 			}
 
 			// AutoBench: each pass timed on its own while a cycle runs (in VR, eye 0 only so each frame yields one per-pass sample)
@@ -3792,7 +3935,7 @@ namespace FogRenderer
 			}
 			bool probeOk = false;
 			if (probeSlot >= 0) {
-				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound);   // the march the composite reads
+				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound);   // the march the composite reads
 			}
 
 			// 2. composite onto the scene at full resolution
@@ -3912,7 +4055,15 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(22, 1, &savedFlowGrad);
 				SafeRelease(savedFlowGrad);
 			}
-			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound)) {
+			if (sideBitsBound) {
+				a_ctx->PSSetShaderResources(23, 1, &savedSideBits);
+				SafeRelease(savedSideBits);
+			}
+			if (carryBound) {
+				a_ctx->PSSetShaderResources(24, 1, &savedCarry);
+				SafeRelease(savedCarry);
+			}
+			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound)) {
 				a_ctx->CopyResource(g_probeStaging[probeSlot], g_probeBuf);
 				if (g_probeMeta[probeSlot].sweepStep >= 0) {
 					g_sweep.probed = true;   // this step's probe is submitted
@@ -4325,6 +4476,7 @@ namespace FogRenderer
 			AbortSweep(Settings::enable ? "Probe is no longer 2" : "fog switched off");
 		}
 		if (!Settings::enable) {
+			IndoorField::NotifyNotRendered();
 			return;
 		}
 		auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
@@ -4429,6 +4581,10 @@ namespace FogRenderer
 		const bool isInterior = cell && cell->IsInteriorCell();
 		if (isInterior != g_lastDrawInterior) {
 			g_histValid[0] = g_histValid[1] = false;   // clear temporal history across indoor<->outdoor transitions (Claude review #6)
+			if (!isInterior) {
+				g_indoorFadeStart = {};
+				g_indoorFadeCell = 0;
+			}
 			g_lastDrawInterior = isInterior;
 		}
 		IndoorDrawParams indoorDraw{};
@@ -4437,16 +4593,19 @@ namespace FogRenderer
 			if (IndoorProbe::Active()) IndoorProbe::AtDrawIndoors(a_stage, rawRtIndex, cell->GetFormID());   // [Debug] IndoorProbe
 			FogSight::Clear();   // no outdoor detection lines indoors in 1a
 			if (!InteriorGate::Active()) {
+				IndoorField::NotifyNotRendered();
 				++g_stats.skipNoWorld;
 				return;
 			}
 			const auto gate = InteriorGate::Current();
 			if (!gate.on || gate.cellFormId != cell->GetFormID() || !IndoorField::UploadIfReady(device, ctx, gate.entryGen)) {
+				IndoorField::NotifyNotRendered();
 				++g_stats.skipNoWorld;
 				return;
 			}
 			indoorGrid = IndoorField::PeekState();   // acknowledged only after WindField::UpdateWithGrid succeeds (GPT review #1)
 			if (!indoorGrid.ready || indoorGrid.resolution <= 0) {
+				IndoorField::NotifyNotRendered();
 				++g_stats.skipNotReady;
 				return;
 			}
@@ -4458,18 +4617,25 @@ namespace FogRenderer
 			indoorDraw.maxZ = indoorGrid.maxZ;
 			const auto& kindP = IndoorPresets::ForKind(gate.kind);
 			const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
-			indoorDraw.thickness = kindP.thickness * Settings::interiorHeightScale;
+			const auto  var = ComputeIndoorVariation(cell, gate.kind);
+			indoorDraw.thickness = kindP.thickness * Settings::interiorHeightScale * var.heightScale;
+			indoorDraw.densityVar = var.densityScale;
 			indoorDraw.upperHeight = styleP.hasUpperHaze ? styleP.upperHazeHeight : 0.0f;
 			const auto nowFade = std::chrono::steady_clock::now();
-			if (indoorGrid.rebuilt || g_indoorFadeStart == std::chrono::steady_clock::time_point{}) {
-				g_indoorFadeStart = nowFade;
+			const bool sameCellCulled = g_indoorFadeStart != std::chrono::steady_clock::time_point{} &&
+			                            g_indoorFadeCell == cell->GetFormID() && IndoorField::HasCulledMist();
+			if (indoorGrid.rebuilt || g_indoorFadeStart == std::chrono::steady_clock::time_point{} || g_indoorFadeCell != cell->GetFormID()) {
+				if (!sameCellCulled) {
+					g_indoorFadeStart = nowFade;
+				}
+				g_indoorFadeCell = cell->GetFormID();
 				g_histValid[0] = g_histValid[1] = false;   // reset temporal history atomically with new indoor floor
 			}
 			const float elapsed = std::chrono::duration<float>(nowFade - g_indoorFadeStart).count();
 			indoorDraw.fade = std::clamp(elapsed / 0.30f, 0.0f, 1.0f);
 			cpuDraw.count = true;
 		} else {
-			if (!cell || !space) {
+			if (!Settings::outdoorEnable || !cell || !space) {
 				FogSight::Clear();
 				++g_stats.skipNoWorld;
 				return;
@@ -4492,7 +4658,9 @@ namespace FogRenderer
 			if (Settings::placement && Settings::coarsePools) {
 				Terrain::UpdateCoarse(player->GetPosition());   // wide-valley pools (a few cells a frame)
 			}
-			if (Settings::farFog) {
+			const auto csFogLand = WeatherFog::GetCsFogState();
+			const bool farFogWanted = Settings::farFog && !(Settings::weatherCsAutoCompat && csFogLand.csLoaded && csFogLand.heightFogOn);
+			if (farFogWanted) {
 				Terrain::UpdateLand(player->GetPosition());     // the far layer's land table (up to 512 vertices a frame)
 			}
 			if (Settings::profiler) {
@@ -4551,7 +4719,7 @@ namespace FogRenderer
 				++g_heightTexRev;
 				Terrain::ClearDirty();
 			}
-			if (Settings::farFog && EnsureLandTexture(device)) {
+			if (farFogWanted && EnsureLandTexture(device)) {
 				UploadLand(ctx);
 			}
 		}
@@ -4676,6 +4844,7 @@ namespace FogRenderer
 			} else if (g_regionRule.kind == WorldspaceRules::Kind::kScale) {
 				g_weatherFactor *= g_regionRule.value;
 			}
+			g_lastExtWeatherFactor = g_weatherFactor;
 		}
 
 		// projMat as stored: row-vector convention, so clip.z = z*_33 + _43 and clip.w = z*_34.
@@ -4727,6 +4896,8 @@ namespace FogRenderer
 				gi.rebuilt = indoorGrid.rebuilt;
 				gi.indoor = true;
 				gi.indoorUploaded = indoorGrid.uploaded;
+				gi.indoorEntryGen = indoorGrid.entryGen;
+				gi.indoorThickness = indoorDraw.thickness;
 				gi.heights = IndoorField::FloorZSrv();
 				gi.floorMeta = IndoorField::FloorMetaSrv();
 				gi.sideBits = IndoorField::SideBitsSrv();
@@ -4744,14 +4915,14 @@ namespace FogRenderer
 			if (isInterior) {
 				const auto& kindP = IndoorPresets::ForKind(indoorDraw.kind);
 				const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
-				const float indoorDensity = kindP.densityScale * styleP.floorDensityScale * Settings::interiorDensityScale;
+				const float indoorDensity = kindP.densityScale * styleP.floorDensityScale * Settings::interiorDensityScale * indoorDraw.densityVar;
 				const float indoorPoolBoost = kindP.poolScale * styleP.poolBoost;
 				const float upperH = styleP.hasUpperHaze ? styleP.upperHazeHeight : 0.0f;
-				const float upperD = styleP.hasUpperHaze ? styleP.upperHazeDensity * Settings::interiorDensityScale : 0.0f;
+				const float upperD = styleP.hasUpperHaze ? styleP.upperHazeDensity * Settings::interiorDensityScale * indoorDraw.densityVar : 0.0f;
 				CpuScope cpuCols{ g_cpuCols, Settings::profiler, true };
 				WindField::BuildColumns(ctx, nullptr, nullptr, { indoorDensity, 0.0f, 1.0f, 0.0f },
 					{ 0.0f, upperH, upperD, indoorPoolBoost }, { 0.0f, 0.0f, 0.0f, 0.0f },
-					{ Settings::wispAmount, 0.0f, 0.0f, 0.0f }, nullptr, { 0.0f, 0.0f, 0.0f, 0.0f },
+					{ Settings::wispAmount, 0.0f, Settings::interiorSurfaceResponse, Settings::interiorBankAmount }, nullptr, { 0.0f, 0.0f, 0.0f, 0.0f },
 					{ 0.0f, 0.0f, 0.0f, 0.0f }, 0, true, indoorDraw.thickness);
 			} else {
 				{
@@ -4958,6 +5129,16 @@ namespace FogRenderer
 			before.Release();
 		}
 
+		if (isInterior) {
+			if (drawn && fieldOk && WindField::ColumnSrv() != nullptr && Settings::interiorDensityScale > 0.0f && Settings::opacity > 0.0f) {
+				IndoorField::NotifyRendered(indoorGrid.floorGen, indoorDraw.fade);
+			} else {
+				IndoorField::NotifyNotRendered();
+			}
+		} else {
+			IndoorField::NotifyNotRendered();
+		}
+
 		if (drawn && (g_stats.draws == 0 || g_logCamera)) {
 			g_logCamera = false;
 			const float* vpm = cb.viewProj;
@@ -5000,7 +5181,10 @@ namespace FogRenderer
 		Terrain::Reset();
 		IndoorField::Invalidate();
 		g_indoorFadeStart = {};
+		g_indoorFadeCell = 0;
 		g_indoorLightLoggedCell = 0;
+		g_indoorVarLoggedCell = 0;
+		g_lastExtResetReq.store(true, std::memory_order_release);
 		g_noDrawLogged.fill(false);   // each reason is logged again once per loaded game (written by the render thread too: a lost flag only repeats a line)
 		g_heightFogBaseSet = false;   // a load can move the player anywhere
 		g_condWind = -1.0f;           // the conditions' wind starts from the loaded game's wind

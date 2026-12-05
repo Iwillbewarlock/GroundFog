@@ -8,10 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace IndoorFieldMath
@@ -23,18 +26,73 @@ namespace IndoorFieldMath
 	inline constexpr int   kSwitchConfirmTicks = 30;    // consecutive mismatch checks (or frames) before floor switch
 	inline constexpr float kPartialOverlapRatio = 0.70f;
 	inline constexpr float kPartialHeightTol = 16.0f;
-	inline constexpr float kMistFeatherUnits = 16.0f;   // smooth OBB edge fade to avoid hard box seams
+	inline constexpr float kMistFeatherUnits = 16.0f;   // smooth OBB edge fade to avoid hard box seams (Way A)
+	inline constexpr float kMaxMistScale = 4.0f;        // IndoorFloorMeta.a encodes mistScale / kMaxMistScale in [0, 4]
 	inline constexpr float kWaterPoolMargin = 16.0f;    // navmesh floor at or near waterHeight counts as pooled
 	inline constexpr float kHollowScaleUnits = 48.0f;   // local hollow depth that reaches poolFactor 1.0
 
-	// Pure POD snapshot of an authored mist reference (FXMistLow* / FXVolumeMist*) copied on the main thread.
+	inline float EncodeMistScale(float a_scale)
+	{
+		return std::clamp(a_scale, 0.0f, kMaxMistScale) / kMaxMistScale;
+	}
+
+	inline float DecodeMistScale(std::uint32_t a_packedMeta)
+	{
+		return (static_cast<float>((a_packedMeta >> 24) & 0xFFu) / 255.0f) * kMaxMistScale;
+	}
+
+	// Configuration for handling authored vanilla floor mist in fog-enabled interior cells.
+	struct MistConfig
+	{
+		int   mode{ 1 };               // 0 = Way A suppress, 1 = Way B hybrid replace (default), 2 = keep both
+		int   scope{ 0 };              // 0 = fxmistlow* only (safe default), 1 = extended floor/rolling mist
+		float suppression{ 0.6f };     // Way A and unreplaced-fallback suppression [0, 1]
+		float baseFloorScale{ 0.75f }; // Way B normal floor density multiplier [0, 2]
+		float replaceBoost{ 1.5f };    // Way B replaced mist spot density multiplier [0.5, 3]
+		bool operator==(const MistConfig&) const = default;
+	};
+
+	// Classifies whether a NIF model path is a floor-mist mesh eligible under a_scope (0 = fxmistlow* only, 1 = extended).
+	// Explicitly excludes non-floor FX (light beams, waterfalls, large smoke, dust) in all scopes.
+	inline bool ClassifyMistModel(std::string_view a_path, int a_scope)
+	{
+		const auto  cut = a_path.find_last_of("\\/");
+		std::string file(cut == std::string_view::npos ? a_path : a_path.substr(cut + 1));
+		for (auto& c : file) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (file.empty()) return false;
+
+		static constexpr std::string_view kExcludes[] = { "ambbeam", "waterfall", "smokelarge", "dust" };
+		for (const auto ex : kExcludes) {
+			if (file.find(ex) != std::string::npos) return false;
+		}
+		if (a_scope <= 0) {
+			return file.rfind("fxmistlow", 0) == 0;
+		}
+		static constexpr std::string_view kExtendedPrefixes[] = {
+			"fxmistlow",
+			"fxvolumemist",
+			"fxsmokewetmist",
+			"fxmiststreet",
+			"fxfogrollingfacing",
+			"fxfog01",
+			"fxfogfacing",
+			"fxambblowingfog"
+		};
+		for (const auto p : kExtendedPrefixes) {
+			if (file.rfind(p, 0) == 0) return true;
+		}
+		return false;
+	}
+
+	// Pure POD snapshot of an authored mist reference (FXMistLow* etc.) copied on the main thread.
 	struct MistObb
 	{
-		float pos[3]{};
-		float rot[3]{};    // Skyrim Euler XYZ radians (NiMatrix3::SetEulerAnglesXYZ: Rx * Ry * Rz)
-		float bmin[3]{};
-		float bmax[3]{};
-		float scale{ 1.0f };
+		std::uint32_t refFormId{ 0 };
+		float         pos[3]{};
+		float         rot[3]{};    // Skyrim Euler XYZ radians (NiMatrix3::SetEulerAnglesXYZ: Rx * Ry * Rz)
+		float         bmin[3]{};
+		float         bmax[3]{};
+		float         scale{ 1.0f };
 	};
 
 	struct NavSummary
@@ -69,7 +127,8 @@ namespace IndoorFieldMath
 		IndoorNav::Vec3                   playerPos;
 		float                             worldSize{ 6144.0f };
 		int                               resolution{ 384 };
-		float                             mistSuppression{ 0.6f };
+		MistConfig                        mistCfg;
+		std::vector<std::uint32_t>        previouslyCulledIds;
 		std::size_t                       obstacleCount{ 0 };
 		// Optional portal-graph room POD (main thread QPointWithin): meshTriRoom[mesh][tri] = room id (-1 = none)
 		int                               roomCount{ 0 };
@@ -104,9 +163,11 @@ namespace IndoorFieldMath
 
 		// GPU upload buffers (resolution x resolution, row-major y * N + x):
 		std::vector<float>         floorZ;      // R32_FLOAT: valid floor z or kInvalidFloorZ
-		std::vector<std::uint32_t> floorMeta;   // R8G8B8A8_UNORM packed: R=valid, G=openness, B=poolFactor, A=mistSuppress
+		std::vector<std::uint32_t> floorMeta;   // R8G8B8A8_UNORM packed: R=valid, G=openness, B=poolFactor, A=mistScale/4.0
 		std::vector<std::uint8_t>  sideBits;    // R8_UINT: 0=E, 1=N, 2=W, 3=S (1 = blocked; 0 on invalid texels)
 		std::vector<int>           texelRoom;   // per texel room id (-1 = none / invalid), used by IndoorLightMask
+		// Sorted, deduplicated TESObjectREFR FormIDs eligible for Way B SetAppCulled(true) on this built grid.
+		std::vector<std::uint32_t> replaceableMistIds;
 	};
 
 	inline std::uint32_t PackRgba8(float a_r, float a_g, float a_b, float a_a)
@@ -126,43 +187,234 @@ namespace IndoorFieldMath
 		return t * t * (3.0f - 2.0f * t);
 	}
 
+	// Precomputed OBB transform and world bounds for fast per-texel MistSuppress / MistWeight2D evaluation.
+	// Matches CommonLibSSE-NG NiMatrix3::SetEulerAnglesXYZ(rx, ry, rz) (NiMatrix3.cpp:115-123):
+	//   world = pos + R * (scale * local),   local = R^T * ((world - pos) / scale).
+	struct MistObbCache
+	{
+		MistObb obb;
+		float   scale{ 1.0f };
+		float   invScale{ 1.0f };
+		float   r00{ 1.0f }, r01{ 0.0f }, r02{ 0.0f };
+		float   r10{ 0.0f }, r11{ 1.0f }, r12{ 0.0f };
+		float   r20{ 0.0f }, r21{ 0.0f }, r22{ 1.0f };
+		float   cx{ 0.0f }, cy{ 0.0f }, cz{ 0.0f };     // local AABB centre
+		float   hx{ 16.0f }, hy{ 16.0f };               // local XY half-extents (clamped >= 16)
+		float   wcx{ 0.0f }, wcy{ 0.0f }, wcz{ 0.0f };  // world centre
+		float   wMinX{ 0.0f }, wMaxX{ 0.0f };           // expanded world XY culling bounds
+		float   wMinY{ 0.0f }, wMaxY{ 0.0f };
+		float   wMinZ{ 0.0f }, wMaxZ{ 0.0f };           // exact OBB world Z interval
+
+		static MistObbCache Build(const MistObb& a_m)
+		{
+			MistObbCache c;
+			c.obb = a_m;
+			c.scale = std::max(a_m.scale, 1e-4f);
+			c.invScale = 1.0f / c.scale;
+			const float cosX = std::cos(a_m.rot[0]), sinX = std::sin(a_m.rot[0]);
+			const float cosY = std::cos(a_m.rot[1]), sinY = std::sin(a_m.rot[1]);
+			const float cosZ = std::cos(a_m.rot[2]), sinZ = std::sin(a_m.rot[2]);
+			c.r00 = cosY * cosZ;
+			c.r01 = cosY * sinZ;
+			c.r02 = -sinY;
+			c.r10 = sinX * sinY * cosZ - cosX * sinZ;
+			c.r11 = sinX * sinY * sinZ + cosX * cosZ;
+			c.r12 = sinX * cosY;
+			c.r20 = cosX * sinY * cosZ + sinX * sinZ;
+			c.r21 = cosX * sinY * sinZ - sinX * cosZ;
+			c.r22 = cosX * cosY;
+
+			c.cx = 0.5f * (a_m.bmin[0] + a_m.bmax[0]);
+			c.cy = 0.5f * (a_m.bmin[1] + a_m.bmax[1]);
+			c.cz = 0.5f * (a_m.bmin[2] + a_m.bmax[2]);
+			c.hx = std::max(0.5f * (a_m.bmax[0] - a_m.bmin[0]), 16.0f);
+			c.hy = std::max(0.5f * (a_m.bmax[1] - a_m.bmin[1]), 16.0f);
+			c.World(c.cx, c.cy, c.cz, c.wcx, c.wcy, c.wcz);
+
+			c.wMinZ = std::numeric_limits<float>::infinity();
+			c.wMaxZ = -std::numeric_limits<float>::infinity();
+			for (int k = 0; k < 8; ++k) {
+				const float lx = (k & 1) ? a_m.bmax[0] : a_m.bmin[0];
+				const float ly = (k & 2) ? a_m.bmax[1] : a_m.bmin[1];
+				const float lz = (k & 4) ? a_m.bmax[2] : a_m.bmin[2];
+				float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+				c.World(lx, ly, lz, wx, wy, wz);
+				c.wMinZ = std::min(c.wMinZ, wz);
+				c.wMaxZ = std::max(c.wMaxZ, wz);
+			}
+
+			// Expanded XY bounding box covering both 1.15x XY ellipse and kMistFeatherUnits Way A margin
+			const float ex = c.hx * 1.20f;
+			const float ey = c.hy * 1.20f;
+			const float ez = std::max(0.5f * (a_m.bmax[2] - a_m.bmin[2]), 1.0f);
+			c.wMinX = std::numeric_limits<float>::infinity();
+			c.wMaxX = -std::numeric_limits<float>::infinity();
+			c.wMinY = std::numeric_limits<float>::infinity();
+			c.wMaxY = -std::numeric_limits<float>::infinity();
+			for (int k = 0; k < 8; ++k) {
+				const float lx = c.cx + ((k & 1) ? ex : -ex);
+				const float ly = c.cy + ((k & 2) ? ey : -ey);
+				const float lz = c.cz + ((k & 4) ? ez : -ez);
+				float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+				c.World(lx, ly, lz, wx, wy, wz);
+				c.wMinX = std::min(c.wMinX, wx);
+				c.wMaxX = std::max(c.wMaxX, wx);
+				c.wMinY = std::min(c.wMinY, wy);
+				c.wMaxY = std::max(c.wMaxY, wy);
+			}
+			c.wMinX -= kMistFeatherUnits;
+			c.wMaxX += kMistFeatherUnits;
+			c.wMinY -= kMistFeatherUnits;
+			c.wMaxY += kMistFeatherUnits;
+			return c;
+		}
+
+		void World(float a_lx, float a_ly, float a_lz, float& a_wx, float& a_wy, float& a_wz) const
+		{
+			const float sx = a_lx * scale;
+			const float sy = a_ly * scale;
+			const float sz = a_lz * scale;
+			a_wx = obb.pos[0] + r00 * sx + r01 * sy + r02 * sz;
+			a_wy = obb.pos[1] + r10 * sx + r11 * sy + r12 * sz;
+			a_wz = obb.pos[2] + r20 * sx + r21 * sy + r22 * sz;
+		}
+
+		void Local(float a_wx, float a_wy, float a_wz, float& a_lx, float& a_ly, float& a_lz) const
+		{
+			const float dx = (a_wx - obb.pos[0]) * invScale;
+			const float dy = (a_wy - obb.pos[1]) * invScale;
+			const float dz = (a_wz - obb.pos[2]) * invScale;
+			a_lx = r00 * dx + r10 * dy + r20 * dz;
+			a_ly = r01 * dx + r11 * dy + r21 * dz;
+			a_lz = r02 * dx + r12 * dy + r22 * dz;
+		}
+
+		float SuppressAt(float a_wx, float a_wy, float a_wz, float a_strength) const
+		{
+			if (!(a_strength > 0.0f)) return 0.0f;
+			// Ignore ceiling/sub-floor mist whose reference origin is far from the floor sample (vanilla +-457..+-1273 cube bounds)
+			if (wcz < a_wz - 88.0f || wcz > a_wz + 160.0f) return 0.0f;
+			if (a_wx < wMinX || a_wx > wMaxX || a_wy < wMinY || a_wy > wMaxY) return 0.0f;
+			if (a_wz < wMinZ - kMistFeatherUnits || a_wz > wMaxZ + kMistFeatherUnits) return 0.0f;
+			float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+			Local(a_wx, a_wy, a_wz, lx, ly, lz);
+			const float ox = std::max({ obb.bmin[0] - lx, lx - obb.bmax[0], 0.0f });
+			const float oy = std::max({ obb.bmin[1] - ly, ly - obb.bmax[1], 0.0f });
+			const float oz = std::max({ obb.bmin[2] - lz, lz - obb.bmax[2], 0.0f });
+			const float outDist = std::sqrt(ox * ox + oy * oy + oz * oz) * scale;
+			if (outDist >= kMistFeatherUnits) return 0.0f;
+			return (1.0f - SmoothStep(0.0f, kMistFeatherUnits, outDist)) * a_strength;
+		}
+
+		// Way B floor-spot weight [0, 1]: checks reference centre Z (wcz) against floor [fz-64, fz+160] rather than
+		// raw mesh bounds (vanilla FXMistLow* carry +-457..+-1273 cube bounds, mist_heights.md: 89% of real floor mist
+		// sits within [-64, +128] of the floor while floating ceiling mist sits >= +240), then applies 2D XY ellipse feather
+		// (1 - SmoothStep(0.45, 1.15, rNorm)). Vertically tilted cards (|r22| < 0.5) fall back to world-XY footprint ellipse.
+		float Weight2D(float a_wx, float a_wy, float a_fz) const
+		{
+			if (wcz < a_fz - 64.0f || wcz > a_fz + 160.0f) return 0.0f;
+			if (a_wx < wMinX || a_wx > wMaxX || a_wy < wMinY || a_wy > wMaxY) return 0.0f;
+			float rNorm = 0.0f;
+			if (std::fabs(r22) < 0.5f) {
+				const float whx = std::max(0.5f * (wMaxX - wMinX) - kMistFeatherUnits, 16.0f);
+				const float why = std::max(0.5f * (wMaxY - wMinY) - kMistFeatherUnits, 16.0f);
+				rNorm = std::hypot((a_wx - wcx) / whx, (a_wy - wcy) / why);
+			} else {
+				float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+				Local(a_wx, a_wy, wcz, lx, ly, lz);
+				const float nx = (lx - cx) / hx;
+				const float ny = (ly - cy) / hy;
+				rNorm = std::hypot(nx, ny);
+			}
+			return 1.0f - SmoothStep(0.45f, 1.15f, rNorm);
+		}
+	};
+
+	// Convenience helper for unit tests and single-OBB Way B weight queries.
+	inline float MistWeight2D(const MistObb& a_m, float a_wx, float a_wy, float a_fz)
+	{
+		return MistObbCache::Build(a_m).Weight2D(a_wx, a_wy, a_fz);
+	}
+
 	// Mist suppression factor [0, a_strength] for a world point against authored mist OBBs (Way A).
 	inline float MistSuppressAt(float a_wx, float a_wy, float a_wz, const std::vector<MistObb>& a_mists, float a_strength)
 	{
 		if (a_mists.empty() || !(a_strength > 0.0f)) return 0.0f;
 		float best = 0.0f;
 		for (const auto& m : a_mists) {
-			const float invScale = 1.0f / std::max(m.scale, 1e-4f);
-			const float dx = (a_wx - m.pos[0]) * invScale;
-			const float dy = (a_wy - m.pos[1]) * invScale;
-			const float dz = (a_wz - m.pos[2]) * invScale;
-			// Matches CommonLibSSE-NG NiMatrix3::SetEulerAnglesXYZ(rx, ry, rz) (NiMatrix3.cpp:115-123);
-			// world = pos + R * (scale * local) => local = R^T * ((world - pos) / scale).
-			const float cx = std::cos(m.rot[0]), sx = std::sin(m.rot[0]);
-			const float cy = std::cos(m.rot[1]), sy = std::sin(m.rot[1]);
-			const float cz = std::cos(m.rot[2]), sz = std::sin(m.rot[2]);
-			const float r00 = cy * cz;
-			const float r01 = cy * sz;
-			const float r02 = -sy;
-			const float r10 = sx * sy * cz - cx * sz;
-			const float r11 = sx * sy * sz + cx * cz;
-			const float r12 = sx * cy;
-			const float r20 = cx * sy * cz + sx * sz;
-			const float r21 = cx * sy * sz - sx * cz;
-			const float r22 = cx * cy;
-			const float lx = r00 * dx + r10 * dy + r20 * dz;
-			const float ly = r01 * dx + r11 * dy + r21 * dz;
-			const float lz = r02 * dx + r12 * dy + r22 * dz;
-			const float ox = std::max({ m.bmin[0] - lx, lx - m.bmax[0], 0.0f });
-			const float oy = std::max({ m.bmin[1] - ly, ly - m.bmax[1], 0.0f });
-			const float oz = std::max({ m.bmin[2] - lz, lz - m.bmax[2], 0.0f });
-			const float outDist = std::sqrt(ox * ox + oy * oy + oz * oz) * std::max(m.scale, 1e-4f);
-			if (outDist >= kMistFeatherUnits) continue;
-			const float w = 1.0f - SmoothStep(0.0f, kMistFeatherUnits, outDist);
-			best = std::max(best, w * a_strength);
+			best = std::max(best, MistObbCache::Build(m).SuppressAt(a_wx, a_wy, a_wz, a_strength));
 			if (best >= a_strength) break;
 		}
 		return std::clamp(best, 0.0f, 1.0f);
+	}
+
+	// Evaluates which authored mist OBBs are eligible for Way B replacement on the current floor grid, applying radial and
+	// footprint-coverage hysteresis against a_previouslyCulledIds so recentering never flickers.
+	inline std::vector<std::uint8_t> EvaluateMistReplaceable(const IndoorNav::Grid& a_grid, const std::vector<float>& a_floorZ,
+		const std::vector<MistObbCache>& a_cached, const MistConfig& a_mistCfg, const std::vector<std::uint32_t>& a_previouslyCulledIds,
+		std::vector<std::uint32_t>& a_outReplaceableIds)
+	{
+		a_outReplaceableIds.clear();
+		std::vector<std::uint8_t> replaced(a_cached.size(), 0u);
+		if (a_mistCfg.mode != 1 || a_cached.empty() || a_grid.n <= 0 || !(a_grid.texel > 0.0f)) return replaced;
+
+		const int   n = a_grid.n;
+		const float halfWorld = std::max(0.5f * static_cast<float>(n) * a_grid.texel, 1.0f);
+		const float gxMid = a_grid.x0 + halfWorld;
+		const float gyMid = a_grid.y0 + halfWorld;
+
+		static constexpr float kGrid5[5] = { -0.8f, -0.4f, 0.0f, 0.4f, 0.8f };
+		for (std::size_t idx = 0; idx < a_cached.size(); ++idx) {
+			const auto& c = a_cached[idx];
+			if (c.obb.refFormId == 0) continue;
+
+			const bool  wasCulled = std::find(a_previouslyCulledIds.begin(), a_previouslyCulledIds.end(), c.obb.refFormId) != a_previouslyCulledIds.end();
+			const float rCenter = std::hypot(c.wcx - gxMid, c.wcy - gyMid) / halfWorld;
+			const float rLimit = wasCulled ? 0.80f : 0.70f;
+			if (rCenter > rLimit) continue;
+
+			int totalSamples = 0;
+			int covered = 0;
+			int bakedTexels = 0;
+			int lastTi = -1, lastTj = -1;
+			for (float v : kGrid5) {
+				for (float u : kGrid5) {
+					if (u * u + v * v > 1.001f) continue;   // 21 samples inside unit disk
+					++totalSamples;
+					float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+					c.World(c.cx + u * c.hx, c.cy + v * c.hy, c.cz, sx, sy, sz);
+					const float rTex = std::hypot(sx - gxMid, sy - gyMid) / halfWorld;
+					if (rTex > 0.80f) continue;
+					const int ti = static_cast<int>(std::floor((sx - a_grid.x0) / a_grid.texel));
+					const int tj = static_cast<int>(std::floor((sy - a_grid.y0) / a_grid.texel));
+					if (ti < 0 || tj < 0 || ti >= n || tj >= n) continue;
+					const float fz = a_floorZ[static_cast<std::size_t>(tj) * static_cast<std::size_t>(n) + static_cast<std::size_t>(ti)];
+					if (!(fz > -1.0e29f)) continue;
+					// Evaluate Weight2D at actual baked texel centre so tiny OBBs between coarse texels are never culled with 0 baked boost
+					const float tcx = a_grid.cx(ti);
+					const float tcy = a_grid.cy(tj);
+					if (c.Weight2D(tcx, tcy, fz) > 0.1f) {
+						++covered;
+						if (ti != lastTi || tj != lastTj) {
+							++bakedTexels;
+							lastTi = ti;
+							lastTj = tj;
+						}
+					}
+				}
+			}
+			const float coverage = totalSamples > 0 ? static_cast<float>(covered) / static_cast<float>(totalSamples) : 0.0f;
+			// Vanilla fxmistlow01 boxes are 914u wide and routinely overhang cave walls (dungeon median navmesh share 0.48,
+			// corridor spots 0.32..0.47 per mist_heights.md); 0.30 enter / 0.22 keep replaces corridor mist while rejecting cliff/off-nav mist.
+			const bool  pass = bakedTexels >= 1 && (wasCulled ? (covered >= 3 && coverage >= 0.22f) : (covered >= 4 && coverage >= 0.30f));
+			if (pass) {
+				replaced[idx] = 1u;
+				a_outReplaceableIds.push_back(c.obb.refFormId);
+			}
+		}
+		std::sort(a_outReplaceableIds.begin(), a_outReplaceableIds.end());
+		a_outReplaceableIds.erase(std::unique(a_outReplaceableIds.begin(), a_outReplaceableIds.end()), a_outReplaceableIds.end());
+		return replaced;
 	}
 
 	// 2D SideBits visibility test from texel (a_x0, a_y0) to (a_x1, a_y1). Returns false if any crossed grid face is blocked
@@ -235,9 +487,10 @@ namespace IndoorFieldMath
 		return static_cast<float>(openTotal) / static_cast<float>(8 * kSteps);
 	}
 
-	// Bakes floorZ, sideBits, openness, poolFactor, mistSuppress, and minZ/maxZ from an already chosen floor grid.
+	// Bakes floorZ, sideBits, openness, poolFactor, mistScale (A channel = mistScale / 4.0), replaceableMistIds, and minZ/maxZ.
 	inline void BakeBuffers(const IndoorNav::Graph& a_g, const IndoorNav::Grid& a_grid, const IndoorNav::Choice& a_choice, bool a_hasWater,
-		float a_waterHeight, const std::vector<MistObb>& a_mists, float a_mistSuppression, BuiltGrid& a_out)
+		float a_waterHeight, const std::vector<MistObb>& a_mists, const MistConfig& a_mistCfg,
+		const std::vector<std::uint32_t>& a_previouslyCulledIds, BuiltGrid& a_out)
 	{
 		const int         n = a_grid.n;
 		const std::size_t count = a_grid.count();
@@ -252,6 +505,7 @@ namespace IndoorFieldMath
 		a_out.floorZ.assign(count, kInvalidFloorZ);
 		a_out.floorMeta.assign(count, 0u);
 		a_out.texelRoom.assign(count, -1);
+		a_out.replaceableMistIds.clear();
 
 		float minZ = std::numeric_limits<float>::infinity();
 		float maxZ = -std::numeric_limits<float>::infinity();
@@ -296,7 +550,16 @@ namespace IndoorFieldMath
 			}
 		}
 
-		// Second pass: openness, local hollow/water poolFactor, and authored mist suppression
+		// Precompute OBB caches and Way B replaceable set before baking per-texel mistScale
+		std::vector<MistObbCache> cachedMists;
+		cachedMists.reserve(a_mists.size());
+		for (const auto& m : a_mists) cachedMists.push_back(MistObbCache::Build(m));
+		const auto replacedMask = EvaluateMistReplaceable(a_grid, a_out.floorZ, cachedMists, a_mistCfg, a_previouslyCulledIds, a_out.replaceableMistIds);
+		const float baseScale = std::clamp(a_mistCfg.baseFloorScale, 0.0f, kMaxMistScale);
+		const float boostScale = std::max(baseScale, std::clamp(a_mistCfg.replaceBoost, 0.0f, kMaxMistScale));
+		const float supStrength = std::clamp(a_mistCfg.suppression, 0.0f, 1.0f);
+
+		// Second pass: openness, local hollow/water poolFactor, and authored mist scaling (Way A / Way B / Keep)
 		for (int j = 0; j < n; ++j) {
 			const float cy = a_grid.cy(j);
 			for (int i = 0; i < n; ++i) {
@@ -329,8 +592,62 @@ namespace IndoorFieldMath
 				const float hollow = cntZ > 0 ? std::clamp((sumZ / static_cast<float>(cntZ) - fz) / kHollowScaleUnits, 0.0f, 1.0f) : 0.0f;
 				const float waterPool = (validWater && a_choice.z[t] <= a_waterHeight + kWaterPoolMargin) ? 1.0f : 0.0f;
 				const float pool = std::max(hollow, waterPool);
-				const float mist = MistSuppressAt(cx, cy, fz + 24.0f, a_mists, a_mistSuppression);
-				a_out.floorMeta[t] = PackRgba8(1.0f, open, pool, mist);
+
+				// Steep indoor stairs / spiral staircases: attenuate floor fog on steep treads so elevated steps do not
+				// stack into a floating vertical fog column while flat floors and gentle ramps (<= ~20 deg) stay full.
+				float triSlope = 0.0f;
+				const int node = a_choice.node[t];
+				if (node >= 0 && static_cast<std::size_t>(node) < a_g.size()) {
+					const auto& pa = a_g.a[static_cast<std::size_t>(node)];
+					const auto& pb = a_g.b[static_cast<std::size_t>(node)];
+					const auto& pc = a_g.c[static_cast<std::size_t>(node)];
+					const float e1x = pb.x - pa.x, e1y = pb.y - pa.y, e1z = pb.z - pa.z;
+					const float e2x = pc.x - pa.x, e2y = pc.y - pa.y, e2z = pc.z - pa.z;
+					const float nx = e1y * e2z - e1z * e2y;
+					const float ny = e1z * e2x - e1x * e2z;
+					const float nz = e1x * e2y - e1y * e2x;
+					const float nv = std::fabs(nz);
+					if (nv > 1.0e-4f) {
+						triSlope = std::hypot(nx, ny) / nv;
+					}
+				}
+				float gradSum = 0.0f;
+				int   gradCnt = 0;
+				for (int d = 0; d < 4; ++d) {
+					const int nx = i + kDi[d], ny = j + kDj[d];
+					if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+					if (!LineVisible(a_out.sideBits, n, i, j, nx, ny)) continue;
+					const float nz = a_out.floorZ[static_cast<std::size_t>(ny) * static_cast<std::size_t>(n) + static_cast<std::size_t>(nx)];
+					if (!(nz > -1.0e29f)) continue;
+					gradSum += std::fabs(nz - fz) / std::max(a_grid.texel, 1.0f);
+					++gradCnt;
+				}
+				const float localSlope = std::max(triSlope, gradCnt > 0 ? (gradSum / static_cast<float>(gradCnt)) : 0.0f);
+				const float stairKeep = 1.0f - 0.92f * SmoothStep(0.36f, 0.78f, localSlope);
+
+				float mistScale = 1.0f;
+				if (a_mistCfg.mode == 0) {
+					float sup = 0.0f;
+					for (const auto& cm : cachedMists) {
+						sup = std::max(sup, cm.SuppressAt(cx, cy, fz + 24.0f, supStrength));
+						if (sup >= supStrength) break;
+					}
+					mistScale = std::clamp(1.0f - sup, 0.0f, 1.0f);
+				} else if (a_mistCfg.mode == 1) {
+					float replaceW = 0.0f;
+					float remainSup = 0.0f;
+					for (std::size_t k = 0; k < cachedMists.size(); ++k) {
+						if (replacedMask[k]) {
+							replaceW = std::max(replaceW, cachedMists[k].Weight2D(cx, cy, fz));
+						} else if (supStrength > 0.0f) {
+							remainSup = std::max(remainSup, cachedMists[k].SuppressAt(cx, cy, fz + 24.0f, supStrength));
+						}
+					}
+					const float target = baseScale + replaceW * (boostScale - baseScale);
+					mistScale = std::clamp(target * (1.0f - std::clamp(remainSup, 0.0f, 1.0f)), 0.0f, kMaxMistScale);
+				}
+				mistScale *= stairKeep;
+				a_out.floorMeta[t] = PackRgba8(1.0f, open, pool, EncodeMistScale(mistScale));
 			}
 		}
 	}
@@ -387,7 +704,7 @@ namespace IndoorFieldMath
 		const auto  cov = IndoorNav::Rasterise(*out.graph, grid);
 		std::size_t conflicts = 0;
 		out.choice = IndoorNav::ChooseByFlood(cov, out.dist, kLevelGapUnits, conflicts);
-		BakeBuffers(*out.graph, grid, out.choice, a_in.hasWater, a_in.waterHeight, a_in.mistObbs, a_in.mistSuppression, out);
+		BakeBuffers(*out.graph, grid, out.choice, a_in.hasWater, a_in.waterHeight, a_in.mistObbs, a_in.mistCfg, a_in.previouslyCulledIds, out);
 		return out;
 	}
 
@@ -404,10 +721,16 @@ namespace IndoorFieldMath
 		return validPrev > 0 ? static_cast<float>(matched) / static_cast<float>(validPrev) : 0.0f;
 	}
 
-	// Re-floods from a new start node on the kept graph (multi-level switch). Sets partialUpdate = true when >= 70% of
-	// valid texels kept the same floor height.
+	// Re-floods from a new start node on the kept graph (multi-level switch or disconnected room). Also recenters the
+	// grid onto (a_playerX, a_playerY) whenever the player is past recenter distance or a_prev had !hasValidFloor so a
+	// far teleport/jump to another room never leaves the grid stuck at the old origin with !hasValidFloor forever.
+	// Sets partialUpdate = true when unshifted and >= 70% of valid texels kept the same floor height.
 	inline BuiltGrid RefloodFromGraph(const BuiltGrid& a_prev, int a_newStart, bool a_hasWater, float a_waterHeight,
-		const std::vector<MistObb>& a_mists, float a_mistSuppression, std::uint64_t a_floorGen)
+		const std::vector<MistObb>& a_mists, const MistConfig& a_mistCfg, const std::vector<std::uint32_t>& a_previouslyCulledIds,
+		std::uint64_t a_floorGen,
+		float a_playerX = std::numeric_limits<float>::quiet_NaN(),
+		float a_playerY = std::numeric_limits<float>::quiet_NaN(),
+		float a_recenterDistance = 0.0f)
 	{
 		BuiltGrid out;
 		out.entryGen = a_prev.entryGen;
@@ -421,18 +744,31 @@ namespace IndoorFieldMath
 		if (!out.graph) return out;
 		out.dist = IndoorNav::Flood(*out.graph, a_newStart);
 		IndoorNav::Grid grid{ a_prev.originX, a_prev.originY, a_prev.texel, a_prev.resolution };
-		const auto      cov = IndoorNav::Rasterise(*out.graph, grid);
-		std::size_t     conflicts = 0;
+		bool            shifted = false;
+		if (std::isfinite(a_playerX) && std::isfinite(a_playerY) && a_prev.resolution > 0) {
+			const float cx = a_prev.originX + 0.5f * a_prev.worldSize;
+			const float cy = a_prev.originY + 0.5f * a_prev.worldSize;
+			const float recenter = std::max(a_recenterDistance, a_prev.texel * 2.0f);
+			if (!a_prev.hasValidFloor || std::fabs(a_playerX - cx) >= recenter || std::fabs(a_playerY - cy) >= recenter) {
+				grid = MakeSnappedGrid(a_playerX, a_playerY, a_prev.worldSize, a_prev.resolution);
+				out.shiftDx = static_cast<int>(std::lround((grid.x0 - a_prev.originX) / grid.texel));
+				out.shiftDy = static_cast<int>(std::lround((grid.y0 - a_prev.originY) / grid.texel));
+				shifted = (out.shiftDx != 0 || out.shiftDy != 0);
+			}
+		}
+		const auto  cov = IndoorNav::Rasterise(*out.graph, grid);
+		std::size_t conflicts = 0;
 		out.choice = IndoorNav::ChooseByFlood(cov, out.dist, kLevelGapUnits, conflicts);
-		BakeBuffers(*out.graph, grid, out.choice, a_hasWater, a_waterHeight, a_mists, a_mistSuppression, out);
-		out.partialUpdate = FloorOverlapRatio(a_prev, out) >= kPartialOverlapRatio;
+		BakeBuffers(*out.graph, grid, out.choice, a_hasWater, a_waterHeight, a_mists, a_mistCfg, a_previouslyCulledIds, out);
+		out.partialUpdate = !shifted && FloorOverlapRatio(a_prev, out) >= kPartialOverlapRatio;
 		return out;
 	}
 
 	// Recenters the grid by integer texels (sx, sy) toward the player, preserving existing choices in the interior and
 	// rasterising only the newly exposed strips (falls back to full rasterise when shift >= N/2).
 	inline BuiltGrid RecenterGrid(const BuiltGrid& a_prev, float a_playerX, float a_playerY, bool a_hasWater, float a_waterHeight,
-		const std::vector<MistObb>& a_mists, float a_mistSuppression, std::uint64_t a_floorGen)
+		const std::vector<MistObb>& a_mists, const MistConfig& a_mistCfg, const std::vector<std::uint32_t>& a_previouslyCulledIds,
+		std::uint64_t a_floorGen)
 	{
 		const int   n = a_prev.resolution;
 		const float texel = a_prev.texel;
@@ -506,7 +842,7 @@ namespace IndoorFieldMath
 				}
 			}
 		}
-		BakeBuffers(g, nextGrid, out.choice, a_hasWater, a_waterHeight, a_mists, a_mistSuppression, out);
+		BakeBuffers(g, nextGrid, out.choice, a_hasWater, a_waterHeight, a_mists, a_mistCfg, a_previouslyCulledIds, out);
 		return out;
 	}
 

@@ -37,6 +37,7 @@ namespace LowSpec
 		{ "render|locallights", "8", 1 },
 		{ "farfog|pools", "0", 1 },
 		{ "wind|singlestepfps", "20", 1 },
+		{ "interior|wispstrength", "0", 1 },
 		{ "farfog|enable", "0", 2 },
 	};
 

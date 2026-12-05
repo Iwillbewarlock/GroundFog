@@ -28,7 +28,7 @@ public:
 	[[nodiscard]] int  Resolution() const { return _res; }
 	[[nodiscard]] int  FogSampling() const { return _fogSampling; }
 
-	// Sets velocity 0, pressure 0, fog (rho 1, delta 0).
+	// Sets velocity 0, pressure 0, carry 0, fog (rho 1, delta 0).
 	void Reset(ID3D11DeviceContext* a_ctx);
 
 	// Moves every field by (a_sx, a_sy) texels: new(x, y) = old(x + sx, y + sy). Exposed texels get the rest state.
@@ -37,10 +37,12 @@ public:
 	// One frame. a_heights may be null (no walls). a_pressureIterations Jacobi steps from a zero guess.
 	// In indoor mode (a_cb.pushHead[2] > 0.5), pass the 4-bit SideBits SRV as a_sideBits (bound to t10).
 	void Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
-		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0);
+		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0,
+		bool a_wantCarry = false, bool a_wantFlowGrad = true);
 	// Multiple substeps in one frame with one ComputeGuard and one CSWall pass (a_heights and wallSlope stay unchanged across substeps).
 	void StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_cbs, int a_count, ID3D11ShaderResourceView* a_heights,
-		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0);
+		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0,
+		bool a_wantCarry = false, bool a_wantFlowGrad = true);
 
 	// Populates _landCache and _wall from 1:1 indoor floor textures (CSIndoorLand) on indoor upload/recenter frames.
 	void UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_floorZ,
@@ -48,6 +50,8 @@ public:
 
 	[[nodiscard]] ID3D11ShaderResourceView* VelSrv() const { return _vel[_velCur].srv; }
 	[[nodiscard]] ID3D11ShaderResourceView* FlowGradSrv() const { return _flowGrad.srv; }
+	[[nodiscard]] ID3D11ShaderResourceView* CarrySrv() const { return _carry[_carryCur].srv; }
+	[[nodiscard]] ID3D11Texture2D*          CarryTexture() const { return _carry[_carryCur].tex; }
 	[[nodiscard]] ID3D11ShaderResourceView* FogSrv() const { return _fog[_fogCur].srv; }
 	[[nodiscard]] ID3D11Texture2D*          FogTexture() const { return _fog[_fogCur].tex; }   // RG32F: x = rho, y = delta
 	[[nodiscard]] ID3D11ShaderResourceView* ColumnSrv() const { return _column.srv; }
@@ -105,6 +109,8 @@ private:
 		kPressure,
 		kSubtract,
 		kAdvectFog,
+		kAdvectCarryFwd,
+		kAdvectCarry,
 		kLandCache,
 		kIndoorLand,
 		kColumn,
@@ -137,6 +143,8 @@ private:
 	ID3D11Buffer*       _streak{ nullptr };  // StreakCB (b3, CSColumn)
 	Target              _vel[2]{};
 	Target              _fog[2]{};
+	Target              _carry[2]{};    // RG16F: world-space origin - current position
+	Target              _carryHat{};    // RG16F: MacCormack Pass A scratch
 	Target              _pressure[2]{};
 	Target              _div{};
 	Target              _curl{};
@@ -157,6 +165,7 @@ private:
 	std::uint64_t       _wallCacheMisses{ 0 };
 	int                 _velCur{ 0 };
 	int                 _fogCur{ 0 };
+	int                 _carryCur{ 0 };
 	int                 _pressureCur{ 0 };
 	int                 _res{ 0 };
 	int                 _fogSampling{ 0 };

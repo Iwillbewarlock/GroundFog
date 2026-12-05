@@ -12,6 +12,7 @@
 
 #include "IndoorFieldMath.h"
 #include "IndoorPresets.h"
+#include "IndoorVariation.h"
 #include "NoiseVolume.h"
 #include "RaymarchShaders.h"
 #include "WindSim.h"
@@ -106,7 +107,8 @@ namespace
 		in.resolution = 64;   // 16-unit texels
 		in.hasWater = true;
 		in.waterHeight = -10.0f;
-		in.mistSuppression = 0.6f;
+		in.mistCfg.mode = 0;   // Way A suppression test
+		in.mistCfg.suppression = 0.6f;
 
 		auto mesh = MakePatchMesh(0x100u, 8, 8, -256.0f, -256.0f, 64.0f, [](float a_x, float a_y) {
 			const float r = std::hypot(a_x, a_y);
@@ -164,15 +166,15 @@ namespace
 		const auto tDry = texAt(0.0f, 180.0f);
 		const auto tDoor = texAt(-210.0f, -245.0f);   // inside tri 0 (-256,-256)-(-192,-256)-(-192,-192)
 		const float poolBowl = static_cast<float>((built.floorMeta[tBowl] >> 16) & 0xFFu) / 255.0f;
-		const float mistIn = static_cast<float>((built.floorMeta[tMist] >> 24) & 0xFFu) / 255.0f;
-		const float mistOut = static_cast<float>((built.floorMeta[tDry] >> 24) & 0xFFu) / 255.0f;
+		const float mistIn = M::DecodeMistScale(built.floorMeta[tMist]);
+		const float mistOut = M::DecodeMistScale(built.floorMeta[tDry]);
 		const float openDry = static_cast<float>((built.floorMeta[tDry] >> 8) & 0xFFu) / 255.0f;
 
 		const bool ok = built.hasValidFloor && built.startNode >= 0 && !farOut.hasValidFloor && farOut.startNode < 0 && sym &&
-		                std::fabs(built.floorZ[tBowl] - (-10.0f)) < 1e-3f && poolBowl > 0.95f && std::fabs(mistIn - 0.6f) < 0.02f &&
-		                mistOut < 0.01f && openDry > 0.5f && !(built.floorZ[tDoor] > -1.0e29f) && built.floorMeta[tDoor] == 0u;
+		                std::fabs(built.floorZ[tBowl] - (-10.0f)) < 1e-3f && poolBowl > 0.95f && std::fabs(mistIn - 0.4f) < 0.03f &&
+		                std::fabs(mistOut - 1.0f) < 0.03f && openDry > 0.5f && !(built.floorZ[tDoor] > -1.0e29f) && built.floorMeta[tDoor] == 0u;
 		Check(ok, "indoor field: Severio fallback, door invalidation, SideBits symmetry, water/hollow pool, rotated MistObb",
-			std::format("start {}, farStart {}, sym {}, bowlZ {:.1f} pool {:.2f}, mist {:.2f}/{:.2f}, open {:.2f}, doorValid {}",
+			std::format("start {}, farStart {}, sym {}, bowlZ {:.1f} pool {:.2f}, mistScale {:.2f}/{:.2f}, open {:.2f}, doorValid {}",
 				built.startNode, farOut.startNode, sym, built.floorZ[tBowl], poolBowl, mistIn, mistOut, openDry, built.floorZ[tDoor] > -1.0e29f));
 
 		// Asymmetric elongated OBB rotated +45 deg around Z (checks NiMatrix3::SetEulerAnglesXYZ sign convention)
@@ -240,9 +242,10 @@ namespace
 		const int slope2 = tr.Check(fSlope, 8.0f, 8.0f, 4.0f, 30);
 
 		// Re-flood onto upper floor -> 0% height overlap -> partialUpdate == false
-		const auto fUpper = M::RefloodFromGraph(f0, jump, false, -1e30f, {}, 0.6f, 2);
+		const M::MistConfig wayACfg{ 0, 0, 0.6f, 0.75f, 1.5f };
+		const auto fUpper = M::RefloodFromGraph(f0, jump, false, -1e30f, {}, wayACfg, {}, 2);
 		// Re-flood onto same floor -> 100% overlap -> partialUpdate == true
-		const auto fSame = M::RefloodFromGraph(f0, f0.startNode, false, -1e30f, {}, 0.6f, 3);
+		const auto fSame = M::RefloodFromGraph(f0, f0.startNode, false, -1e30f, {}, wayACfg, {}, 3);
 
 		// Recenter across a wide floor [-600, 600]^2 that crosses grid borders: test small shift, N/2-1 (31), and N/2 (32)
 		M::SnapshotInput wideIn;
@@ -253,7 +256,7 @@ namespace
 		wideIn.playerPos = { 0.0f, 0.0f, 0.0f };
 		const auto wideBase = M::BuildFromSnapshot(wideIn, 1);
 		auto compareRecenter = [&](float a_wx, float a_wy, int& a_dx, int& a_dy) -> int {
-			const auto rec = M::RecenterGrid(wideBase, a_wx, a_wy, false, -1e30f, {}, 0.6f, 2);
+			const auto rec = M::RecenterGrid(wideBase, a_wx, a_wy, false, -1e30f, {}, wayACfg, {}, 2);
 			a_dx = rec.shiftDx;
 			a_dy = rec.shiftDy;
 			wideIn.playerPos = { a_wx, a_wy, 0.0f };
@@ -277,6 +280,26 @@ namespace
 		Check(ok, "indoor field: hysteresis arm+30, 256u jump, !validFloor recovery, slope stability, exposed-strip recenter (4/31/32)",
 			std::format("arm/hyst {}/{}/{}/{}, jump {}, recov {}, slope {}/{}, partial {}/{}, recDiff small/31/32={}/{}/{}",
 				armOnly, at15, at29, at30, jump, recovered, slope1, slope2, fUpper.partialUpdate, fSame.partialUpdate, diffSmall, diff31, diff32));
+
+		// Far disconnected-room jump (BleakFallsBarrow01 moveto 00077782 regression): reflood must also recenter onto player
+		// so the grid never stalls at the stale entrance origin with !hasValidFloor forever.
+		M::SnapshotInput farIn;
+		farIn.entryGen = 13;
+		farIn.worldSize = 1024.0f;
+		farIn.resolution = 64;
+		farIn.nav.meshes.push_back(MakePatchMesh(0x205u, 4, 4, -7600.0f, 900.0f, 100.0f, [](float, float) { return 573.0f; }));
+		farIn.nav.meshes.push_back(MakePatchMesh(0x206u, 4, 4, 6400.0f, -8800.0f, 100.0f, [](float, float) { return -2562.0f; }));
+		farIn.playerPos = { -7400.0f, 1100.0f, 573.0f };
+		const auto farBase = M::BuildFromSnapshot(farIn, 1);
+		tr.Reset(573.0f, true);
+		const int farJump = tr.Check(farBase, 6600.0f, -8600.0f, -2562.0f, 30);
+		const auto farReflood = M::RefloodFromGraph(farBase, farJump, false, -1e30f, {}, wayACfg, {}, 2, 6600.0f, -8600.0f, 128.0f);
+		const int  farNext = tr.Check(farReflood, 6600.0f, -8600.0f, -2562.0f, 30);
+		const bool farOk = farBase.hasValidFloor && farJump >= 0 && farReflood.hasValidFloor && !farReflood.partialUpdate &&
+		                   farReflood.originX > 5500.0f && farReflood.originY < -9000.0f && farNext < 0;
+		Check(farOk, "indoor field: far disconnected-room jump refloods AND recenters without !hasValidFloor livelock",
+			std::format("jump={} valid={} partial={} origin=({:.0f},{:.0f}) nextCheck={}",
+				farJump, farReflood.hasValidFloor, farReflood.partialUpdate, farReflood.originX, farReflood.originY, farNext));
 	}
 
 	void TestLineVisible()
@@ -312,8 +335,9 @@ namespace
 
 	// ---- D3D11 WARP GPU checks for CSIndoorLand + 7 kernels 4-bit SideBits ----
 
-	std::vector<float> ReadFloatTex(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, ID3D11Texture2D* a_tex, int a_res, int a_channels, int a_ch)
+	std::vector<float> ReadFloatTex(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, ID3D11Texture2D* a_tex, int a_res, int a_channels, int a_ch, bool* a_readOk = nullptr)
 	{
+		if (a_readOk) *a_readOk = false;
 		D3D11_TEXTURE2D_DESC d{};
 		a_tex->GetDesc(&d);
 		d.Usage = D3D11_USAGE_STAGING;
@@ -359,6 +383,7 @@ namespace
 				}
 			}
 			a_ctx->Unmap(stage, 0);
+			if (a_readOk) *a_readOk = true;
 		}
 		stage->Release();
 		return out;
@@ -402,6 +427,286 @@ namespace
 		}
 	};
 
+
+	void TestIndoorCarryMapOnWarp()
+	{
+		ID3D11Device* dev = nullptr;
+		ID3D11DeviceContext* ctx = nullptr;
+		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+			D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+			Check(false, "indoor carry: WARP device creation", "D3D11CreateDevice failed");
+			return;
+		}
+		constexpr int n = 64;
+		constexpr float cell = 16.0f;
+		WindSim sim;
+		std::string err;
+		if (!sim.Create(dev, n, err)) {
+			Check(false, "indoor carry: WindSim::Create", err);
+			ctx->Release();
+			dev->Release();
+			return;
+		}
+		std::vector<float> floor(n * n, M::kInvalidFloorZ);
+		std::vector<std::uint32_t> meta(n * n, 0u);
+		std::vector<std::uint8_t> sides(n * n, 0u);
+		for (int y = 1; y < n - 1; ++y) {
+			for (int x = 1; x < n - 1; ++x) {
+				const auto i = static_cast<std::size_t>(y * n + x);
+				floor[i] = 100.0f;
+				meta[i] = M::PackRgba8(1.0f, 1.0f, 0.0f, M::EncodeMistScale(1.0f));
+				if (x == 1 || x == 32) sides[i] |= N::kSideW;
+				if (x == 31 || x == n - 2) sides[i] |= N::kSideE;
+				if (y == 1) sides[i] |= N::kSideS;
+				if (y == n - 2) sides[i] |= N::kSideN;
+			}
+		}
+		GpuIndoorInputs gpu;
+		if (!gpu.Create(dev, n, floor, meta, sides)) {
+			Check(false, "indoor carry: room textures", "Create failed");
+			gpu.Release();
+			sim.Release();
+			ctx->Release();
+			dev->Release();
+			return;
+		}
+
+		struct Stats
+		{
+			float roomA{ 0.0f }, roomB{ 0.0f }, walls{ 0.0f };
+			bool valid{ true };
+		};
+		auto read = [&]() {
+			bool readX = false, readY = false;
+			const auto cx = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 0, &readX);
+			const auto cy = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &readY);
+			Stats r;
+			r.valid = readX && readY;
+			for (int y = 0; y < n; ++y) {
+				for (int x = 0; x < n; ++x) {
+					const auto i = static_cast<std::size_t>(y * n + x);
+					const float d = std::hypot(cx[i], cy[i]);
+					r.valid = r.valid && std::isfinite(cx[i]) && std::isfinite(cy[i]) && std::isfinite(d);
+					if (x == 0 || y == 0 || x == n - 1 || y == n - 1) r.walls = std::max(r.walls, d);
+					else if (x < 32) r.roomA = std::max(r.roomA, d);
+					else r.roomB = std::max(r.roomB, d);
+				}
+			}
+			return r;
+		};
+		const auto created = read();
+		Check(created.valid && created.roomA == 0.0f && created.roomB == 0.0f && created.walls == 0.0f,
+			"indoor carry: Create initializes the reference map", "finite zero displacement before Reset");
+
+		sim.Reset(ctx);
+		WindShaders::SimCB cb{};
+		cb.grid[2] = cell; cb.grid[3] = static_cast<float>(n);
+		cb.time[0] = 1.0f / 15.0f;
+		// Reset base velocity each step, then add actor/eddy forces. Removing those forces gives truly still air,
+		// so the decay assertion measures Carry settling alone, not continuing transport by residual momentum.
+		cb.wind[2] = 1.0f / cb.time[0];
+		cb.gust[1] = 600.0f; cb.gust[2] = 0.06f; cb.gust[3] = 0.2f;
+		cb.pushHead[2] = 1.0f;
+		sim.UpdateIndoorLand(ctx, cb, gpu.floorZSrv, gpu.metaSrv);
+
+		// Uniform-flow 1-step MacCormack exactness check (Claude review #1): with uniform +x wind (120 u/s) and
+		// zero pressure iterations, 2-pass Selle 2008 must give carry.x = -v*dt*exp(-0.35*dt) (~ -7.8155 u), never 1.5x.
+		{
+			WindShaders::SimCB ucb = cb;
+			ucb.wind[0] = 120.0f;
+			ucb.wind[1] = 0.0f;
+			ucb.gust[0] = 0.0f;
+			ucb.gust[3] = 0.0f;
+			ucb.time[1] = ucb.time[0];
+			sim.Step(ctx, ucb, nullptr, 0, gpu.sideSrv);
+			bool uxOk = false, uyOk = false;
+			const auto ucx = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 0, &uxOk);
+			const auto ucy = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &uyOk);
+			const auto mid = static_cast<std::size_t>(32 * n + 16);
+			const float expectedX = -120.0f * ucb.time[0] * std::exp(-0.35f * ucb.time[0]);
+			Check(uxOk && uyOk && std::fabs(ucx[mid] - expectedX) < 0.15f && std::fabs(ucy[mid]) < 0.05f,
+				"indoor carry: 2-pass Selle 2008 MacCormack matches exact uniform translation (no 1.5x overshoot)",
+				std::format("measured ({:.4f}, {:.4f}) u vs expected ({:.4f}, 0.0000) u", ucx[mid], ucy[mid], expectedX));
+		}
+		sim.Reset(ctx);
+
+		cb.counts[0] = 1.0f;
+		cb.dragParams[1] = 8.0f;
+		cb.dragSize[0][0] = 1.0f / (64.0f * 64.0f);
+		cb.drags[0][0] = 30.5f * cell;
+		cb.pushHead[3] = 2.0f;
+		cb.eddies[0][0] = 29.5f * cell; cb.eddies[0][1] = 28.5f * cell;
+		cb.eddies[1][0] = 29.5f * cell; cb.eddies[1][1] = 36.5f * cell;
+		cb.eddies[0][2] = cb.eddies[1][2] = 1.0f / (80.0f * 80.0f);
+		float peak = 0.0f, leak = 0.0f, wall = 0.0f;
+		bool finite = true;
+		Stats active;
+		for (int step = 0; step < 45; ++step) {
+			cb.time[1] += cb.time[0];
+			const float phase = static_cast<float>(step) * 0.12f;
+			cb.drags[0][1] = (32.5f + 3.0f * std::sin(phase)) * cell;
+			cb.drags[0][3] = 3.0f * cell * (0.12f / cb.time[0]) * std::cos(phase);
+			const float sign = ((step / 9) % 2) == 0 ? 1.0f : -1.0f;
+			cb.eddies[0][3] = 260.0f * sign; cb.eddies[1][3] = -260.0f * sign;
+			sim.Step(ctx, cb, nullptr, 24, gpu.sideSrv);
+			active = read();
+			finite = finite && active.valid;
+			peak = std::max(peak, active.roomA);
+			leak = std::max(leak, active.roomB);
+			wall = std::max(wall, active.walls);
+		}
+		Check(finite && peak > 10.0f && peak <= 160.1f && active.roomA > 10.0f,
+			"indoor carry: alternating eddies and actor drag accumulate bounded finite displacement",
+			std::format("peak {:.6f} u, final active {:.6f} u", peak, active.roomA));
+
+		cb.counts[0] = 0.0f;
+		cb.pushHead[3] = 0.0f;
+		float previous = active.roomA;
+		float worstRise = 0.0f, worstDrop = 0.0f;
+		bool smooth = true;
+		for (int step = 0; step < 60; ++step) {
+			cb.time[1] += cb.time[0];
+			sim.Step(ctx, cb, nullptr, 24, gpu.sideSrv);
+			const auto still = read();
+			finite = finite && still.valid;
+			leak = std::max(leak, still.roomB);
+			wall = std::max(wall, still.walls);
+			worstRise = std::max(worstRise, still.roomA - previous);
+			worstDrop = std::max(worstDrop, previous - still.roomA);
+			// Expected decay is 2.31% per step; allow FP16 rounding, but no jumps or resets.
+			smooth = smooth && still.roomA <= previous + 0.02f &&
+			         still.roomA >= previous * 0.94f - 0.125f;
+			previous = still.roomA;
+		}
+		Check(finite && leak == 0.0f && wall == 0.0f,
+			"indoor carry: zero-thickness SideBits wall isolates room B and wall cells",
+			std::format("roomB {:.6f} u, walls {:.6f} u", leak, wall));
+		Check(finite && smooth && previous < 0.5f * peak && previous < 0.5f * active.roomA,
+			"indoor carry: 60 still steps decay smoothly below half the active displacement",
+			std::format("peak {:.6f}, before {:.6f}, after {:.6f}, worst rise {:.6f}, drop {:.6f}",
+				peak, active.roomA, previous, worstRise, worstDrop));
+
+		// An integer recenter must copy offsets exactly and fill exposed cells with zero.
+		bool beforeX = false, beforeY = false, afterX = false, afterY = false;
+		const auto x0 = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 0, &beforeX);
+		const auto y0 = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &beforeY);
+		sim.Shift(ctx, 3, -2);
+		const auto x1 = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 0, &afterX);
+		const auto y1 = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &afterY);
+		bool shiftOk = beforeX && beforeY && afterX && afterY;
+		for (int y = 0; y < n; ++y) {
+			for (int x = 0; x < n; ++x) {
+				const auto i = static_cast<std::size_t>(y * n + x);
+				const bool inside = x + 3 < n && y - 2 >= 0;
+				const auto j = inside ? static_cast<std::size_t>((y - 2) * n + x + 3) : 0;
+				shiftOk = shiftOk && x1[i] == (inside ? x0[j] : 0.0f) && y1[i] == (inside ? y0[j] : 0.0f);
+			}
+		}
+		Check(shiftOk, "indoor carry: Shift copies offsets without interpolation", "shift (+3,-2), exposed cells zero");
+
+		// Active dual-room wall isolation test (Claude review #6): drive +x wind across BOTH rooms so Room B's x=32
+		// column traces across the zero-thickness SideBits wall (fractional f != 0), while Room A has strong Y swirl.
+		// Any SideBits leak across x=31|32 would inject nonzero carry.y into Room B.
+		{
+			sim.Reset(ctx);
+			WindShaders::SimCB wcb = cb;
+			wcb.wind[0] = 96.0f;   // 0.4 cells/step across x=31|32
+			wcb.wind[1] = 0.0f;
+			wcb.gust[0] = 0.0f;
+			wcb.gust[3] = 0.0f;
+			wcb.counts[0] = 0.0f;
+			wcb.pushHead[3] = 1.0f;
+			wcb.eddies[0][0] = 30.5f * cell;
+			wcb.eddies[0][1] = 32.5f * cell;
+			wcb.eddies[0][2] = 1.0f / (64.0f * 64.0f);
+			wcb.eddies[0][3] = 320.0f;
+			float roomAY = 0.0f, roomBY = 0.0f;
+			bool  wValid = true;
+			for (int step = 0; step < 12; ++step) {
+				wcb.time[1] += wcb.time[0];
+				sim.Step(ctx, wcb, nullptr, 0, gpu.sideSrv);
+			}
+			bool okY = false;
+			const auto cy = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &okY);
+			wValid = okY;
+			for (int y = 1; y < n - 1; ++y) {
+				for (int x = 1; x < n - 1; ++x) {
+					const float ay = std::fabs(cy[static_cast<std::size_t>(y * n + x)]);
+					wValid = wValid && std::isfinite(ay);
+					if (x < 32) roomAY = std::max(roomAY, ay);
+					else roomBY = std::max(roomBY, ay);
+				}
+			}
+			Check(wValid && roomAY > 5.0f && roomBY == 0.0f,
+				"indoor carry: active cross-wall flow isolates Room B carry.y from Room A swirl",
+				std::format("roomA max |cy| {:.4f} u, roomB max |cy| {:.6f} u", roomAY, roomBY));
+		}
+
+		sim.Reset(ctx);
+		const auto reset = read();
+		// Zero-velocity Step swaps ping-pong targets without overwriting via Shift (Claude review #6).
+		cb.counts[0] = 0.0f;
+		cb.pushHead[3] = 0.0f;
+		cb.wind[0] = cb.wind[1] = 0.0f;
+		cb.time[1] += cb.time[0];
+		sim.Step(ctx, cb, nullptr, 0, gpu.sideSrv);
+		const auto resetStep = read();
+		Check(reset.valid && resetStep.valid && reset.roomA == 0.0f && reset.roomB == 0.0f && reset.walls == 0.0f &&
+			resetStep.roomA == 0.0f && resetStep.roomB == 0.0f && resetStep.walls == 0.0f,
+			"indoor carry: Reset clears carry through a subsequent Step swap", "both ping-pong targets remain at rest");
+
+		// Outdoor wind-relative 2-pass Selle 2008 MacCormack Carry checks:
+		// (a) steady outdoor wind (120, 0) with zero actor/eddy disturbance must keep Carry = 0 (zero drift/stalling);
+		// (b) eddy disturbance in steady 120 u/s wind must accumulate bounded finite Carry (> 5 u, <= 260.1 u).
+		{
+			sim.Reset(ctx);
+			WindShaders::SimCB ocb{};
+			ocb.grid[2] = 32.0f; ocb.grid[3] = static_cast<float>(n);
+			ocb.time[0] = 1.0f / 30.0f;
+			ocb.shift[2] = 1.0f / 30.0f;
+			ocb.wind[0] = 120.0f; ocb.wind[1] = 0.0f; ocb.wind[2] = 1.0f / ocb.time[0];
+			ocb.gust[0] = 0.0f; ocb.gust[1] = 600.0f; ocb.gust[2] = 0.06f; ocb.gust[3] = 0.0f;
+			ocb.pushHead[2] = 0.0f;   // outdoor mode
+			for (int step = 0; step < 10; ++step) {
+				ocb.time[1] += ocb.time[0];
+				sim.Step(ctx, ocb, nullptr, 0, nullptr, 0, true, false);
+			}
+			bool oxOk = false, oyOk = false;
+			const auto ocx = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 0, &oxOk);
+			const auto ocy = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &oyOk);
+			float maxSteady = 0.0f;
+			for (int y = 4; y < n - 4; ++y) {
+				for (int x = 4; x < n - 4; ++x) {
+					maxSteady = std::max(maxSteady, std::hypot(ocx[static_cast<std::size_t>(y * n + x)], ocy[static_cast<std::size_t>(y * n + x)]));
+				}
+			}
+			ocb.pushHead[3] = 1.0f;
+			ocb.eddies[0][0] = 28.5f * 32.0f; ocb.eddies[0][1] = 32.5f * 32.0f;
+			ocb.eddies[0][2] = 1.0f / (128.0f * 128.0f); ocb.eddies[0][3] = 320.0f;
+			for (int step = 0; step < 15; ++step) {
+				ocb.time[1] += ocb.time[0];
+				sim.Step(ctx, ocb, nullptr, 4, nullptr, 0, true, false);
+			}
+			bool exOk = false, eyOk = false;
+			const auto ecx = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 0, &exOk);
+			const auto ecy = ReadFloatTex(dev, ctx, sim.CarryTexture(), n, 2, 1, &eyOk);
+			float maxEddy = 0.0f;
+			bool  eFinite = exOk && eyOk;
+			for (int i = 0; i < n * n; ++i) {
+				const float d = std::hypot(ecx[static_cast<std::size_t>(i)], ecy[static_cast<std::size_t>(i)]);
+				eFinite = eFinite && std::isfinite(d);
+				maxEddy = std::max(maxEddy, d);
+			}
+			Check(oxOk && oyOk && maxSteady < 0.05f && eFinite && maxEddy > 5.0f && maxEddy <= 260.1f,
+				"outdoor carry: wind-relative MacCormack holds 0 in steady wind and swirls on eddies",
+				std::format("steady 120u/s max {:.5f} u, eddy max {:.4f} u", maxSteady, maxEddy));
+		}
+		gpu.Release();
+		sim.Release();
+		ctx->Release();
+		dev->Release();
+	}
+
 	void TestIndoorWindSimOnWarp(bool a_soak)
 	{
 		ID3D11Device*        dev = nullptr;
@@ -432,9 +737,9 @@ namespace
 				for (int x = 8; x <= 55; ++x) {
 					const auto t = at(x, y);
 					fz[t] = 100.0f;
-					// Right half x >= 44 has 0.6 mist suppression for CSColumn mistKeep verification
-					const float mist = x >= 44 ? 0.6f : 0.0f;
-					meta[t] = M::PackRgba8(1.0f, 1.0f, 0.0f, mist);
+					// Right half x >= 44 has 0.4 mistScale (0.6 suppression) for CSColumn mistScale verification
+					const float mistScale = x >= 44 ? 0.4f : 1.0f;
+					meta[t] = M::PackRgba8(1.0f, 1.0f, 0.0f, M::EncodeMistScale(mistScale));
 					std::uint8_t b = 0;
 					if (x == 8) b |= N::kSideW;
 					if (x == 55) b |= N::kSideE;
@@ -965,6 +1270,440 @@ namespace
 				std::format("temporal alpha {:.4f} (would be 0.5050 uncapped)", tempAlpha));
 		}
 
+		// Subtest 5-8: Revised candidate B' (t23 IndoorSideBits wall- & height-aware 2x2 interpolation, soft LightMask,
+		// H/UpperCols/ReliefCols preservation, water-jump guard, diagonal 2-hop block, t23 fallback, kGlowPS & kProbeCS)
+		{
+			const std::string glowSrc = std::string(RaymarchShaders::kCommon) + RaymarchShaders::kGlowPS;
+			const std::string probeSrc = std::string(RaymarchShaders::kCommon) + RaymarchShaders::kProbeCS;
+			ID3DBlob* gBlob = compile(glowSrc, "ps_5_0");
+			ID3DBlob* pBlob = compile(probeSrc, "cs_5_0");
+			ID3D11PixelShader*   glowPs = nullptr;
+			ID3D11ComputeShader* probeCs = nullptr;
+			const bool extraOk = gBlob && pBlob &&
+			                     SUCCEEDED(dev->CreatePixelShader(gBlob->GetBufferPointer(), gBlob->GetBufferSize(), nullptr, &glowPs)) &&
+			                     SUCCEEDED(dev->CreateComputeShader(pBlob->GetBufferPointer(), pBlob->GetBufferSize(), nullptr, &probeCs));
+			if (gBlob) gBlob->Release();
+			if (pBlob) pBlob->Release();
+
+			constexpr int   kN = 8;
+			constexpr float kTex = 16.0f;
+			constexpr float kWorld = kN * kTex;   // 128u field -> exact 16-unit texels
+			const float     zeroUp8[kN * kN * 2]{};
+			const float     oneRel8[kN * kN]{};
+			ID3D11Texture2D*          col8 = nullptr, *up8 = nullptr, *lm8 = nullptr, *sb8 = nullptr, *rel8 = nullptr;
+			ID3D11ShaderResourceView* col8Srv = nullptr, *up8Srv = nullptr, *lm8Srv = nullptr, *sb8Srv = nullptr, *rel8Srv = nullptr;
+			ID3D11RenderTargetView*   dumRtv = nullptr;
+			mkTex(kN, kN, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0, col8, col8Srv, dumRtv);
+			mkTex(kN, kN, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, zeroUp8, kN * 2 * sizeof(float), up8, up8Srv, dumRtv);
+			mkTex(kN, kN, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0, lm8, lm8Srv, dumRtv);
+			mkTex(kN, kN, DXGI_FORMAT_R8_UINT, D3D11_BIND_SHADER_RESOURCE, nullptr, 0, sb8, sb8Srv, dumRtv);
+			mkTex(kN, kN, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, oneRel8, kN * sizeof(float), rel8, rel8Srv, dumRtv);
+
+			ID3D11Texture2D*          glowTex = nullptr;
+			ID3D11ShaderResourceView* glowSrv = nullptr;
+			ID3D11RenderTargetView*   glowRtv = nullptr;
+			mkTex(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, nullptr, 0, glowTex, glowSrv, glowRtv);
+
+			// Short ray [y=0 .. y=32] looking +Y at fixed x=eyeX, z=eyeZ so every march/glow sample stays on constant world X
+			const float depthShort = (32.0f * kA + kB) / 32.0f;
+			ID3D11Texture2D*          depthShortTex = nullptr;
+			ID3D11ShaderResourceView* depthShortSrv = nullptr;
+			mkTex(1, 1, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, &depthShort, sizeof(float), depthShortTex, depthShortSrv, dumRtv);
+
+			auto make8Cb = [&](float a_eyeX, float a_eyeY, float a_eyeZ, bool a_sideBitsOn) {
+				auto rc = makeBaseCb(a_eyeX, a_eyeY, a_eyeZ);
+				rc.field[0] = 0.0f; rc.field[1] = 0.0f; rc.field[2] = kWorld; rc.field[3] = 1.0f;
+				rc.box[0] = -32.0f; rc.box[1] = 600.0f; rc.box[2] = 64.0f; rc.box[3] = 24.0f;
+				rc.fog[0] = 0.5f; rc.fog[1] = 1.0f;
+				rc.colorLow[0] = 1.0f; rc.colorLow[1] = 1.0f; rc.colorLow[2] = 1.0f;
+				rc.colorHigh[0] = 1.0f; rc.colorHigh[1] = 1.0f; rc.colorHigh[2] = 1.0f;
+				rc.body[2] = 1.0f; rc.body[3] = 0.95f;
+				rc.indoor[0] = 0.0f; rc.indoor[1] = static_cast<float>(kN); rc.indoor[2] = 0.0f; rc.indoor[3] = 1.0f;
+				rc.stereo[1] = a_sideBitsOn ? 1.0f : 0.0f;
+				return rc;
+			};
+			auto run8 = [&](const RaymarchShaders::RayCB& a_rc, bool a_bindSb, std::array<float, 4>& a_mOut, std::array<float, 4>& a_cOut,
+							std::array<float, 4>* a_gOut = nullptr) {
+				ctx->UpdateSubresource(cb, 0, nullptr, &a_rc, 0, 0);
+				const D3D11_VIEWPORT vp{ 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+				ctx->RSSetViewports(1, &vp);
+				ctx->IASetInputLayout(nullptr);
+				ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				ctx->VSSetShader(vs, nullptr, 0);
+				ctx->PSSetConstantBuffers(0, 1, &cb);
+				ctx->PSSetSamplers(0, 1, &samp);
+				ID3D11ShaderResourceView* sbBind = a_bindSb ? sb8Srv : nullptr;
+				ctx->PSSetShaderResources(23, 1, &sbBind);
+				// Pass 1: March
+				ctx->OMSetRenderTargets(1, &marchRtv, nullptr);
+				ctx->PSSetShader(marchPs, nullptr, 0);
+				ID3D11ShaderResourceView* mIn[2]{ depthShortSrv, col8Srv };
+				ctx->PSSetShaderResources(0, 2, mIn);
+				ctx->PSSetShaderResources(4, 1, &up8Srv);
+				ctx->Draw(3, 0);
+				ID3D11ShaderResourceView* noSrv[3]{};
+				ctx->PSSetShaderResources(0, 3, noSrv);
+				ctx->PSSetShaderResources(4, 1, noSrv);
+				// Optional half-res Glow pass (kGlowPS)
+				if (a_gOut && glowPs) {
+					ctx->OMSetRenderTargets(1, &glowRtv, nullptr);
+					ctx->PSSetShader(glowPs, nullptr, 0);
+					ID3D11ShaderResourceView* gIn[3]{ depthShortSrv, col8Srv, marchSrv };
+					ctx->PSSetShaderResources(0, 3, gIn);
+					ctx->PSSetShaderResources(4, 1, &up8Srv);
+					ctx->PSSetShaderResources(21, 1, &lm8Srv);
+					ctx->Draw(3, 0);
+					ctx->PSSetShaderResources(0, 3, noSrv);
+					ctx->PSSetShaderResources(4, 1, noSrv);
+					ctx->PSSetShaderResources(21, 1, noSrv);
+					for (int c = 0; c < 4; ++c) (*a_gOut)[c] = ReadFloatTex(dev, ctx, glowTex, 1, 4, c)[0];
+				}
+				// Pass 2: Composite
+				ctx->OMSetRenderTargets(1, &compRtv, nullptr);
+				ctx->PSSetShader(compPs, nullptr, 0);
+				ID3D11ShaderResourceView* cIn[3]{ depthShortSrv, col8Srv, marchSrv };
+				ctx->PSSetShaderResources(0, 3, cIn);
+				ctx->PSSetShaderResources(4, 1, &up8Srv);
+				ctx->PSSetShaderResources(7, 1, &rel8Srv);
+				ctx->PSSetShaderResources(21, 1, &lm8Srv);
+				ctx->Draw(3, 0);
+				ctx->PSSetShaderResources(0, 3, noSrv);
+				ctx->PSSetShaderResources(4, 1, noSrv);
+				ctx->PSSetShaderResources(7, 1, noSrv);
+				ctx->PSSetShaderResources(21, 1, noSrv);
+				ctx->PSSetShaderResources(23, 1, noSrv);
+				ctx->OMSetRenderTargets(0, nullptr, nullptr);
+				for (int c = 0; c < 4; ++c) {
+					a_mOut[c] = ReadFloatTex(dev, ctx, marchTex, 1, 4, c)[0];
+					a_cOut[c] = ReadFloatTex(dev, ctx, compTex, 1, 4, c)[0];
+				}
+			};
+
+			// Subtest 5: 16u grid zero-thickness SideBits partition wall -> 0.000000 fog, light & openness leak across wall
+			{
+				float         cols[kN * kN * 4]{};
+				float         rel[kN * kN]{};
+				std::uint8_t  sb[kN * kN]{};
+				std::uint16_t lm[kN * kN]{};
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						cols[idx * 4 + 0] = 80.0f;
+						cols[idx * 4 + 1] = (x < 4) ? 4.0f : 0.0f;   // Room A foggy, Room B clear
+						cols[idx * 4 + 2] = 0.0f;
+						cols[idx * 4 + 3] = 1.0f;
+						rel[idx] = (x < 4) ? 1.0f : 0.0f;
+						if (x == 3) sb[idx] = N::kSideE;
+						if (x == 4) sb[idx] = N::kSideW;
+						lm[idx] = (x < 4) ? 0x0001u : 0u;
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(up8, 0, nullptr, zeroUp8, kN * 2 * sizeof(float), 0);
+				ctx->UpdateSubresource(rel8, 0, nullptr, rel, kN * sizeof(float), 0);
+				ctx->UpdateSubresource(sb8, 0, nullptr, sb, kN * sizeof(std::uint8_t), 0);
+				ctx->UpdateSubresource(lm8, 0, nullptr, lm, kN * sizeof(std::uint16_t), 0);
+				// Stand 2.4u inside Room B (x = 4*16 + 2.4 = 66.4): 0-light fog leak must be 0.000000
+				auto rc0 = make8Cb(66.4f, 32.0f, 16.0f, true);
+				std::array<float, 4> mB0{}, cB0{};
+				run8(rc0, true, mB0, cB0);
+				// Now make Room B foggy too, put red light in Room A (bit 0 = 1 in A, 0 in B), check Room B R == 0 (full & half-res Glow) + openness
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 4; x < kN; ++x) cols[(y * kN + x) * 4 + 1] = 4.0f;
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				auto rcL = make8Cb(66.4f, 32.0f, 16.0f, true);
+				rcL.indoor[2] = 1.0f;
+				rcL.lightInfo[0] = 1.0f; rcL.lightInfo[1] = 1.0f; rcL.lightInfo[2] = 1.0f; rcL.lightInfo[3] = 0.0f;
+				rcL.lightPos[0][0] = 48.0f - rcL.posAdjust[0]; rcL.lightPos[0][1] = 48.0f - rcL.posAdjust[1];
+				rcL.lightPos[0][2] = 20.0f - rcL.posAdjust[2]; rcL.lightPos[0][3] = 200.0f;
+				rcL.lightCol[0][0] = 6.0f; rcL.lightCol[0][1] = 0.0f; rcL.lightCol[0][2] = 0.0f; rcL.lightCol[0][3] = 0.0f;
+				rcL.colorLow[0] = 0.0f; rcL.colorLow[1] = 0.0f; rcL.colorLow[2] = 1.0f;   // pure blue ambient -> red channel isolates light leak
+				rcL.colorHigh[0] = 0.0f; rcL.colorHigh[1] = 0.0f; rcL.colorHigh[2] = 1.0f;
+				std::array<float, 4> mBL{}, cBL{}, gBL{};
+				run8(rcL, true, mBL, cBL, &gBL);
+				// Compare against Room B interior (x = 96, rel = 0.0): blue ambient must match (no openness=1.0 bleed from Room A)
+				auto rcBfar = rcL;
+				rcBfar.posAdjust[0] = 96.0f;
+				rcBfar.lightPos[0][0] = 48.0f - rcBfar.posAdjust[0];
+				std::array<float, 4> mBF{}, cBF{};
+				run8(rcBfar, true, mBF, cBF);
+				const bool ok = extraOk && mB0[0] == 0.0f && mBL[0] > 0.05f && cBL[0] == 0.0f && gBL[0] == 0.0f &&
+				                std::fabs(cBL[2] - cBF[2]) < 1e-4f;
+				Check(ok, "indoor smooth B': 16u zero-thickness SideBits wall blocks fog, full/half-res light & openness leak (0.000000)",
+					std::format("fogLeak={:.6f}, lightLeakFull={:.6f}, lightLeakGlowPS={:.6f}, ambNear/Far={:.4f}/{:.4f}",
+						mB0[0], cBL[0], gBL[0], cBL[2], cBF[2]));
+			}
+
+			// Subtest 6: Invalid gap (z=0 / invalid / z=200), diagonal 2-hop block, water-jump guard (0 vs 512.5 with open SideBits), and t23 fallback
+			{
+				// 6a: z=0 / invalid / z=200 at z=110 across the invalid strip (x=48..64 -> texel 3 invalid)
+				float        cols[kN * kN * 4]{};
+				std::uint8_t sb[kN * kN]{};
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						if (x < 3) { cols[idx * 4 + 0] = 50.0f; cols[idx * 4 + 1] = 3.0f; cols[idx * 4 + 2] = 0.0f; cols[idx * 4 + 3] = 1.0f; }
+						else if (x > 3) { cols[idx * 4 + 0] = 50.0f; cols[idx * 4 + 1] = 3.0f; cols[idx * 4 + 2] = 200.0f; cols[idx * 4 + 3] = 1.0f; }
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(sb8, 0, nullptr, sb, kN * sizeof(std::uint8_t), 0);
+				std::array<float, 4> mG1{}, cG1{}, mG2{}, cG2{};
+				run8(make8Cb(52.0f, 32.0f, 110.0f, true), true, mG1, cG1);   // invalid strip near z=0 side
+				run8(make8Cb(60.0f, 32.0f, 110.0f, true), true, mG2, cG2);   // invalid strip near z=200 side
+				// 6b: Water-jump counterexample (SideBits all 0 open, floorZ jumps 0 -> 512.5 across x=3|4): z=250 ghost must be 0
+				std::memset(cols, 0, sizeof(cols));
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						cols[idx * 4 + 0] = 50.0f; cols[idx * 4 + 1] = 3.0f;
+						cols[idx * 4 + 2] = (x < 4) ? 0.0f : 512.5f;
+						cols[idx * 4 + 3] = 1.0f;
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				std::array<float, 4> mW{}, cW{}, mFb{}, cFb{};
+				run8(make8Cb(64.0f, 32.0f, 250.0f, true), true, mW, cW);
+				// 6c: t23 unbound safety fallback (Stereo.y = 0, t23 = nullptr) must still produce 0.000000 ghost
+				run8(make8Cb(64.0f, 32.0f, 250.0f, false), false, mFb, cFb);
+				// 6d: Diagonal 2-hop block: (3,3) valid foggy+lit, (4,4) valid clear, (4,3) & (3,4) invalid -> no diagonal leak at (4.1, 4.1)
+				std::memset(cols, 0, sizeof(cols));
+				std::uint16_t lmDiag[kN * kN]{};
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						if (x <= 3 && y <= 3) {
+							cols[idx * 4 + 0] = 80.0f; cols[idx * 4 + 1] = 4.0f; cols[idx * 4 + 2] = 0.0f; cols[idx * 4 + 3] = 1.0f;
+							lmDiag[idx] = 0x0001u;
+						} else if (x >= 4 && y >= 4) {
+							cols[idx * 4 + 0] = 80.0f; cols[idx * 4 + 1] = 0.0f; cols[idx * 4 + 2] = 0.0f; cols[idx * 4 + 3] = 1.0f;
+						}
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(lm8, 0, nullptr, lmDiag, kN * sizeof(std::uint16_t), 0);
+				auto rcD = make8Cb(65.5f, 65.5f, 16.0f, true);   // inside texel (4,4), corner (3,3) is diagonally opposite across invalid (4,3)/(3,4)
+				std::array<float, 4> mD{}, cD{};
+				run8(rcD, true, mD, cD);
+				const bool ok = mG1[0] == 0.0f && mG2[0] == 0.0f && mW[0] == 0.0f && mFb[0] == 0.0f && mD[0] == 0.0f;
+				Check(ok, "indoor smooth B': invalid gap, open-SideBits water jump (0/512.5), diagonal 2-hop block, and t23-off fallback all 0 ghost/leak",
+					std::format("gap={:.6f}/{:.6f}, waterJump={:.6f}, t23Fallback={:.6f}, diag2hop={:.6f}",
+						mG1[0], mG2[0], mW[0], mFb[0], mD[0]));
+			}
+
+			// Subtest 7: Smoothness & monotonicity across invalid floor edge and shadow boundary + H/UpperCols preservation
+			{
+				float         cols[kN * kN * 4]{};
+				float         up[kN * kN * 2]{};
+				float         rel[kN * kN]{};
+				std::uint8_t  sb[kN * kN]{};
+				std::uint16_t lm[kN * kN]{};
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						if (x >= 4) {
+							cols[idx * 4 + 0] = 80.0f; cols[idx * 4 + 1] = 3.0f; cols[idx * 4 + 2] = 0.0f; cols[idx * 4 + 3] = 1.0f;
+							up[idx * 2 + 0] = 300.0f;  up[idx * 2 + 1] = 0.8f;
+							rel[idx] = 1.0f;
+						}
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				// Isolate low-layer H preservation with UpperCols=0 (Codex round-2 #1: prevents upper haze masking flattened low H)
+				ctx->UpdateSubresource(up8, 0, nullptr, zeroUp8, kN * 2 * sizeof(float), 0);
+				ctx->UpdateSubresource(rel8, 0, nullptr, rel, kN * sizeof(float), 0);
+				ctx->UpdateSubresource(sb8, 0, nullptr, sb, kN * sizeof(std::uint8_t), 0);
+				// Sweep x across edge between invalid x=3 (centre 56) and valid x=4 (centre 72) at z=60 (0.75 * H):
+				// proves BOTH monotonic smooth fade AND H preservation (if H flattened to q*H=40 at x=64, z=60 would read 0!).
+				std::array<float, 4> mA{}, cA{}, mB{}, cB{}, mC{}, cC{}, mPt{}, cPt{}, mUp{}, cUp{};
+				run8(make8Cb(60.0f, 32.0f, 60.0f, true), true, mA, cA);    // q = 0.25 (smooth B')
+				run8(make8Cb(64.0f, 32.0f, 60.0f, true), true, mB, cB);    // q = 0.50 (border!)
+				run8(make8Cb(72.0f, 32.0f, 60.0f, true), true, mC, cC);    // q = 1.00 (inside)
+				run8(make8Cb(60.0f, 32.0f, 60.0f, false), false, mPt, cPt);   // legacy point-Load at x=60 (invalid texel -> 0.0000)
+				// Separate UpperCols check at z=150 (above low H=80, inside upper H=300 at q=0.50)
+				ctx->UpdateSubresource(up8, 0, nullptr, up, kN * 2 * sizeof(float), 0);
+				auto rcUpOn = make8Cb(64.0f, 32.0f, 150.0f, true);
+				rcUpOn.stereo[2] = 1.0f;
+				run8(rcUpOn, true, mUp, cUp);
+				std::array<float, 4> mUpOff{}, cUpOff{};
+				auto rcUpOff = make8Cb(64.0f, 32.0f, 150.0f, true);
+				rcUpOff.stereo[2] = 0.0f;
+				run8(rcUpOff, true, mUpOff, cUpOff);
+				// Subtest 8 (Codex round-2 #2): Dispatch kProbeCS with CS t23 bound and verify ProbeOut matches PS at x=64 (q=0.5)
+				bool probeMatch = false;
+				float probeQ = -1.0f, probeH = -1.0f, probeFog = -1.0f;
+				if (probeCs) {
+					ctx->UpdateSubresource(up8, 0, nullptr, zeroUp8, kN * 2 * sizeof(float), 0);
+					constexpr UINT kProbeElems = RaymarchShaders::kProbeCols * RaymarchShaders::kProbeRows * RaymarchShaders::kProbeSlots + RaymarchShaders::kProbeExtra;
+					D3D11_BUFFER_DESC pbd{ kProbeElems * 16u, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16u };
+					D3D11_BUFFER_DESC sbd{ kProbeElems * 16u, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+					D3D11_BUFFER_DESC cbdP{ 16u, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+					const float       phase0[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+					D3D11_SUBRESOURCE_DATA pInit{ phase0, 16u, 0 };
+					ID3D11Buffer*             pBuf = nullptr, *pStg = nullptr, *pCb = nullptr;
+					ID3D11UnorderedAccessView* pUav = nullptr;
+					if (SUCCEEDED(dev->CreateBuffer(&pbd, nullptr, &pBuf)) &&
+						SUCCEEDED(dev->CreateBuffer(&sbd, nullptr, &pStg)) &&
+						SUCCEEDED(dev->CreateBuffer(&cbdP, &pInit, &pCb)) &&
+						SUCCEEDED(dev->CreateUnorderedAccessView(pBuf, nullptr, &pUav))) {
+						auto rcP = make8Cb(64.0f, 32.0f, 60.0f, true);
+						ctx->UpdateSubresource(cb, 0, nullptr, &rcP, 0, 0);
+						ID3D11Buffer* cbs[2]{ cb, pCb };
+						ID3D11ShaderResourceView* srvs[8]{ depthShortSrv, col8Srv, marchSrv, compSrv, up8Srv, nullptr, nullptr, rel8Srv };
+						ctx->CSSetShader(probeCs, nullptr, 0);
+						ctx->CSSetConstantBuffers(0, 2, cbs);
+						ctx->CSSetShaderResources(0, 8, srvs);
+						ctx->CSSetShaderResources(23, 1, &sb8Srv);
+						ctx->CSSetSamplers(0, 1, &samp);
+						ctx->CSSetUnorderedAccessViews(0, 1, &pUav, nullptr);
+						ctx->Dispatch(1, 1, 1);
+						ID3D11UnorderedAccessView* noUav = nullptr;
+						ID3D11ShaderResourceView*  noCs[8]{};
+						ctx->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+						ctx->CSSetShaderResources(0, 8, noCs);
+						ctx->CSSetShaderResources(23, 1, noCs);
+						ctx->CSSetShader(nullptr, nullptr, 0);
+						ctx->CopyResource(pStg, pBuf);
+						D3D11_MAPPED_SUBRESOURCE mp{};
+						if (SUCCEEDED(ctx->Map(pStg, 0, D3D11_MAP_READ, 0, &mp))) {
+							const auto* f = static_cast<const float*>(mp.pData);
+							// Point 0 (px=(0,0) on 1x1 viewport): slot 3 = ReadColumns(cuv), slot 4 = MarchPixel
+							probeH = f[3 * 4 + 0];
+							probeQ = f[3 * 4 + 3];
+							probeFog = f[4 * 4 + 0];
+							ctx->Unmap(pStg, 0);
+							probeMatch = std::fabs(probeH - 80.0f) < 1e-2f && std::fabs(probeQ - 0.5f) < 1e-2f && std::fabs(probeFog - mB[0]) < 2e-3f;
+						}
+					}
+					if (pUav) pUav->Release();
+					if (pCb) pCb->Release();
+					if (pStg) pStg->Release();
+					if (pBuf) pBuf->Release();
+				}
+				// Shadow boundary inside one open room (all valid, x<4 bit 0 OFF, x>=4 bit 0 ON): sweep x=60, 64, 72
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						cols[idx * 4 + 0] = 80.0f; cols[idx * 4 + 1] = 3.0f; cols[idx * 4 + 2] = 0.0f; cols[idx * 4 + 3] = 1.0f;
+						lm[idx] = (x >= 4) ? 0x0001u : 0u;
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(up8, 0, nullptr, zeroUp8, kN * 2 * sizeof(float), 0);
+				ctx->UpdateSubresource(lm8, 0, nullptr, lm, kN * sizeof(std::uint16_t), 0);
+				auto sweepLight = [&](float a_x, bool a_sbOn) {
+					auto rc = make8Cb(a_x, 32.0f, 16.0f, a_sbOn);
+					rc.indoor[2] = 1.0f;
+					rc.colorLow[0] = 0.0f; rc.colorLow[1] = 0.0f; rc.colorLow[2] = 0.0f;
+					rc.colorHigh[0] = 0.0f; rc.colorHigh[1] = 0.0f; rc.colorHigh[2] = 0.0f;
+					rc.lightInfo[0] = 1.0f; rc.lightInfo[1] = 1.0f; rc.lightInfo[2] = 1.0f; rc.lightInfo[3] = 0.0f;
+					rc.lightPos[0][0] = 64.0f - a_x; rc.lightPos[0][1] = 16.0f; rc.lightPos[0][2] = 4.0f; rc.lightPos[0][3] = 250.0f;
+					rc.lightCol[0][0] = 6.0f; rc.lightCol[0][1] = 0.0f; rc.lightCol[0][2] = 0.0f; rc.lightCol[0][3] = 0.0f;
+					std::array<float, 4> mm{}, cc{};
+					run8(rc, a_sbOn, mm, cc);
+					return cc[0];
+				};
+				const float rA = sweepLight(60.0f, true);   // vis ~ 0.25
+				const float rB = sweepLight(64.0f, true);   // vis ~ 0.50
+				const float rC = sweepLight(72.0f, true);   // vis ~ 1.00
+				const float rPt = sweepLight(60.0f, false); // legacy point-Load at x=60 (bit 0 OFF -> 0.0000)
+				const bool  ok = (mPt[0] == 0.0f) && (mA[0] > 0.005f) && (mB[0] > mA[0] * 1.15f) && (mC[0] > mB[0] * 1.15f) && (mUp[0] > 0.005f) &&
+				                 (mUpOff[0] < 1e-4f) &&
+				                 (rPt == 0.0f) && (rA > 0.005f) && (rB > rA * 1.25f) && (rC > rB * 1.25f) && probeMatch;
+				Check(ok, "indoor smooth B': monotonic edge & light-shadow gradients (Upper=0 H preserved, UpperOn gate, point-Load contrast, kProbeCS CS t23 match)",
+					std::format("pt60={:.4f}/{:.4f}, edgeFog(60/64/72)={:.4f}/{:.4f}/{:.4f}, upper@64(on/off)={:.4f}/{:.4f}, shadowR(60/64/72)={:.4f}/{:.4f}/{:.4f}, probe(H={:.1f},q={:.2f},fog={:.4f})",
+						mPt[0], rPt, mA[0], mB[0], mC[0], mUp[0], mUpOff[0], rA, rB, rC, probeH, probeQ, probeFog));
+			}
+
+			for (auto* p : { col8Srv, up8Srv, lm8Srv, sb8Srv, rel8Srv, glowSrv, depthShortSrv }) if (p) p->Release();
+			if (glowRtv) glowRtv->Release();
+			for (auto* p : { col8, up8, lm8, sb8, rel8, glowTex, depthShortTex }) if (p) p->Release();
+			if (probeCs) probeCs->Release();
+			if (glowPs) glowPs->Release();
+		}
+
+		// Subtest 9: Indoor wispy strands (stereo[3] = WispStrength + NoiseVol t14) reusing compiled vs/marchPs/compPs:
+		// creates spatial strand variation vs flat stereo[3]=0 while keeping dark-room Style 3 alpha cap <= 0.10.
+		{
+			ID3D11Texture3D*          noiseTex = nullptr;
+			ID3D11ShaderResourceView* noiseSrv = nullptr;
+			ID3D11SamplerState*       wrapSamp = nullptr;
+			D3D11_SAMPLER_DESC        wsd{};
+			wsd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+			wsd.AddressU = wsd.AddressV = wsd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+			wsd.MaxLOD = D3D11_FLOAT32_MAX;
+			const auto vol = NoiseVolume::BuildPerlinWorley(true);
+			const auto nStats = NoiseVolume::Measure(vol, true, true);
+			const bool noiseOk = NoiseVolume::CreateTexture(dev, vol, noiseTex, noiseSrv) &&
+			                     SUCCEEDED(dev->CreateSamplerState(&wsd, &wrapSamp));
+			if (noiseOk) {
+				float cols[4 * 4 * 4]{};
+				for (int i = 0; i < 16; ++i) {
+					cols[i * 4 + 0] = 60.0f; cols[i * 4 + 1] = 2.0f; cols[i * 4 + 2] = 0.0f; cols[i * 4 + 3] = 1.0f;
+				}
+				const std::uint16_t zeroLm[4 * 4]{};
+				ctx->UpdateSubresource(colTex, 0, nullptr, cols, 4 * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(upTex, 0, nullptr, zeroUp, 4 * 2 * sizeof(float), 0);
+				ctx->UpdateSubresource(lmTex, 0, nullptr, zeroLm, 4 * sizeof(std::uint16_t), 0);
+				ctx->PSSetSamplers(2, 1, &wrapSamp);
+				ctx->PSSetShaderResources(14, 1, &noiseSrv);
+
+				auto sampleWisp = [&](float a_eyeX, float a_wispStr, float a_cap, float a_W) {
+					float cols[4 * 4 * 4]{};
+					for (int i = 0; i < 16; ++i) {
+						cols[i * 4 + 0] = 60.0f; cols[i * 4 + 1] = a_W; cols[i * 4 + 2] = 0.0f; cols[i * 4 + 3] = 1.0f;
+					}
+					ctx->UpdateSubresource(colTex, 0, nullptr, cols, 4 * 4 * sizeof(float), 0);
+					auto rc = makeBaseCb(a_eyeX, 0.0f, 52.0f);
+					rc.field[0] = -512.0f; rc.field[1] = -512.0f; rc.field[2] = 1024.0f; rc.field[3] = 1.0f;
+					rc.box[0] = -16.0f; rc.box[1] = 220.0f; rc.box[2] = 512.0f; rc.box[3] = 16.0f;
+					rc.fog[0] = 0.6f; rc.fog[1] = 1.2f;
+					rc.body[2] = 1.0f; rc.body[3] = a_cap;
+					rc.indoor[0] = 0.0f; rc.indoor[1] = 4.0f; rc.indoor[2] = 1.0f; rc.indoor[3] = 1.0f;
+					rc.fluff[0] = a_wispStr > 0.0f ? 0.14f : 0.0f;
+					rc.fluff[1] = 0.25f; rc.fluff[2] = 0.35f; rc.fluff[3] = 0.35f;
+					rc.fluff2[0] = a_wispStr > 0.0f ? 1.0f : 0.0f;
+					rc.fluff2[3] = 100.0f;
+					rc.flow[2] = nStats.var[0]; rc.flow[3] = nStats.var[1];
+					rc.flow2[0] = 1.0f;
+					rc.flow2[1] = nStats.q10; rc.flow2[2] = nStats.q90;
+					rc.stereo[3] = a_wispStr;
+					rc.colorLow[0] = 0.25f; rc.colorLow[1] = 0.27f; rc.colorLow[2] = 0.30f;
+					rc.colorHigh[0] = 0.25f; rc.colorHigh[1] = 0.27f; rc.colorHigh[2] = 0.30f;
+					std::array<float, 4> mm{}, cc{};
+					runPass(rc, mm, cc);
+					return std::pair<float, float>{ mm[0], cc[3] };
+				};
+				float flatMin = 1e9f, flatMax = 0.0f, wispMin = 1e9f, wispMax = 0.0f, maxDarkA = 0.0f;
+				bool  wispFinite = true;
+				for (int i = 0; i < 8; ++i) {
+					const float x = -140.0f + 40.0f * static_cast<float>(i);
+					// Lit room (cap=0.55, W=0.6) shows wispy strand variation cleanly; dark room (cap=0.10, W=2.0) enforces cap.
+					const auto [mf, af] = sampleWisp(x, 0.0f, 0.55f, 0.6f);
+					const auto [mw, aw] = sampleWisp(x, 1.0f, 0.55f, 0.6f);
+					const auto [md, ad] = sampleWisp(x, 1.0f, IndoorPresets::kDarkAlphaFloor, 2.0f);
+					if (!std::isfinite(mw) || !std::isfinite(aw) || !std::isfinite(ad)) wispFinite = false;
+					flatMin = std::min(flatMin, mf); flatMax = std::max(flatMax, mf);
+					wispMin = std::min(wispMin, mw); wispMax = std::max(wispMax, mw);
+					maxDarkA = std::max(maxDarkA, ad);
+				}
+				ID3D11ShaderResourceView* no14 = nullptr;
+				ctx->PSSetShaderResources(14, 1, &no14);
+				const float flatSpan = flatMax - flatMin;
+				const float wispSpan = wispMax - wispMin;
+				const bool  okWisp = wispFinite && flatSpan < 0.02f && wispSpan > flatSpan * 2.5f && wispSpan > 0.025f && maxDarkA <= 0.105f;
+				Check(okWisp, "indoor wisps WARP: stereo[3]=1 creates 3D strand variation vs flat 0 while dark-room alpha <= 0.10",
+					std::format("flat=[{:.4f},{:.4f}] span={:.5f} wisp=[{:.4f},{:.4f}] span={:.4f} maxDarkA={:.4f}",
+						flatMin, flatMax, flatSpan, wispMin, wispMax, wispSpan, maxDarkA));
+			} else {
+				Check(false, "indoor wisps WARP: NoiseVol create", "failed");
+			}
+			if (wrapSamp) wrapSamp->Release();
+			if (noiseSrv) noiseSrv->Release();
+			if (noiseTex) noiseTex->Release();
+		}
+
 		for (auto* p : { depthSrv, marchSrv, compSrv, colSrv, upSrv, lmSrv }) if (p) p->Release();
 		for (auto* p : { depthRtv, marchRtv, compRtv, colRtv, upRtv, lmRtv }) if (p) p->Release();
 		for (auto* p : { depthTex, marchTex, compTex, colTex, upTex, lmTex }) if (p) p->Release();
@@ -1114,6 +1853,479 @@ namespace
 			dev->Release();
 		}
 	}
+	void TestWayBMistReplacement()
+	{
+		// 1. Model classifier (scope 0 = fxmistlow* only, scope 1 = extended floor mist, non-floor FX always excluded)
+		const bool s0Low = M::ClassifyMistModel("Effects\\FXMistLow01.nif", 0);
+		const bool s0Vol = M::ClassifyMistModel("Effects\\FXVolumeMist01.nif", 0);
+		const bool s0Fog = M::ClassifyMistModel("Effects\\FXFogRollingFacing.nif", 0);
+		const bool s1Low = M::ClassifyMistModel("Effects\\FXMistLow01.nif", 1);
+		const bool s1Vol = M::ClassifyMistModel("Effects\\FXVolumeMist01.nif", 1);
+		const bool s1Fog = M::ClassifyMistModel("Effects\\FXFogRollingFacing.nif", 1);
+		const bool s1Blow = M::ClassifyMistModel("Effects\\FXAmbBlowingFog.nif", 1);
+		const bool exBeam = M::ClassifyMistModel("Effects\\LuxFXAmbBeam01.nif", 1);
+		const bool exWater = M::ClassifyMistModel("Effects\\FXMistLowWaterfall.nif", 1);
+		const bool exSmoke = M::ClassifyMistModel("Effects\\FXSmokeLarge01.nif", 1);
+		const bool exDust = M::ClassifyMistModel("Effects\\FXMistLowDust.nif", 1);
+		Check(s0Low && !s0Vol && !s0Fog && s1Low && s1Vol && s1Fog && s1Blow && !exBeam && !exWater && !exSmoke && !exDust,
+			"way B mist: ClassifyMistModel scope 0/1 prefixes and non-floor FX exclusions",
+			std::format("s0(low/vol/fog)={}/{}/{} s1(low/vol/fog/blow)={}/{}/{}/{} ex(beam/wf/smoke/dust)={}/{}/{}/{}",
+				s0Low, s0Vol, s0Fog, s1Low, s1Vol, s1Fog, s1Blow, exBeam, exWater, exSmoke, exDust));
+
+		// 2. Flat/thin Z OBB keeps full XY ellipse weight; ceiling OBB (> +180u) rejected
+		M::MistObb thinObb;
+		thinObb.refFormId = 0x5001u;
+		thinObb.pos[0] = 0.0f; thinObb.pos[1] = 0.0f; thinObb.pos[2] = 18.0f;
+		thinObb.bmin[0] = -120.0f; thinObb.bmin[1] = -80.0f; thinObb.bmin[2] = -1.0f;
+		thinObb.bmax[0] = 120.0f;  thinObb.bmax[1] = 80.0f;  thinObb.bmax[2] = 1.0f;
+		const float wCenter = M::MistWeight2D(thinObb, 0.0f, 0.0f, 0.0f);
+		const float wMid = M::MistWeight2D(thinObb, 96.0f, 0.0f, 0.0f);      // rNorm = 0.8
+		const float wOut = M::MistWeight2D(thinObb, 150.0f, 0.0f, 0.0f);     // rNorm = 1.25
+		M::MistObb ceilObb = thinObb;
+		ceilObb.refFormId = 0x5002u;
+		ceilObb.pos[2] = 350.0f;
+		// Even with vanilla +-457 cube Z-bounds intersecting z=0, origin Z=+350 must be rejected as ceiling mist
+		ceilObb.bmin[2] = -457.0f; ceilObb.bmax[2] = 457.0f;
+		const float wCeil = M::MistWeight2D(ceilObb, 0.0f, 0.0f, 0.0f);
+		Check(wCenter > 0.99f && wMid > 0.25f && wMid < 0.75f && wOut == 0.0f && wCeil == 0.0f,
+			"way B mist: 2D XY ellipse feather works on flat Z OBB and rejects ceiling OBB",
+			std::format("center={:.3f} mid(0.8R)={:.3f} out(1.25R)={:.3f} ceil={:.3f}", wCenter, wMid, wOut, wCeil));
+
+		// 3. Hybrid Way B bake: replaceable boost, baseFloorScale=0 pure-spot, unreplaced overlap Way A fallback, hysteresis 0.70/0.80
+		M::SnapshotInput in;
+		in.entryGen = 50;
+		in.worldSize = 1024.0f;   // halfWorld = 512, texel = 16
+		in.resolution = 64;
+		in.nav.meshes.push_back(MakeQuadMesh(0x500u, -480.0f, -480.0f, 480.0f, 480.0f, 0.0f));
+		in.playerPos = { 0.0f, 0.0f, 0.0f };
+		in.mistCfg = { 1, 0, 0.6f, 0.75f, 1.5f };
+
+		// OBB A: replaceable at centre (0, 0)
+		M::MistObb obbCenter = thinObb;
+		obbCenter.refFormId = 0x6001u;
+		// OBB B: border hysteresis test at x = 384 (rCenter = 384 / 512 = 0.75, between 0.70 enter and 0.80 keep)
+		M::MistObb obbBorder = thinObb;
+		obbBorder.refFormId = 0x6002u;
+		obbBorder.pos[0] = 384.0f; obbBorder.pos[1] = 0.0f; obbBorder.pos[2] = 20.0f;
+		obbBorder.bmin[0] = -40.0f; obbBorder.bmax[0] = 40.0f;
+		obbBorder.bmin[1] = -40.0f; obbBorder.bmax[1] = 40.0f;
+		// OBB C: non-replaceable (refFormId = 0) overlapping OBB A at (80, 0, 24) to test Way A fallback on overlap
+		M::MistObb obbFallback;
+		obbFallback.refFormId = 0u;
+		obbFallback.pos[0] = 40.0f; obbFallback.pos[1] = 0.0f; obbFallback.pos[2] = 24.0f;
+		obbFallback.bmin[0] = -24.0f; obbFallback.bmax[0] = 24.0f;
+		obbFallback.bmin[1] = -24.0f; obbFallback.bmax[1] = 24.0f;
+		obbFallback.bmin[2] = -24.0f; obbFallback.bmax[2] = 24.0f;
+		in.mistObbs = { obbCenter, obbBorder, ceilObb, obbFallback };
+
+		const auto bFresh = M::BuildFromSnapshot(in, 1);
+		in.previouslyCulledIds = { 0x6002u };
+		const auto bHyst = M::BuildFromSnapshot(in, 2);
+
+		auto hasId = [](const std::vector<std::uint32_t>& a_v, std::uint32_t a_id) {
+			return std::binary_search(a_v.begin(), a_v.end(), a_id);
+		};
+		auto texAt = [](const M::BuiltGrid& a_g, float a_wx, float a_wy) -> std::size_t {
+			const int n = a_g.resolution;
+			const int i = std::clamp(static_cast<int>(std::floor((a_wx - a_g.originX) / a_g.texel)), 0, n - 1);
+			const int j = std::clamp(static_cast<int>(std::floor((a_wy - a_g.originY) / a_g.texel)), 0, n - 1);
+			return static_cast<std::size_t>(j * n + i);
+		};
+
+		const float sCenter = M::DecodeMistScale(bFresh.floorMeta[texAt(bFresh, -40.0f, 0.0f)]);
+		const float sOverlap = M::DecodeMistScale(bFresh.floorMeta[texAt(bFresh, 40.0f, 0.0f)]);
+		const float sBase = M::DecodeMistScale(bFresh.floorMeta[texAt(bFresh, -300.0f, -300.0f)]);
+
+		// Pure-spot mode (BaseFloorScale = 0.0)
+		in.previouslyCulledIds.clear();
+		in.mistCfg.baseFloorScale = 0.0f;
+		const auto bPure = M::BuildFromSnapshot(in, 3);
+		const float sPureBase = M::DecodeMistScale(bPure.floorMeta[texAt(bPure, -300.0f, -300.0f)]);
+		const float sPureSpot = M::DecodeMistScale(bPure.floorMeta[texAt(bPure, -40.0f, 0.0f)]);
+
+		// Tiny mist OBB sitting between 64u coarse texel centres (Codex R2 #4): must NOT be culled with 0 baked texel boost
+		M::SnapshotInput tinyIn;
+		tinyIn.entryGen = 51;
+		tinyIn.worldSize = 1024.0f;
+		tinyIn.resolution = 16;   // texel = 64u (centres at -32, +32, ...)
+		tinyIn.nav.meshes.push_back(MakeQuadMesh(0x501u, -480.0f, -480.0f, 480.0f, 480.0f, 0.0f));
+		tinyIn.playerPos = { 0.0f, 0.0f, 0.0f };
+		tinyIn.mistCfg = { 1, 0, 0.6f, 0.0f, 1.5f };
+		M::MistObb tinyObb;
+		tinyObb.refFormId = 0x7001u;
+		tinyObb.pos[0] = 0.0f; tinyObb.pos[1] = 0.0f; tinyObb.pos[2] = 18.0f;
+		tinyObb.bmin[0] = -16.0f; tinyObb.bmax[0] = 16.0f;
+		tinyObb.bmin[1] = -16.0f; tinyObb.bmax[1] = 16.0f;
+		tinyObb.bmin[2] = -1.0f;  tinyObb.bmax[2] = 1.0f;
+		tinyIn.mistObbs = { tinyObb };
+		const auto bTiny = M::BuildFromSnapshot(tinyIn, 5);
+		const bool tinyRejected = !hasId(bTiny.replaceableMistIds, 0x7001u);
+
+		// No-OBB Way A & Keep baselines stay ~1.0
+		in.mistObbs.clear();
+		in.mistCfg = { 0, 0, 0.6f, 0.75f, 1.5f };
+		const auto bNoObbA = M::BuildFromSnapshot(in, 4);
+		const float sNoObbA = M::DecodeMistScale(bNoObbA.floorMeta[texAt(bNoObbA, 0.0f, 0.0f)]);
+
+		const bool okCpu = hasId(bFresh.replaceableMistIds, 0x6001u) && !hasId(bFresh.replaceableMistIds, 0x6002u) &&
+		                   !hasId(bFresh.replaceableMistIds, 0x5002u) && hasId(bHyst.replaceableMistIds, 0x6002u) && tinyRejected &&
+		                   std::fabs(sCenter - 1.5f) < 0.05f && std::fabs(sOverlap - 0.6f) < 0.05f &&
+		                   std::fabs(sBase - 0.75f) < 0.05f && sPureBase < 0.02f && std::fabs(sPureSpot - 1.5f) < 0.05f &&
+		                   std::fabs(sNoObbA - 1.0f) < 0.03f;
+		Check(okCpu, "way B mist: boost/base/overlap/pure-spot scales, ceiling/tiny reject, and 0.70/0.80 recenter hysteresis",
+			std::format("center={:.2f}(~1.5) overlap={:.2f}(~0.6) base={:.2f}(~0.75) pure={:.2f}/{:.2f} noObb={:.2f} borderFresh/Hyst={}/{} tinyRej={}",
+				sCenter, sOverlap, sBase, sPureBase, sPureSpot, sNoObbA,
+				hasId(bFresh.replaceableMistIds, 0x6002u), hasId(bHyst.replaceableMistIds, 0x6002u), tinyRejected));
+
+		// 4. WARP GPU CSIndoorLand + CSColumn: mistScale > 1 boosts W, min(mistScale, 1) caps upperW, Boost=3+pool=1 finite
+		ID3D11Device*        dev = nullptr;
+		ID3D11DeviceContext* ctx = nullptr;
+		if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+			constexpr int kN = 64;
+			WindSim       sim;
+			std::string   err;
+			if (sim.Create(dev, kN, err, 0)) {
+				std::vector<float>         fz(kN * kN, 100.0f);
+				std::vector<std::uint32_t> meta(kN * kN, 0u);
+				std::vector<std::uint8_t>  side(kN * kN, 0u);
+				// Four symmetric quadrants around centre (32, 32) so radial edge() matches across quadrants:
+				//   SW (x<32, y<32): mistScale=1.0, pool=0 (reference)
+				//   SE (x>=32, y<32): mistScale=0.75, pool=0 (baseFloorScale)
+				//   NW (x<32, y>=32): mistScale=1.5, pool=0 (Way B boost)
+				//   NE (x>=32, y>=32): mistScale=3.0, pool=1.0 (max boost + full pool stress test)
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const auto  t = static_cast<std::size_t>(y * kN + x);
+						const float ms = (y < 32) ? (x < 32 ? 1.0f : 0.75f) : (x < 32 ? 1.5f : 3.0f);
+						const float pool = (y >= 32 && x >= 32) ? 1.0f : 0.0f;
+						meta[t] = M::PackRgba8(1.0f, 1.0f, pool, M::EncodeMistScale(ms));
+					}
+				}
+				GpuIndoorInputs gpu;
+				gpu.Create(dev, kN, fz, meta, side);
+				sim.Reset(ctx);
+				WindShaders::SimCB cb{};
+				cb.grid[0] = 0.0f; cb.grid[1] = 0.0f; cb.grid[2] = 16.0f; cb.grid[3] = static_cast<float>(kN);
+				cb.time[0] = 1.0f / 30.0f;
+				cb.pushHead[2] = 1.0f;
+				sim.UpdateIndoorLand(ctx, cb, gpu.floorZSrv, gpu.metaSrv);
+				// Style 2 upperH=260, upperD=0.05, poolBoost=1.5, wisp=0 so LayerShape=1 everywhere
+				sim.BuildColumns(ctx, nullptr, 95.0f, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+					{ 0.0f, 260.0f, 0.05f, 1.5f }, { 0, 0, 0, 0 }, { 0.0f, 0, 0, 0 }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, true);
+
+				const auto colW = ReadFloatTex(dev, ctx, sim.ColumnTexture(), kN, 4, 1);
+				const auto upW = ReadFloatTex(dev, ctx, sim.UpperTexture(), kN, 2, 1);
+				auto idx = [&](int x, int y) { return static_cast<std::size_t>(y * kN + x); };
+				// Symmetric points equidistant from (31.5, 31.5)
+				const float wRef = colW[idx(24, 24)];
+				const float wBase = colW[idx(39, 24)];
+				const float wBoost = colW[idx(24, 39)];
+				const float wMax = colW[idx(39, 39)];
+				const float uRef = upW[idx(24, 24)];
+				const float uBase = upW[idx(39, 24)];
+				const float uBoost = upW[idx(24, 39)];
+
+				const float rBase = wRef > 1e-6f ? wBase / wRef : 0.0f;
+				const float rBoost = wRef > 1e-6f ? wBoost / wRef : 0.0f;
+				const float rUpBoost = uRef > 1e-6f ? uBoost / uRef : 0.0f;
+				const float rUpBase = uRef > 1e-6f ? uBase / uRef : 0.0f;
+				const bool  okGpu = std::isfinite(wMax) && wMax > wBoost && wMax < 100.0f &&
+				                    std::fabs(rBase - 0.75f) < 0.04f && std::fabs(rBoost - 1.50f) < 0.04f &&
+				                    std::fabs(rUpBoost - 1.00f) < 0.03f && std::fabs(rUpBase - 0.75f) < 0.04f;
+				Check(okGpu, "way B mist WARP: CSColumn scales W by mistScale, caps upperW at min(mistScale,1), Boost=3+pool=1 finite",
+					std::format("W ratio base={:.3f}(~0.75) boost={:.3f}(~1.50) max(3+pool)={:.3f}, upperW ratio base={:.3f}(~0.75) boost={:.3f}(~1.00)",
+						rBase, rBoost, wMax, rUpBase, rUpBoost));
+				gpu.Release();
+				sim.Release();
+			} else {
+				Check(false, "way B mist WARP: WindSim::Create", err);
+			}
+			ctx->Release();
+			dev->Release();
+		} else {
+			Check(false, "way B mist WARP: D3D11CreateDevice", "failed");
+		}
+	}
+
+	void TestIndoorVariationWispsAndReactions()
+	{
+		// 1. IndoorVariation::Compute: disabled=1, determinism, smooth 13:00-15:00 boundary (zero midnight pop),
+		//    combined clamp [0.45, 1.65] / [0.75, 1.30], and kind exposure ordering (kCave > kCrypt > kDwemer).
+		{
+			IndoorVariation::Input off{};
+			off.cellFormId = 0x12345u;
+			off.kind = GateRule::Kind::kCave;
+			off.year = 201; off.month = 7; off.day = 17; off.hour = 12.0f;
+			off.hasCalendarDate = true;
+			off.exteriorWeatherFactor = 1.6f;
+			off.airCold = 1.0f;
+			off.rainy = true;
+			off.randomVariation = 0.0f;
+			off.weatherCoupling = 0.0f;
+			const auto rOff = IndoorVariation::Compute(off);
+
+			IndoorVariation::Input base = off;
+			base.randomVariation = 0.35f;
+			base.weatherCoupling = 0.30f;
+			const auto rDet1 = IndoorVariation::Compute(base);
+			const auto rDet2 = IndoorVariation::Compute(base);
+
+			// Midnight continuity (day 17 23.95h vs day 18 0.05h) + smooth 13:00..15:00 transition
+			float maxMidnightJump = 0.0f;
+			float maxDayStep = 0.0f;
+			float minDens = 10.0f, maxDens = 0.0f, minH = 10.0f, maxH = 0.0f;
+			for (std::uint32_t cid = 1; cid <= 32; ++cid) {
+				IndoorVariation::Input a = base;
+				a.cellFormId = cid * 0x9E37u;
+				a.day = 17; a.hour = 23.95f;
+				IndoorVariation::Input b = a;
+				b.day = 18; b.hour = 0.05f;
+				const auto ra = IndoorVariation::Compute(a);
+				const auto rb = IndoorVariation::Compute(b);
+				maxMidnightJump = std::max(maxMidnightJump, std::fabs(ra.densityScale - rb.densityScale));
+
+				float prevD = -1.0f;
+				for (int step = 0; step <= 20; ++step) {
+					IndoorVariation::Input s = a;
+					s.day = 18;
+					s.hour = 13.0f + 0.1f * static_cast<float>(step);
+					const auto rs = IndoorVariation::Compute(s);
+					if (prevD >= 0.0f) {
+						maxDayStep = std::max(maxDayStep, std::fabs(rs.densityScale - prevD));
+					}
+					prevD = rs.densityScale;
+					minDens = std::min(minDens, rs.densityScale);
+					maxDens = std::max(maxDens, rs.densityScale);
+					minH = std::min(minH, rs.heightScale);
+					maxH = std::max(maxH, rs.heightScale);
+				}
+			}
+
+			// Extreme clamp stress test
+			IndoorVariation::Input hi = base;
+			hi.randomVariation = 1.0f;
+			hi.weatherCoupling = 1.0f;
+			hi.exteriorWeatherFactor = 4.0f;
+			hi.airCold = 1.0f;
+			hi.rainy = true;
+			IndoorVariation::Input lo = hi;
+			lo.exteriorWeatherFactor = 0.0f;
+			lo.airCold = 0.0f;
+			lo.rainy = false;
+			lo.pleasant = true;
+			bool clampOk = true;
+			for (std::uint32_t cid = 1; cid <= 64; ++cid) {
+				hi.cellFormId = lo.cellFormId = cid * 0x101u;
+				const auto rHi = IndoorVariation::Compute(hi);
+				const auto rLo = IndoorVariation::Compute(lo);
+				if (rHi.densityScale < 0.45f || rHi.densityScale > 1.65f || rLo.densityScale < 0.45f || rLo.densityScale > 1.65f ||
+				    rHi.heightScale < 0.75f || rHi.heightScale > 1.30f || rLo.heightScale < 0.75f || rLo.heightScale > 1.30f) {
+					clampOk = false;
+				}
+			}
+			const float expCave = IndoorVariation::ExposureForKind(GateRule::Kind::kCave);
+			const float expCrypt = IndoorVariation::ExposureForKind(GateRule::Kind::kCrypt);
+			const float expDwemer = IndoorVariation::ExposureForKind(GateRule::Kind::kDwemer);
+
+			const bool ok = (std::fabs(rOff.densityScale - 1.0f) < 1e-6f) && (std::fabs(rOff.heightScale - 1.0f) < 1e-6f) &&
+			                (rDet1.densityScale == rDet2.densityScale) && (rDet1.heightScale == rDet2.heightScale) &&
+			                (maxMidnightJump < 0.02f) && (maxDayStep < 0.08f) && (maxDens - minDens > 0.20f) &&
+			                clampOk && (expCave > expCrypt) && (expCrypt > expDwemer);
+			Check(ok, "indoor variation: deterministic, smooth 13-15h/midnight, spread, safe clamps, kind exposure",
+				std::format("off=({:.2f},{:.2f}) midJump={:.4f} dayStep={:.4f} dens=[{:.2f},{:.2f}] h=[{:.2f},{:.2f}] exp=({:.2f}/{:.2f}/{:.2f})",
+					rOff.densityScale, rOff.heightScale, maxMidnightJump, maxDayStep, minDens, maxDens, minH, maxH, expCave, expCrypt, expDwemer));
+		}
+
+		// 2. WARP GPU 1b reactions (actor + eddy + wakeEvaporate + large-radius fire blast + spell pusher) right next to
+		//    a zero-thickness SideBits wall (x=31|32) -> active in room A, 0.000000 leak into room B, plus IndoorBank spatial variation.
+		ID3D11Device*        dev = nullptr;
+		ID3D11DeviceContext* ctx = nullptr;
+		if (!SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+			Check(false, "indoor 1b & wisps WARP: D3D11CreateDevice", "failed");
+			return;
+		}
+		{
+			constexpr int   kN = 64;
+			constexpr float kCell = 16.0f;
+			WindSim         sim;
+			std::string     err;
+			if (sim.Create(dev, kN, err, 0)) {
+				std::vector<float>         fz(kN * kN, 100.0f);
+				std::vector<std::uint32_t> meta(kN * kN, M::PackRgba8(1.0f, 1.0f, 0.0f, M::EncodeMistScale(1.0f)));
+				std::vector<std::uint8_t>  side(kN * kN, 0u);
+				auto at = [](int x, int y) { return static_cast<std::size_t>(y * kN + x); };
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const auto t = at(x, y);
+						if (x < 8 || x > 55 || y < 8 || y > 55) {
+							fz[t] = M::kInvalidFloorZ;
+							meta[t] = 0u;
+							continue;
+						}
+						std::uint8_t b = 0;
+						if (x == 8) b |= N::kSideW;
+						if (x == 55) b |= N::kSideE;
+						if (y == 8) b |= N::kSideS;
+						if (y == 55) b |= N::kSideN;
+						if (x == 31) b |= N::kSideE;
+						if (x == 32) b |= N::kSideW;
+						side[t] = b;
+					}
+				}
+				GpuIndoorInputs gpu;
+				gpu.Create(dev, kN, fz, meta, side);
+				sim.Reset(ctx);
+				WindShaders::SimCB cb{};
+				cb.grid[0] = 0.0f; cb.grid[1] = 0.0f; cb.grid[2] = kCell; cb.grid[3] = static_cast<float>(kN);
+				cb.time[0] = 1.0f / 30.0f;
+				cb.shift[2] = cb.time[0];
+				cb.wind[2] = 0.5f; cb.wind[3] = 0.5f;
+				cb.gust[0] = 0.0f; cb.gust[1] = 600.0f; cb.gust[2] = 0.06f; cb.gust[3] = 0.2f;
+				cb.pushHead[2] = 1.0f;   // indoorMode = 1
+				sim.UpdateIndoorLand(ctx, cb, gpu.floorZSrv, gpu.metaSrv);
+
+				// Place actor drag + wakeEvaporate + walk eddy, large-radius fire blast (r=120u, spans across x=31|32!),
+				// and spell pusher right next to the wall at x=30.5*16 in room A.
+				cb.counts[0] = 1.0f;   // 1 actor drag
+				cb.counts[1] = 1.0f;   // 1 fire blast
+				cb.drags[0][0] = 30.5f * kCell; cb.drags[0][1] = 32.5f * kCell;
+				cb.drags[0][2] = 120.0f;        cb.drags[0][3] = 180.0f;
+				cb.dragSize[0][0] = 1.0f / (64.0f * 64.0f);
+				cb.dragSize[0][1] = 0.025f;
+				cb.dragSize[0][2] = 12.0f;
+				cb.dragSize[0][3] = 120.0f;
+				cb.dragParams[0] = 0.6f; cb.dragParams[1] = 8.0f; cb.dragParams[2] = 1.5f; cb.dragParams[3] = 160.0f;
+
+				cb.blasts[0][0] = 30.5f * kCell; cb.blasts[0][1] = 28.5f * kCell;
+				cb.blasts[0][2] = 1.0f / (120.0f * 120.0f); cb.blasts[0][3] = 3.0f;
+				cb.blastKicks[0][0] = 400.0f; cb.blastKicks[0][1] = 0.0f; cb.blastKicks[0][2] = 2.5f;
+
+				cb.pushHead[0] = 1.0f;   // 1 pusher
+				cb.pushHead[1] = 10.0f;  // follow rate
+				cb.pushHead[3] = 1.0f;   // 1 walk eddy
+				cb.pushers[0][0][0] = 28.5f * kCell; cb.pushers[0][0][1] = 36.5f * kCell;
+				cb.pushers[0][0][2] = 30.5f * kCell; cb.pushers[0][0][3] = 36.5f * kCell;
+				cb.pushers[0][1][0] = 250.0f; cb.pushers[0][1][1] = 0.0f;
+				cb.pushers[0][1][2] = 1.0f / (96.0f * 96.0f); cb.pushers[0][1][3] = 2.0f;
+				cb.pushers[0][2][0] = 1.5f; cb.pushers[0][2][1] = 1.0f;
+				cb.eddies[0][0] = 30.5f * kCell; cb.eddies[0][1] = 34.5f * kCell;
+				cb.eddies[0][2] = 1.0f / (80.0f * 80.0f); cb.eddies[0][3] = 180.0f;
+
+				for (int s = 0; s < 60; ++s) {
+					cb.time[1] = static_cast<float>(s + 1) * cb.time[0];
+					sim.Step(ctx, cb, nullptr, 6, gpu.sideSrv);
+				}
+				const auto vx = ReadFloatTex(dev, ctx, sim.VelTexture(), kN, 2, 0);
+				const auto vy = ReadFloatTex(dev, ctx, sim.VelTexture(), kN, 2, 1);
+				const auto rho = ReadFloatTex(dev, ctx, sim.FogTexture(), kN, 2, 0);
+				const auto del = ReadFloatTex(dev, ctx, sim.FogTexture(), kN, 2, 1);
+				float      roomAMaxV = 0.0f, roomAMaxDRho = 0.0f, roomAMaxDel = 0.0f;
+				float      roomBMaxV = 0.0f, roomBMaxDRho = 0.0f, roomBMaxDel = 0.0f;
+				bool       finite = true;
+				for (int y = 8; y <= 55; ++y) {
+					for (int x = 8; x <= 55; ++x) {
+						const auto t = at(x, y);
+						if (!std::isfinite(vx[t]) || !std::isfinite(vy[t]) || !std::isfinite(rho[t]) || !std::isfinite(del[t])) {
+							finite = false;
+						}
+						const float spd = std::hypot(vx[t], vy[t]);
+						const float dr = std::fabs(rho[t] - 1.0f);
+						if (x <= 31) {
+							roomAMaxV = std::max(roomAMaxV, spd);
+							roomAMaxDRho = std::max(roomAMaxDRho, dr);
+							roomAMaxDel = std::max(roomAMaxDel, std::fabs(del[t]));
+						} else {
+							roomBMaxV = std::max(roomBMaxV, spd);
+							roomBMaxDRho = std::max(roomBMaxDRho, dr);
+							roomBMaxDel = std::max(roomBMaxDel, std::fabs(del[t]));
+						}
+					}
+				}
+				const bool okWall = finite && roomAMaxV > 5.0f && roomAMaxDRho > 0.05f && roomAMaxDel > 0.05f &&
+				                    roomBMaxV == 0.0f && roomBMaxDRho == 0.0f && roomBMaxDel == 0.0f;
+				Check(okWall, "indoor 1b WARP: actor+eddy+fire+pusher+wake right next to 0-thick SideBits wall -> 0.000000 leak",
+					std::format("roomA(V={:.1f},dRho={:.3f},del={:.3f}) roomB(V={:.6f},dRho={:.6f},del={:.6f}) finite={}",
+						roomAMaxV, roomAMaxDRho, roomAMaxDel, roomBMaxV, roomBMaxDRho, roomBMaxDel, finite));
+
+				// 2b. Standalone omnidirectional non-fire explosion (kick=0, evap=0, Blasts.w>0) AND standalone sustained
+				//     frost spell (vel=0, evap=0, Pushers[1].w>0) right next to the 0-thick SideBits wall (Codex R2 #3).
+				auto runSoloIndoorTest = [&](bool a_isFrost) {
+					sim.Reset(ctx);
+					WindShaders::SimCB scb{};
+					scb.grid[0] = 0.0f; scb.grid[1] = 0.0f; scb.grid[2] = kCell; scb.grid[3] = static_cast<float>(kN);
+					scb.time[0] = 1.0f / 30.0f;
+					scb.wind[2] = 0.5f; scb.wind[3] = 0.5f;
+					scb.gust[0] = 0.0f; scb.gust[1] = 600.0f; scb.gust[2] = 0.06f; scb.gust[3] = 0.2f;
+					scb.pushHead[2] = 1.0f;
+					sim.UpdateIndoorLand(ctx, scb, gpu.floorZSrv, gpu.metaSrv);
+					if (!a_isFrost) {
+						scb.counts[1] = 1.0f;
+						scb.blasts[0][0] = 30.5f * kCell; scb.blasts[0][1] = 32.5f * kCell;
+						scb.blasts[0][2] = 1.0f / (120.0f * 120.0f); scb.blasts[0][3] = 8.0f;   // non-fire blast, kick=0, evap=0
+					} else {
+						scb.pushHead[0] = 1.0f; scb.pushHead[1] = 10.0f;
+						scb.pushers[0][0][0] = 28.5f * kCell; scb.pushers[0][0][1] = 32.5f * kCell;
+						scb.pushers[0][0][2] = 30.5f * kCell; scb.pushers[0][0][3] = 32.5f * kCell;
+						scb.pushers[0][1][2] = 1.0f / (96.0f * 96.0f);
+						scb.pushers[0][1][3] = 6.0f;   // sustained frost shove only (vel=0, evap=0)
+						scb.pushers[0][2][1] = 1.0f;
+					}
+					for (int s = 0; s < 30; ++s) {
+						scb.time[1] = static_cast<float>(s + 1) * scb.time[0];
+						sim.Step(ctx, scb, nullptr, 6, gpu.sideSrv);
+					}
+					const auto svx = ReadFloatTex(dev, ctx, sim.VelTexture(), kN, 2, 0);
+					const auto svy = ReadFloatTex(dev, ctx, sim.VelTexture(), kN, 2, 1);
+					const auto srho = ReadFloatTex(dev, ctx, sim.FogTexture(), kN, 2, 0);
+					float aV = 0.0f, aR = 0.0f, bV = 0.0f, bR = 0.0f;
+					bool  fin = true;
+					for (int y = 8; y <= 55; ++y) {
+						for (int x = 8; x <= 55; ++x) {
+							const auto t = at(x, y);
+							if (!std::isfinite(svx[t]) || !std::isfinite(svy[t]) || !std::isfinite(srho[t])) fin = false;
+							const float spd = std::hypot(svx[t], svy[t]);
+							const float dr = std::fabs(srho[t] - 1.0f);
+							if (x <= 31) { aV = std::max(aV, spd); aR = std::max(aR, dr); }
+							else         { bV = std::max(bV, spd); bR = std::max(bR, dr); }
+						}
+					}
+					return std::tuple<bool, float, float, float, float>{ fin && aV > 5.0f && aR > 0.01f && bV == 0.0f && bR == 0.0f, aV, aR, bV, bR };
+				};
+				const auto [okExp, eAV, eAR, eBV, eBR] = runSoloIndoorTest(false);
+				const auto [okFrost, fAV, fAR, fBV, fBR] = runSoloIndoorTest(true);
+				Check(okExp && okFrost, "indoor 1b solo WARP: non-fire blast & sustained frost both react in room A with 0.000000 wall leak (Codex R2 #3)",
+					std::format("blast(A V={:.1f} dR={:.3f}, B={:.6f}/{:.6f}) frost(A V={:.1f} dR={:.3f}, B={:.6f}/{:.6f})",
+						eAV, eAR, eBV, eBR, fAV, fAR, fBV, fBR));
+
+				// 3. IndoorBank (LookP.w): Bank=0 uniform across room B vs Bank=0.5 spatially varies W
+				sim.BuildColumns(ctx, nullptr, 95.0f, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+					{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0, 0, 0, 0 }, { 0.0f, 0, 0, 0.0f }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, true);
+				const auto colW0 = ReadFloatTex(dev, ctx, sim.ColumnTexture(), kN, 4, 1);
+				sim.BuildColumns(ctx, nullptr, 95.0f, 0.0f, 0.0f, 0.0f, nullptr, { 1.0f, 0.0f, 1.0f, 0.0f },
+					{ 0.0f, 0.0f, 0.0f, 0.0f }, { 0, 0, 0, 0 }, { 0.0f, 0, 0, 0.5f }, nullptr, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, true);
+				const auto colW1 = ReadFloatTex(dev, ctx, sim.ColumnTexture(), kN, 4, 1);
+				float min0 = 1e9f, max0 = 0.0f, min1 = 1e9f, max1 = 0.0f;
+				for (int y = 20; y <= 44; ++y) {
+					for (int x = 36; x <= 48; ++x) {
+						const auto t = at(x, y);
+						min0 = std::min(min0, colW0[t]); max0 = std::max(max0, colW0[t]);
+						min1 = std::min(min1, colW1[t]); max1 = std::max(max1, colW1[t]);
+					}
+				}
+				const float spread0 = max0 > 1e-6f ? (max0 - min0) / max0 : 0.0f;
+				const float spread1 = max1 > 1e-6f ? (max1 - min1) / max1 : 0.0f;
+				Check(spread1 > spread0 + 0.05f && min1 > 0.0f, "indoor bank WARP: LookP.w=0.5 creates spatial bank variation over LookP.w=0",
+					std::format("spread0={:.4f} [{:.3f},{:.3f}] spread1={:.4f} [{:.3f},{:.3f}]", spread0, min0, max0, spread1, min1, max1));
+
+				gpu.Release();
+				sim.Release();
+			} else {
+				Check(false, "indoor 1b WARP: WindSim::Create", err);
+			}
+		}
+		ctx->Release();
+		dev->Release();
+	}
 }
 
 int RunIndoorFieldChecks(bool a_soak)
@@ -1124,7 +2336,10 @@ int RunIndoorFieldChecks(bool a_soak)
 	TestLineVisible();
 	TestLightMask16();
 	TestIndoorWindSimOnWarp(a_soak);
+	TestIndoorCarryMapOnWarp();
 	TestIndoorRaymarchOnWarp();
 	TestPhase123Regressions();
+	TestWayBMistReplacement();
+	TestIndoorVariationWispsAndReactions();
 	return g_fail;
 }

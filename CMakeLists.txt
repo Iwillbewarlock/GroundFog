@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(GroundFog VERSION 0.4.2 LANGUAGES CXX)
+project(GroundFog VERSION 0.5.0 LANGUAGES CXX)
 
 # Two builds from one source: SE + AE (preset release) and Skyrim VR alone (preset release-vr, GF_VR), so the SE/AE
 # DLL stays what it was. VR needs extern/CommonLibSSE-NG/extern/openvr
@@ -41,6 +41,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/IndoorProbe.cpp
     src/IndoorField.cpp
     src/InteriorGate.cpp
+    src/ActorBones.cpp
 )
 
 # The shipped ini as a byte array (Settings::ResetToDefaults writes it back). Regenerated when the ini changes.

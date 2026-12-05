@@ -8,10 +8,12 @@
 //      (SceneRatioCheck.cpp, the dynamic-resolution ratio lookup): the wind and fog field,
 //      the fog columns and the screen raymarch on WARP, and the CPU rules they use.
 
+#include "ActorBones.h"
 #include "CallScan.h"
 #include "FogConditions.h"
 #include "FogLight.h"
 #include "GridMath.h"
+#include "WindFieldBonesBridge.h"
 
 #include <algorithm>
 #include <chrono>
@@ -269,6 +271,174 @@ namespace
 			"nearest actors: no slots, nobody moving, player still, bad distance", "player still: " + text(c) + "; with NaN and inf: " + text(d));
 	}
 
+	// Feet, calves and weapon tips as wind-field movers (src/ActorBones.h): velocity from two frames, the blade tip, and
+	// which movers get the bone rows.
+	void TestActorBones()
+	{
+		using namespace ActorBones;
+		const auto f = [](float a_v) { return std::to_string(a_v); };
+		// Velocity. Normal: 6 units in 1/60 s = 360 units/s along x.
+		float      vx = -1.0f, vy = -1.0f;
+		const bool okNormal = ComputeBoneVelocity(100.0f, 50.0f, 106.0f, 50.0f, 1.0f / 60.0f, vx, vy) && std::fabs(vx - 360.0f) < 0.05f && vy == 0.0f;
+		// Teleport: a jump of 400 units is rejected (velocity 0); the next normal frame from the new spot is valid again.
+		float      tvx = 9.0f, tvy = 9.0f, nvx = 0.0f, nvy = 0.0f;
+		const bool jumpRejected = !ComputeBoneVelocity(0.0f, 0.0f, 400.0f, 0.0f, 1.0f / 60.0f, tvx, tvy) && tvx == 0.0f && tvy == 0.0f;
+		const bool afterJump = ComputeBoneVelocity(400.0f, 0.0f, 403.0f, 4.0f, 1.0f / 60.0f, nvx, nvy) && std::fabs(nvx - 180.0f) < 0.05f && std::fabs(nvy - 240.0f) < 0.05f;
+		const bool atLimit = ComputeBoneVelocity(0.0f, 0.0f, 0.0f, 350.0f, 0.4f, nvx, nvy) && std::fabs(nvy - 875.0f) < 0.05f;
+		// Bad frame times: 0, negative, 1e-3 itself, over 0.5 s, NaN.
+		float      bx = 0.0f, by = 0.0f;
+		const bool badDt = !ComputeBoneVelocity(0.0f, 0.0f, 5.0f, 0.0f, 0.0f, bx, by) && !ComputeBoneVelocity(0.0f, 0.0f, 5.0f, 0.0f, -0.016f, bx, by) &&
+		                   !ComputeBoneVelocity(0.0f, 0.0f, 5.0f, 0.0f, kMinDt, bx, by) && !ComputeBoneVelocity(0.0f, 0.0f, 5.0f, 0.0f, 0.51f, bx, by) &&
+		                   ComputeBoneVelocity(0.0f, 0.0f, 5.0f, 0.0f, 0.5f, bx, by) && !ComputeBoneVelocity(0.0f, 0.0f, 5.0f, 0.0f, NAN, bx, by);
+		// Clamp: 300 units diagonally in 1/60 s is 18000 units/s, capped to 1500 with the direction kept.
+		float      cvx = 0.0f, cvy = 0.0f;
+		const bool clamped = ComputeBoneVelocity(0.0f, 0.0f, 180.0f, 240.0f, 1.0f / 60.0f, cvx, cvy) && std::fabs(std::hypot(cvx, cvy) - kMaxBoneSpeed) < 0.1f &&
+		                     std::fabs(cvx / cvy - 0.75f) < 1e-4f;
+		// NaN and infinite positions give false and a 0 velocity, never NaN.
+		float      nx = 7.0f, ny = 7.0f;
+		const bool nanSafe = !ComputeBoneVelocity(NAN, 0.0f, 1.0f, 1.0f, 0.016f, nx, ny) && nx == 0.0f && ny == 0.0f &&
+		                     !ComputeBoneVelocity(0.0f, 0.0f, INFINITY, 1.0f, 0.016f, nx, ny) && nx == 0.0f && ny == 0.0f;
+		Check(okNormal && jumpRejected && afterJump && atLimit && badDt && clamped && nanSafe, "actor bones: velocity, teleport reset, frame times, clamp, NaN",
+			"360 u/s read as " + f(vx) + "; 400-unit jump rejected " + (jumpRejected ? "yes" : "no") + ", next frame (" + f(nvx) + ") valid " + (afterJump ? "yes" : "no") +
+				"; bad dt rejected " + (badDt ? "yes" : "no") + "; 18000 u/s capped to " + f(std::hypot(cvx, cvy)) + "; NaN safe " + (nanSafe ? "yes" : "no"));
+
+		// Blade tip. A grip at (10, 20, 100) with the blade along +Y: 58 units out. A rotated blade 30 degrees up from +X
+		// (direction not unit length): the tip lands at 58 x (cos 30, 0, sin 30). Zero / NaN direction and a negative length: the grip.
+		float      tx = 0.0f, ty = 0.0f, tz = 0.0f;
+		const bool tipY = EstimateWeaponTip(10.0f, 20.0f, 100.0f, 0.0f, 1.0f, 0.0f, kBladeLength, tx, ty, tz) && tx == 10.0f && std::fabs(ty - 78.0f) < 1e-4f && tz == 100.0f;
+		const float c30 = std::cos(0.5235988f), s30 = std::sin(0.5235988f);
+		float       rx = 0.0f, ry = 0.0f, rz = 0.0f;
+		const bool  tipRot = EstimateWeaponTip(0.0f, 0.0f, 0.0f, 3.0f * c30, 0.0f, 3.0f * s30, 2.0f * kBladeLength, rx, ry, rz) &&
+		                    std::fabs(rx - 116.0f * c30) < 1e-3f && std::fabs(rz - 116.0f * s30) < 1e-3f && ry == 0.0f;
+		float       gx = 0.0f, gy = 0.0f, gz = 0.0f, hx = 0.0f, hy = 0.0f, hz = 0.0f, kx = 0.0f, ky = 0.0f, kz = 0.0f;
+		const bool  tipBad = !EstimateWeaponTip(1.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, kBladeLength, gx, gy, gz) && gx == 1.0f && gy == 2.0f && gz == 3.0f &&
+		                    !EstimateWeaponTip(1.0f, 2.0f, 3.0f, NAN, 1.0f, 0.0f, kBladeLength, hx, hy, hz) && hx == 1.0f && hz == 3.0f &&
+		                    !EstimateWeaponTip(1.0f, 2.0f, 3.0f, 0.0f, 1.0f, 0.0f, -5.0f, kx, ky, kz) && ky == 2.0f;
+		Check(tipY && tipRot && tipBad, "actor bones: weapon tip along the blade, rotated, bad inputs",
+			"+Y tip (" + f(tx) + ", " + f(ty) + ", " + f(tz) + "), 30-degree tip (" + f(rx) + ", " + f(ry) + ", " + f(rz) + "), bad inputs keep the grip " +
+				(tipBad ? "yes" : "no"));
+
+		// Selection. Candidates in a scrambled order: an NPC weapon near the player, the player's two feet (slow and fast),
+		// the player's weapon, far NPC feet, an NPC at NaN distance.
+		auto mover = [](std::uint32_t a_id, std::uint8_t a_part, bool a_player, bool a_weapon, float a_speed, float a_dist2) {
+			BoneMover m{};
+			m.actorFormId = a_id;
+			m.part = a_part;
+			m.isPlayer = a_player;
+			m.isWeapon = a_weapon;
+			m.vx = a_speed;
+			m.dist2 = a_dist2;
+			return m;
+		};
+		std::vector<BoneMover> c{ mover(0x100, kWeapon, false, true, 900.0f, 40000.0f), mover(0x14, kLeftFoot, true, false, 60.0f, 0.0f),
+			mover(0x200, kRightFoot, false, false, 300.0f, 250000.0f), mover(0x14, kWeapon, true, true, 400.0f, 0.0f),
+			mover(0x14, kRightFoot, true, false, 200.0f, 0.0f), mover(0x300, kLeftFoot, false, false, 500.0f, NAN),
+			mover(0x200, kLeftFoot, false, false, 300.0f, 250000.0f) };
+		auto order = [](const std::vector<BoneMover>& a_v) {
+			std::string s;
+			for (const auto& m : a_v) s += (s.empty() ? "" : " ") + std::to_string(m.actorFormId) + ":" + std::to_string(m.part);
+			return s;
+		};
+		auto reversed = c;
+		std::reverse(reversed.begin(), reversed.end());
+		SelectTopBoneMovers(c, kMaxBoneMovers);
+		SelectTopBoneMovers(reversed, kMaxBoneMovers);
+		// Expected: player weapon, player right foot (200), player left foot (60), NPC weapon (nearest), NPC 0x200 left
+		// then right foot (equal distance and speed: by part), the NaN-distance NPC last.
+		const bool prio = c.size() == 7 && c[0].actorFormId == 0x14 && c[0].part == kWeapon && c[1].part == kRightFoot && c[2].part == kLeftFoot &&
+		                  c[3].actorFormId == 0x100 && c[4].actorFormId == 0x200 && c[4].part == kLeftFoot && c[5].part == kRightFoot && c[6].actorFormId == 0x300;
+		bool same = c.size() == reversed.size();
+		for (std::size_t i = 0; same && i < c.size(); ++i) same = c[i].actorFormId == reversed[i].actorFormId && c[i].part == reversed[i].part;
+		// Truncation: 20 NPC movers keep the 12 nearest; 0 and negative counts empty the list.
+		std::vector<BoneMover> many;
+		for (int i = 0; i < 20; ++i) many.push_back(mover(0x1000 + static_cast<std::uint32_t>(i), kLeftFoot, false, false, 100.0f, static_cast<float>((20 - i) * 1000)));
+		auto none = many, negative = many;
+		SelectTopBoneMovers(many, kMaxBoneMovers);
+		SelectTopBoneMovers(none, 0);
+		SelectTopBoneMovers(negative, -3);
+		const bool trunc = static_cast<int>(many.size()) == kMaxBoneMovers && many.front().dist2 == 1000.0f && many.back().dist2 == 12000.0f && none.empty() && negative.empty();
+		Check(prio && same && trunc, "actor bones: player weapon > player feet > nearest NPC, deterministic, truncated to 12",
+			"order " + order(c) + "; reversed input gives the same " + (same ? "yes" : "no") + "; 20 -> " + std::to_string(many.size()) + " (nearest " +
+				f(many.empty() ? -1.0f : many.front().dist2) + " to " + f(many.empty() ? -1.0f : many.back().dist2) + ")");
+
+		// Eddy stride and swing side: a 600 u/s tip moving 10 units a frame sheds every 9th frame; a slow frame resets it.
+		float stride = 0.0f;
+		int   sheds = 0, firstShed = -1;
+		for (int i = 0; i < 27; ++i)
+			if (AdvanceEddyStride(stride, 10.0f, 600.0f)) {
+				++sheds;
+				if (firstShed < 0) firstShed = i;
+			}
+		float      slow = 50.0f;
+		const bool reset = !AdvanceEddyStride(slow, 10.0f, 100.0f) && slow == 0.0f;
+		const bool side = SwingSide(50.0f, 0.0f, 0.0f, 300.0f) == 1.0f && SwingSide(50.0f, 0.0f, 0.0f, -300.0f) == -1.0f;
+		const bool radius = WeaponRadius(kWeaponMinSpeed) == kWeaponRadiusMin && WeaponRadius(5000.0f) == kWeaponRadiusMax && WeaponRadius(NAN) == kWeaponRadiusMin &&
+		                    LegRadius(kFootRadius, 10.0f) == kLegRadiusMax && LegRadius(kFootRadius, NAN) == kFootRadius && WeaponPush(5000.0f) == kWeaponPushFast;
+		Check(sheds == 3 && firstShed == 8 && reset && side && radius, "actor bones: blade eddy stride, swing side, radii",
+			std::to_string(sheds) + " eddies in 27 frames, first at frame " + std::to_string(firstShed) + "; slow tip resets " + (reset ? "yes" : "no") +
+				"; side signs " + (side ? "ok" : "wrong") + "; radius limits " + (radius ? "ok" : "wrong"));
+
+		// Bridge (src/WindFieldBonesBridge.h): 26 of 32 drag rows taken by bodies, 8 movers, the second above the layer
+		// (z 500): the 6 free rows go to the first 6 in-layer movers in order, each with its own radius, ActorPush x
+		// pushScale and no wake; the blade mover with eddySpin -1 sheds one eddy turning clockwise.
+		WindShaders::SimCB     cb{};
+		std::vector<BoneMover> bones;
+		for (int i = 0; i < 8; ++i) {
+			BoneMover m = mover(0x14, static_cast<std::uint8_t>(i), true, i == 0, 300.0f + 10.0f * static_cast<float>(i), 0.0f);
+			m.x = 100.0f * static_cast<float>(i);
+			m.z = i == 1 ? 500.0f : 10.0f;
+			m.radius = 24.0f + static_cast<float>(i);
+			m.pushScale = i == 0 ? 1.5f : 0.5f;
+			m.eddySpin = i == 0 ? -1.0f : 0.0f;
+			bones.push_back(m);
+		}
+		int   rows = 26, eddies = 0;
+		float eddySpin = 0.0f, eddyRadius = 0.0f;
+		const int added = WindFieldBones::ApplyBoneMoversToSim(cb, rows, WindShaders::kMaxDrags, bones, 0.8f, 32.0f, false,
+			[](float&, float&, float a_z) { return a_z < 300.0f; },
+			[&](float, float, float, float, float a_r, float a_spin, float, bool) {
+				++eddies;
+				eddySpin = a_spin;
+				eddyRadius = a_r;
+			});
+		const float r0 = 24.0f, pushRow0 = 0.8f * 1.5f / (0.5f * WindRules::kSqrtPi * r0);
+		const bool  rowsOk = added == 6 && rows == 32 && cb.drags[26][0] == 0.0f && cb.drags[27][0] == 200.0f && cb.drags[31][0] == 600.0f &&
+		                    std::fabs(cb.dragSize[26][0] - 1.0f / (r0 * r0)) < 1e-9f && std::fabs(cb.dragSize[26][1] - pushRow0) < 1e-6f &&
+		                    cb.dragSize[26][2] == 0.0f && cb.dragSize[26][3] == 0.0f && std::fabs(cb.dragSize[27][0] - 1.0f / (26.0f * 26.0f)) < 1e-9f;
+		const bool eddyOk = eddies == 1 && eddySpin < 0.0f && std::fabs(eddyRadius - 80.0f) < 1e-4f;
+		int        full = 32;
+		const int  none2 = WindFieldBones::ApplyBoneMoversToSim(cb, full, WindShaders::kMaxDrags, bones, 0.8f, 32.0f, false,
+			 [](float&, float&, float) { return true; }, [](float, float, float, float, float, float, float, bool) {});
+		Check(rowsOk && eddyOk && none2 == 0 && full == 32, "actor bones bridge: free rows only, layer filter, own radius and push, no wake, one blade eddy",
+			std::to_string(added) + " rows added (rows now " + std::to_string(rows) + "), row 27 x " + f(cb.drags[27][0]) + " (mover 2: mover 1 above the layer), " +
+				std::to_string(eddies) + " eddy spin " + f(eddySpin) + " radius " + f(eddyRadius) + "; full table adds " + std::to_string(none2));
+
+		// ActorPush = 0 still adds velocity drag rows (push 0) and sheds blade eddies; out-of-layer movers ahead of the
+		// 12-row cap must not crowd out in-layer floor movers behind them.
+		WindShaders::SimCB     cbZero{};
+		int                    rowsZero = 0, eddiesZero = 0;
+		const int              addedZero = WindFieldBones::ApplyBoneMoversToSim(cbZero, rowsZero, WindShaders::kMaxDrags, bones, 0.0f, 32.0f, false,
+			[](float&, float&, float a_z) { return a_z < 300.0f; },
+			[&](float, float, float, float, float, float, float, bool) { ++eddiesZero; });
+		std::vector<BoneMover> layered;
+		for (int i = 0; i < 14; ++i) {
+			BoneMover m = mover(0x20 + static_cast<std::uint32_t>(i), kLeftFoot, false, false, 200.0f, 0.0f);
+			m.x = 50.0f * static_cast<float>(i);
+			m.z = i < 12 ? 600.0f : 15.0f;
+			m.radius = 26.0f;
+			m.pushScale = 0.55f;
+			layered.push_back(m);
+		}
+		WindShaders::SimCB cbLayer{};
+		int                rowsLayer = 0;
+		const int          addedLayer = WindFieldBones::ApplyBoneMoversToSim(cbLayer, rowsLayer, WindShaders::kMaxDrags, layered, 0.8f, 32.0f, false,
+			[](float&, float&, float a_z) { return a_z < 300.0f; },
+			[](float, float, float, float, float, float, float, bool) {});
+		Check(addedZero == 7 && cbZero.dragSize[0][1] == 0.0f && eddiesZero == 1 && addedLayer == 2 && cbLayer.drags[0][0] == 600.0f && cbLayer.drags[1][0] == 650.0f,
+			"actor bones bridge: push 0 still sheds blade eddy, layer filter runs before 12-mover cap",
+			"push=0 added " + std::to_string(addedZero) + " eddies " + std::to_string(eddiesZero) + "; 12 high + 2 floor added " + std::to_string(addedLayer));
+	}
+
 	// The first coarse pool build's wait (FogRenderer.cpp): cells of 512 from the coarse grid's centre (half side 32).
 	void TestCoarseGate()
 	{
@@ -454,6 +624,7 @@ int WaivedSamplingFailures();   // WindSimCheck.cpp: the one known FogSampling 1
 
 int main(int a_argc, char** a_argv)
 {
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	bool indoorSoak = false;
 	bool indoorOnly = false;
 	bool ltexOnly = false;
@@ -480,6 +651,7 @@ int main(int a_argc, char** a_argv)
 		TestLandTable();
 		TestCentreFirstOrder();
 		TestNearestFirst();
+		TestActorBones();
 		TestCoarseGate();
 		TestFogLight();
 		TestFogConditionsDayGate();

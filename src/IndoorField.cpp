@@ -2,7 +2,10 @@
 
 #include "IndoorField.h"
 
+#include <Windows.h>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <memory>
@@ -10,6 +13,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace IndoorField
@@ -66,18 +71,20 @@ namespace IndoorField
 
 		struct WorkerJob
 		{
-			JobKind                         kind{ JobKind::kNone };
-			std::uint64_t                   entryGen{ 0 };
-			std::uint64_t                   floorGen{ 0 };
-			M::SnapshotInput                snap;
+			JobKind                             kind{ JobKind::kNone };
+			std::uint64_t                       entryGen{ 0 };
+			std::uint64_t                       floorGen{ 0 };
+			M::SnapshotInput                    snap;
 			std::shared_ptr<const M::BuiltGrid> base;
-			int                             newStart{ -1 };
-			float                           playerX{ 0.0f };
-			float                           playerY{ 0.0f };
-			bool                            hasWater{ false };
-			float                           waterHeight{ -1.0e30f };
-			std::vector<M::MistObb>         mistObbs;
-			float                           mistSuppression{ 0.6f };
+			int                                 newStart{ -1 };
+			float                               playerX{ 0.0f };
+			float                               playerY{ 0.0f };
+			float                               recenterDistance{ 0.0f };
+			bool                                hasWater{ false };
+			float                               waterHeight{ -1.0e30f };
+			std::vector<M::MistObb>             mistObbs;
+			M::MistConfig                       mistCfg;
+			std::vector<std::uint32_t>          previouslyCulledIds;
 		};
 
 		// Shared state between main thread, worker thread, and render thread.
@@ -95,30 +102,72 @@ namespace IndoorField
 
 		std::atomic<std::uint64_t>   g_entryGen{ 1 };
 		std::atomic<std::uint64_t>   g_nextFloorGen{ 1 };
+		std::atomic<bool>            g_drawnReady{ false };
+		std::atomic<std::uint64_t>   g_drawnFloorGen{ 0 };
+		std::atomic<std::int64_t>    g_lastDrawnMs{ 0 };
+		std::atomic<bool>            g_hasCulledMist{ false };
 		std::shared_ptr<WorkerState> g_workerState = std::make_shared<WorkerState>();
+
+		std::int64_t SteadyNowMs()
+		{
+			return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
 
 		std::mutex                          g_resultLock;
 		std::shared_ptr<const M::BuiltGrid> g_completedForGpu;    // waiting for FogRenderer::Draw upload
 		std::shared_ptr<const M::BuiltGrid> g_latestBuilt;        // kept for main-thread floor-switch & recenter checks
 
-		// Main-thread tracking state (TickMainThread only)
+		// Main-thread tracking state (TickMainThread / RestoreCulledMistMainThread only).
+		// Stores FormID -> non-owning NiAVObject* identity token (never dereferenced, never NiPointer) so we never extend
+		// 3D lifetimes across cell unloads / kPreLoadGame while still detecting replaced 3D roots (Codex R2 #1).
 		struct MainTrack
 		{
-			std::uint64_t           entryGen{ 0 };
-			std::uint32_t           cellFormId{ 0 };
-			bool                    submitted{ false };
-			bool                    obstacleChecked{ false };
-			int                     ticksSinceSubmit{ 0 };
-			int                     ticksSinceFloorCheck{ 0 };
-			float                   worldSize{ 0.0f };
-			int                     resolution{ 0 };
-			float                   mistSuppression{ 0.0f };
-			bool                    hasWater{ false };
-			float                   waterHeight{ -1.0e30f };
-			std::vector<M::MistObb> mistObbs;
-			M::FloorSwitchTracker   switcher;
+			std::uint64_t              entryGen{ 0 };
+			std::uint32_t              cellFormId{ 0 };
+			bool                       submitted{ false };
+			bool                       obstacleChecked{ false };
+			int                        ticksSinceSubmit{ 0 };
+			int                        ticksSinceFloorCheck{ 0 };
+			int                        ticksSinceCullVerify{ 0 };
+			float                      worldSize{ 0.0f };
+			int                        resolution{ 0 };
+			M::MistConfig              mistCfg;
+			bool                       hasWater{ false };
+			float                      waterHeight{ -1.0e30f };
+			std::vector<M::MistObb>                     mistObbs;
+			std::vector<std::pair<std::uint32_t, bool>> allMistStates;   // all mist candidate FormIDs + last active (!Disabled && !Deleted) state
+			std::vector<std::uint32_t>                  lastReplaceableIds;
+			M::FloorSwitchTracker                       switcher;
 		};
-		MainTrack g_main;
+		MainTrack                                       g_main;
+		std::mutex                                      g_fireLock;
+		std::vector<IndoorFire>                         g_indoorFires;
+		std::uint64_t                                   g_indoorFiresGen{ 0 };
+		std::unordered_map<std::uint32_t, std::uintptr_t> g_culledByUs;
+		std::unordered_set<std::uint32_t>                 g_foreignCulled;
+		int                                               g_lastLoggedCulled{ -1 };
+		int                                               g_lastLoggedEligible{ -1 };
+		constexpr std::int64_t                            kRenderStaleRestoreMs = 1500;
+
+		bool OnMainThread()
+		{
+			auto* main = RE::Main::GetSingleton();
+			return main && main->threadID == GetCurrentThreadId();
+		}
+
+		// Union of currently culled IDs and previous grid's replaceable IDs so hysteresis also stabilizes pre-cull fades (Claude R2 #5).
+		std::vector<std::uint32_t> CopyHysteresisIds()
+		{
+			std::vector<std::uint32_t> out = g_main.lastReplaceableIds;
+			out.reserve(out.size() + g_culledByUs.size());
+			for (const auto& [id, ptr] : g_culledByUs) {
+				(void)ptr;
+				out.push_back(id);
+			}
+			std::sort(out.begin(), out.end());
+			out.erase(std::unique(out.begin(), out.end()), out.end());
+			return out;
+		}
 
 		// Render-thread GPU state (UploadIfReady / ConsumeState / Release / UpdateLightMask only)
 		Texture                             g_floorZ;
@@ -195,16 +244,9 @@ namespace IndoorField
 			}
 		}
 
-		bool IsMistModelName(std::string_view a_path)
+		bool IsMistModelName(std::string_view a_path, int a_scope)
 		{
-			const auto cut = a_path.find_last_of("\\/");
-			std::string file(cut == std::string_view::npos ? a_path : a_path.substr(cut + 1));
-			for (auto& c : file) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-			static constexpr std::string_view kPrefixes[] = { "fxmistlow", "fxvolumemist", "fxsmokewetmist", "fxmiststreet" };
-			for (const auto p : kPrefixes) {
-				if (file.rfind(p, 0) == 0) return true;
-			}
-			return false;
+			return M::ClassifyMistModel(a_path, a_scope);
 		}
 
 		// Copies cell navmeshes into pure POD (main thread only); returns false if any array pointer/size changed during read.
@@ -279,9 +321,33 @@ namespace IndoorField
 			return s;
 		}
 
-		// Copies active authored mist OBBs into pure POD (holds cell lock only to grab NiPointers).
-		std::vector<M::MistObb> ReadMistObbs(RE::TESObjectCELL* a_cell)
+		// Match fire model keywords on the mesh basename only (avoids matching e.g. Campfire mod's meshes\campfire\tent*.nif,
+		// Claude R2) and reject explicitly unlit/extinguished variants.
+		bool IsIndoorFireModel(std::string_view a_path)
 		{
+			const auto sep = a_path.find_last_of("\\/");
+			const auto base = sep == std::string_view::npos ? a_path : a_path.substr(sep + 1);
+			std::string lower(base);
+			std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char a_c) { return static_cast<char>(std::tolower(a_c)); });
+			if (lower.find("unlit") != std::string::npos || lower.find("extinguish") != std::string::npos || lower.find("_off") != std::string::npos) {
+				return false;
+			}
+			static constexpr std::array<std::string_view, 9> kFireModels{
+				"campfire", "firepit", "fireplace", "brazier", "forge", "smelter", "hearth", "fxfire", "fire0"
+			};
+			for (const auto part : kFireModels) {
+				if (lower.find(part) != std::string::npos) return true;
+			}
+			return false;
+		}
+
+		// Copies active authored mist OBBs, all mist candidate enable states (including initially disabled refs for dynamic
+		// Enable/Disable detection), and static interior fire/brazier POD snapshots in ONE main-thread ForEachReference pass.
+		std::vector<M::MistObb> ReadMistObbs(RE::TESObjectCELL* a_cell, int a_scope,
+			std::vector<std::pair<std::uint32_t, bool>>& a_outMistStates, std::vector<IndoorFire>& a_outFires)
+		{
+			a_outMistStates.clear();
+			a_outFires.clear();
 			std::vector<RE::NiPointer<RE::TESObjectREFR>> held;
 			held.reserve(2048);
 			a_cell->ForEachReference([&held](RE::TESObjectREFR* a_ref) {
@@ -291,27 +357,148 @@ namespace IndoorField
 			std::vector<M::MistObb> out;
 			for (const auto& ptr : held) {
 				RE::TESObjectREFR* ref = ptr.get();
-				if (!ref || ref->IsDisabled() || ref->IsDeleted()) continue;
+				if (!ref) continue;
 				auto* base = ref->GetBaseObject();
 				if (!base) continue;
 				const auto* model = base->As<RE::TESModel>();
 				if (!model || !model->GetModel() || !*model->GetModel()) continue;
-				if (!IsMistModelName(model->GetModel())) continue;
-				const auto* node = ref->Get3D();
-				if (node && node->GetAppCulled()) continue;
-				M::MistObb o;
-				const auto pos = ref->GetPosition();
-				const auto ang = ref->GetAngle();
-				const auto bmin = ref->GetBoundMin();
-				const auto bmax = ref->GetBoundMax();
-				o.pos[0] = pos.x; o.pos[1] = pos.y; o.pos[2] = pos.z;
-				o.rot[0] = ang.x; o.rot[1] = ang.y; o.rot[2] = ang.z;
-				o.bmin[0] = bmin.x; o.bmin[1] = bmin.y; o.bmin[2] = bmin.z;
-				o.bmax[0] = bmax.x; o.bmax[1] = bmax.y; o.bmax[2] = bmax.z;
-				o.scale = ref->GetScale();
-				out.push_back(o);
+				const std::string_view modelPath = model->GetModel();
+				const bool             active = !ref->IsDisabled() && !ref->IsDeleted();
+				if (IsMistModelName(modelPath, a_scope)) {
+					const std::uint32_t refId = ref->GetFormID();
+					a_outMistStates.emplace_back(refId, active);
+					if (!active) continue;
+					const auto  oursIt = g_culledByUs.find(refId);
+					const auto* node = ref->Get3D();
+					const bool  oursSameNode = oursIt != g_culledByUs.end() && node && oursIt->second == reinterpret_cast<std::uintptr_t>(node);
+					if (node && node->GetAppCulled() && !oursSameNode) {
+						g_foreignCulled.insert(refId);
+						continue;
+					}
+					if (node && !node->GetAppCulled()) {
+						g_foreignCulled.erase(refId);   // external mod unculled it: eligible again (Codex R2 #5)
+					}
+					M::MistObb o;
+					o.refFormId = refId;
+					const auto pos = ref->GetPosition();
+					const auto ang = ref->GetAngle();
+					const auto bmin = ref->GetBoundMin();
+					const auto bmax = ref->GetBoundMax();
+					o.pos[0] = pos.x; o.pos[1] = pos.y; o.pos[2] = pos.z;
+					o.rot[0] = ang.x; o.rot[1] = ang.y; o.rot[2] = ang.z;
+					o.bmin[0] = bmin.x; o.bmin[1] = bmin.y; o.bmin[2] = bmin.z;
+					o.bmax[0] = bmax.x; o.bmax[1] = bmax.y; o.bmax[2] = bmax.z;
+					o.scale = ref->GetScale();
+					out.push_back(o);
+				} else if (active && IsIndoorFireModel(modelPath)) {
+					const auto         size = ref->GetBoundMax() - ref->GetBoundMin();
+					const float        reach = std::clamp(0.5f * std::max(size.x, size.y) * ref->GetScale() + 24.0f, 40.0f, 400.0f);
+					const auto*        node = ref->Get3D();
+					const RE::NiPoint3 c = node ? node->worldBound.center : ref->GetPosition();
+					if (std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(ref->GetPositionZ())) {
+						a_outFires.push_back(IndoorFire{ c.x, c.y, ref->GetPositionZ(), reach });
+					}
+				}
 			}
 			return out;
+		}
+
+		void SyncCulledMistMainThread(const M::BuiltGrid& a_cur, const M::MistConfig& a_cfg, bool a_verifyReload)
+		{
+			if (!OnMainThread()) return;
+			g_main.lastReplaceableIds = a_cur.replaceableMistIds;
+			if (a_cfg.mode != 1) {
+				if (!g_culledByUs.empty()) RestoreCulledMistMainThread(false);
+				return;
+			}
+
+			// Watchdog: if indoor fog stopped rendering while the game is not paused for >1.5s, restore vanilla mist (Claude/Codex R2 #2).
+			auto* ui = RE::UI::GetSingleton();
+			const bool paused = ui && ui->GameIsPaused();
+			if (!g_culledByUs.empty() && !paused) {
+				const std::int64_t lastMs = g_lastDrawnMs.load(std::memory_order_acquire);
+				if (lastMs == 0 || SteadyNowMs() - lastMs > kRenderStaleRestoreMs) {
+					logger::warn("[Indoor] mist replace: indoor fog did not render for >{} ms, restoring vanilla mist", kRenderStaleRestoreMs);
+					RestoreCulledMistMainThread(false);
+					return;
+				}
+			}
+
+			const auto& want = a_cur.replaceableMistIds;
+			int         restored = 0;
+
+			// 1. Immediate restore: any ref we culled that is no longer replaceable on the current grid comes back right away
+			//    (only if its root 3D pointer still matches the node we culled, protecting replaced 3Ds culled externally).
+			for (auto it = g_culledByUs.begin(); it != g_culledByUs.end();) {
+				const std::uint32_t  id = it->first;
+				const std::uintptr_t tok = it->second;
+				if (!std::binary_search(want.begin(), want.end(), id)) {
+					if (auto* form = RE::TESForm::LookupByID(id)) {
+						if (auto* ref = form->As<RE::TESObjectREFR>()) {
+							if (auto* node = ref->Get3D(); node && reinterpret_cast<std::uintptr_t>(node) == tok && node->GetAppCulled()) {
+								node->SetAppCulled(false);
+								++restored;
+							}
+						}
+					}
+					it = g_culledByUs.erase(it);
+				} else {
+					++it;
+				}
+			}
+
+			// 2. Late cull: hide replaceable vanilla floor mist only after this exact floorGen has actually drawn & faded in.
+			const bool canCull = g_drawnReady.load(std::memory_order_acquire) &&
+			                     g_drawnFloorGen.load(std::memory_order_acquire) == a_cur.floorGen;
+			if (canCull) {
+				for (const std::uint32_t id : want) {
+					const auto oursIt = g_culledByUs.find(id);
+					const bool ours = oursIt != g_culledByUs.end();
+					const bool foreign = g_foreignCulled.contains(id);
+					if ((ours || foreign) && !a_verifyReload) continue;
+					auto* form = RE::TESForm::LookupByID(id);
+					auto* ref = form ? form->As<RE::TESObjectREFR>() : nullptr;
+					if (!ref || ref->IsDisabled() || ref->IsDeleted()) continue;
+					auto* node = ref->Get3D();
+					if (!node) continue;
+					const auto nodeTok = reinterpret_cast<std::uintptr_t>(node);
+					if (foreign) {
+						if (node->GetAppCulled()) continue;
+						g_foreignCulled.erase(id);   // external mod unculled it: reclaim so boost does not double-stack (Codex R2 #5)
+					}
+					if (ours) {
+						if (oursIt->second == nodeTok) {
+							if (!node->GetAppCulled()) node->SetAppCulled(true);
+							continue;
+						}
+						// Root 3D was replaced (reload/stream): re-check ownership before touching new node (Codex R2 #1)
+						if (node->GetAppCulled()) {
+							g_culledByUs.erase(oursIt);
+							g_foreignCulled.insert(id);
+							continue;
+						}
+						node->SetAppCulled(true);
+						oursIt->second = nodeTok;
+						continue;
+					}
+					if (node->GetAppCulled()) {
+						g_foreignCulled.insert(id);
+						continue;
+					}
+					node->SetAppCulled(true);
+					g_culledByUs.emplace(id, nodeTok);
+				}
+			}
+			g_hasCulledMist.store(!g_culledByUs.empty(), std::memory_order_release);
+
+			const int culledNow = static_cast<int>(g_culledByUs.size());
+			const int eligibleNow = static_cast<int>(want.size());
+			if (culledNow != g_lastLoggedCulled || eligibleNow != g_lastLoggedEligible || restored > 0) {
+				logger::info("[Indoor] mist replace: culled {} / {} eligible ({} total, restored {})",
+					culledNow, eligibleNow, g_main.mistObbs.size(), restored);
+				g_lastLoggedCulled = culledNow;
+				g_lastLoggedEligible = eligibleNow;
+			}
 		}
 
 		void WorkerLoop(std::shared_ptr<WorkerState> a_state)
@@ -333,10 +520,11 @@ namespace IndoorField
 						built = std::make_shared<M::BuiltGrid>(M::BuildFromSnapshot(job.snap, job.floorGen));
 					} else if (job.kind == JobKind::kReflood && job.base) {
 						built = std::make_shared<M::BuiltGrid>(M::RefloodFromGraph(*job.base, job.newStart, job.hasWater, job.waterHeight,
-							job.mistObbs, job.mistSuppression, job.floorGen));
+							job.mistObbs, job.mistCfg, job.previouslyCulledIds, job.floorGen,
+							job.playerX, job.playerY, job.recenterDistance));
 					} else if (job.kind == JobKind::kRecenter && job.base) {
 						built = std::make_shared<M::BuiltGrid>(M::RecenterGrid(*job.base, job.playerX, job.playerY, job.hasWater, job.waterHeight,
-							job.mistObbs, job.mistSuppression, job.floorGen));
+							job.mistObbs, job.mistCfg, job.previouslyCulledIds, job.floorGen));
 					}
 					if (built && built->entryGen == g_entryGen.load(std::memory_order_acquire)) {
 						const std::scoped_lock rlock(g_resultLock);
@@ -369,6 +557,8 @@ namespace IndoorField
 
 	std::uint64_t Invalidate()
 	{
+		g_drawnReady.store(false, std::memory_order_release);
+		g_drawnFloorGen.store(0, std::memory_order_release);
 		const auto next = g_entryGen.fetch_add(1, std::memory_order_acq_rel) + 1;
 		{
 			const std::scoped_lock lock(g_workerState->lock);
@@ -379,12 +569,64 @@ namespace IndoorField
 			g_completedForGpu.reset();
 			g_latestBuilt.reset();
 		}
+		{
+			const std::scoped_lock flock(g_fireLock);
+			g_indoorFires.clear();
+			g_indoorFiresGen = 0;   // 0 = cleared, never collides with the new cell's published entryGen (Claude R2 #3)
+		}
 		return next;
 	}
 
 	std::uint64_t CurrentGen() { return g_entryGen.load(std::memory_order_acquire); }
 
-	void TickMainThread(RE::TESObjectCELL* a_cell, float a_worldSize, int a_resolution, float a_mistSuppression, float a_recenterDistance)
+	void NotifyRendered(std::uint64_t a_floorGen, float a_fade)
+	{
+		if (a_floorGen != 0) {
+			g_lastDrawnMs.store(SteadyNowMs(), std::memory_order_release);
+		}
+		if (a_floorGen != 0 && a_fade >= 0.85f) {
+			g_drawnFloorGen.store(a_floorGen, std::memory_order_release);
+			g_drawnReady.store(true, std::memory_order_release);
+		} else {
+			g_drawnReady.store(false, std::memory_order_release);
+		}
+	}
+
+	void NotifyNotRendered()
+	{
+		g_drawnReady.store(false, std::memory_order_release);
+	}
+
+	bool HasCulledMist()
+	{
+		return g_hasCulledMist.load(std::memory_order_acquire);
+	}
+
+	void RestoreCulledMistMainThread(bool a_clearForeign)
+	{
+		if (!OnMainThread()) return;
+		int restored = 0;
+		for (const auto& [id, tok] : g_culledByUs) {
+			if (auto* form = RE::TESForm::LookupByID(id)) {
+				if (auto* ref = form->As<RE::TESObjectREFR>()) {
+					if (auto* node = ref->Get3D(); node && reinterpret_cast<std::uintptr_t>(node) == tok && node->GetAppCulled()) {
+						node->SetAppCulled(false);
+						++restored;
+					}
+				}
+			}
+		}
+		g_culledByUs.clear();
+		g_hasCulledMist.store(false, std::memory_order_release);
+		if (a_clearForeign) g_foreignCulled.clear();
+		if (restored > 0) {
+			logger::info("[Indoor] mist replace: restored {} vanilla mist refs", restored);
+		}
+		g_lastLoggedCulled = -1;
+		g_lastLoggedEligible = -1;
+	}
+
+	void TickMainThread(RE::TESObjectCELL* a_cell, float a_worldSize, int a_resolution, const M::MistConfig& a_mistCfg, float a_recenterDistance)
 	{
 		if (!a_cell || !a_cell->IsInteriorCell()) return;
 		auto* player = RE::PlayerCharacter::GetSingleton();
@@ -397,8 +639,9 @@ namespace IndoorField
 		// Cell change invalidates regardless of submitted state (Claude review #6); settings change invalidates when active
 		const bool cellChanged = g_main.entryGen == gen && g_main.cellFormId != 0 && g_main.cellFormId != cid;
 		const bool cfgChanged = g_main.entryGen == gen && g_main.submitted &&
-		                        (g_main.worldSize != a_worldSize || g_main.resolution != a_resolution || g_main.mistSuppression != a_mistSuppression);
+		                        (g_main.worldSize != a_worldSize || g_main.resolution != a_resolution || !(g_main.mistCfg == a_mistCfg));
 		if (cellChanged || cfgChanged) {
+			RestoreCulledMistMainThread(cellChanged);
 			Invalidate();
 			g_main = MainTrack{};
 			return;
@@ -410,7 +653,8 @@ namespace IndoorField
 			snap.cellFormId = cid;
 			snap.worldSize = a_worldSize;
 			snap.resolution = a_resolution;
-			snap.mistSuppression = a_mistSuppression;
+			snap.mistCfg = a_mistCfg;
+			snap.previouslyCulledIds = CopyHysteresisIds();
 			snap.playerPos = { ppos.x, ppos.y, ppos.z };
 			const auto& rt = a_cell->GetRuntimeData();
 			snap.hasWater = a_cell->cellFlags.all(RE::TESObjectCELL::Flag::kHasWater);
@@ -419,7 +663,14 @@ namespace IndoorField
 				return;   // changedDuringRead: retry next tick
 			}
 			ReadRoomData(a_cell, snap.nav, snap);
-			snap.mistObbs = ReadMistObbs(a_cell);
+			std::vector<std::pair<std::uint32_t, bool>> allMistStates;
+			std::vector<IndoorFire>                     fires;
+			snap.mistObbs = ReadMistObbs(a_cell, a_mistCfg.scope, allMistStates, fires);
+			{
+				const std::scoped_lock flock(g_fireLock);
+				g_indoorFires = std::move(fires);
+				g_indoorFiresGen = gen;
+			}
 
 			// Preserve obstacleChecked across the one-time 60-tick obstacle rebuild for the same cell entry (in-game fix 2026-12-01)
 			const bool wasObstacleChecked = (g_main.entryGen == gen && g_main.cellFormId == cid && g_main.obstacleChecked);
@@ -430,10 +681,11 @@ namespace IndoorField
 			g_main.obstacleChecked = wasObstacleChecked;
 			g_main.worldSize = a_worldSize;
 			g_main.resolution = a_resolution;
-			g_main.mistSuppression = a_mistSuppression;
+			g_main.mistCfg = a_mistCfg;
 			g_main.hasWater = snap.hasWater;
 			g_main.waterHeight = snap.waterHeight;
 			g_main.mistObbs = snap.mistObbs;
+			g_main.allMistStates = std::move(allMistStates);
 			g_main.switcher.Reset(ppos.z, true);
 
 			WorkerJob job;
@@ -447,6 +699,7 @@ namespace IndoorField
 
 		++g_main.ticksSinceSubmit;
 		++g_main.ticksSinceFloorCheck;
+		++g_main.ticksSinceCullVerify;
 
 		std::shared_ptr<const M::BuiltGrid> cur;
 		{
@@ -454,6 +707,29 @@ namespace IndoorField
 			if (g_latestBuilt && g_latestBuilt->entryGen == gen) cur = g_latestBuilt;
 		}
 		if (!cur) return;
+
+		const bool verifyReload = g_main.ticksSinceCullVerify >= kFloorCheckEvery;
+		if (verifyReload) {
+			g_main.ticksSinceCullVerify = 0;
+			// Re-check all mist candidates (including initially disabled refs) for dynamic script Enable/Disable (Codex review #9)
+			bool mistStateChanged = false;
+			for (const auto& [id, wasActive] : g_main.allMistStates) {
+				auto*      form = RE::TESForm::LookupByID(id);
+				auto*      ref = form ? form->As<RE::TESObjectREFR>() : nullptr;
+				const bool nowActive = ref && !ref->IsDisabled() && !ref->IsDeleted();
+				if (nowActive != wasActive) {
+					mistStateChanged = true;
+					break;
+				}
+			}
+			if (mistStateChanged) {
+				logger::info("[Indoor] field {:08X}: vanilla mist Enable/Disable state changed, rebuilding floor mist mask", cid);
+				RestoreCulledMistMainThread(false);
+				g_main.submitted = false;
+				return;
+			}
+		}
+		SyncCulledMistMainThread(*cur, a_mistCfg, verifyReload);
 
 		// 60-tick obstacle re-check (once per cell entry, only when obstacles > 0)
 		if (!g_main.obstacleChecked && g_main.ticksSinceSubmit >= kObstacleRecheckTicks) {
@@ -486,10 +762,14 @@ namespace IndoorField
 			job.floorGen = g_nextFloorGen.fetch_add(1, std::memory_order_relaxed);
 			job.base = cur;
 			job.newStart = newStart;
+			job.playerX = ppos.x;
+			job.playerY = ppos.y;
+			job.recenterDistance = a_recenterDistance;
 			job.hasWater = g_main.hasWater;
 			job.waterHeight = g_main.waterHeight;
 			job.mistObbs = g_main.mistObbs;
-			job.mistSuppression = g_main.mistSuppression;
+			job.mistCfg = g_main.mistCfg;
+			job.previouslyCulledIds = CopyHysteresisIds();
 			SubmitJob(std::move(job));
 			return;
 		}
@@ -508,7 +788,8 @@ namespace IndoorField
 			job.hasWater = g_main.hasWater;
 			job.waterHeight = g_main.waterHeight;
 			job.mistObbs = g_main.mistObbs;
-			job.mistSuppression = g_main.mistSuppression;
+			job.mistCfg = g_main.mistCfg;
+			job.previouslyCulledIds = CopyHysteresisIds();
 			SubmitJob(std::move(job));
 		}
 	}
@@ -641,10 +922,58 @@ namespace IndoorField
 	ID3D11ShaderResourceView* SideBitsSrv() { return g_sideBits.srv; }
 	ID3D11ShaderResourceView* LightMaskSrv() { return g_lightMask.srv; }
 
-	bool GroundAtNear(float a_wx, float a_wy, int a_maxRadiusTexels, float& a_outZ, int& a_outAx, int& a_outAy)
+	bool GroundAtNear(float a_wx, float a_wy, int a_maxRadiusTexels, float& a_outZ, int& a_outAx, int& a_outAy, float a_refZ)
 	{
 		if (!g_gpuBuilt || !g_gpuState.ready) return false;
-		return M::FindLightAnchorTexel(*g_gpuBuilt, a_wx, a_wy, a_maxRadiusTexels, a_outZ, a_outAx, a_outAy);
+		if (!std::isfinite(a_refZ)) {
+			return M::FindLightAnchorTexel(*g_gpuBuilt, a_wx, a_wy, a_maxRadiusTexels, a_outZ, a_outAx, a_outAy);
+		}
+		const auto& g = *g_gpuBuilt;
+		const int   n = g.resolution;
+		if (n <= 0 || !(g.texel > 0.0f) || g.floorZ.size() < static_cast<std::size_t>(n) * static_cast<std::size_t>(n)) {
+			return false;
+		}
+		const int cx = static_cast<int>(std::floor((a_wx - g.originX) / g.texel));
+		const int cy = static_cast<int>(std::floor((a_wy - g.originY) / g.texel));
+		auto isValid = [&](int x, int y, float& outZ) {
+			if (x < 0 || y < 0 || x >= n || y >= n) return false;
+			const float z = g.floorZ[static_cast<std::size_t>(y) * static_cast<std::size_t>(n) + static_cast<std::size_t>(x)];
+			if (!(z > -1.0e29f)) return false;
+			outZ = z;
+			return true;
+		};
+		float rawZ = 0.0f;
+		if (isValid(cx, cy, rawZ)) {
+			a_outZ = rawZ;
+			a_outAx = cx;
+			a_outAy = cy;
+			return true;
+		}
+		// Off-navmesh source (e.g. wall brazier/hearth): choose a nearby valid floor texel preferring height match
+		// within 128u so it does not snap across a wall onto another floor height (Claude R2 B1).
+		const int r = std::clamp(a_maxRadiusTexels, 0, 4);
+		float     bestScore = 1.0e30f;
+		bool      found = false;
+		for (int dy = -r; dy <= r; ++dy) {
+			for (int dx = -r; dx <= r; ++dx) {
+				if (dx == 0 && dy == 0) continue;
+				const int tx = cx + dx, ty = cy + dy;
+				float     fz = 0.0f;
+				if (!isValid(tx, ty, fz)) continue;
+				const float dz = std::fabs(fz - a_refZ);
+				if (dz > 128.0f) continue;
+				const float distXY = std::hypot(static_cast<float>(dx), static_cast<float>(dy)) * g.texel;
+				const float score = dz * 1.5f + distXY;
+				if (score < bestScore) {
+					bestScore = score;
+					a_outZ = fz;
+					a_outAx = tx;
+					a_outAy = ty;
+					found = true;
+				}
+			}
+		}
+		return found;
 	}
 
 	int LookupLightRooms(const RE::TESObjectCELL* a_cell, const RE::BSLight* a_bs, std::array<int, 4>& a_outRooms)
@@ -691,6 +1020,13 @@ namespace IndoorField
 	LightMaskStats GetLightMaskStats()
 	{
 		return LightMaskStats{ g_lightCache.cacheHits, g_lightCache.cacheMisses, g_lightCache.repacks, g_lightCache.entries.size() };
+	}
+
+	void CopyIndoorFires(std::vector<IndoorFire>& a_out, std::uint64_t& a_outEntryGen)
+	{
+		const std::scoped_lock flock(g_fireLock);
+		a_out = g_indoorFires;
+		a_outEntryGen = g_indoorFiresGen;
 	}
 
 	void Release()

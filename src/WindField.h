@@ -51,6 +51,8 @@ namespace WindField
 		bool                      rebuilt{ false };      // full reset of wind/fog/streaks
 		bool                      indoor{ false };       // true = indoor 4-bit SideBits + CSIndoorLand + gentle curl drift
 		bool                      indoorUploaded{ false }; // true on the frame new indoor floor textures were uploaded
+		std::uint64_t             indoorEntryGen{ 0 };   // cell entry generation (clears indoor reaction caches on cell-to-cell transition)
+		float                     indoorThickness{ 90.0f }; // current interior layer thickness for reaction height gating
 		std::uint64_t             heightRev{ 0 };
 		ID3D11ShaderResourceView* heights{ nullptr };    // outdoor InHeight or indoor IndoorFloorZ
 		ID3D11ShaderResourceView* floorMeta{ nullptr };  // indoor IndoorFloorMeta (t8)
@@ -85,6 +87,7 @@ namespace WindField
 	ID3D11Texture2D*          ColumnTexture();   // the two maps' textures, for FogSight's CPU copy (nullptr until ready)
 	ID3D11Texture2D*          UpperTexture();
 	ID3D11ShaderResourceView* ReliefSrv();   // the column height factor - 1 (relief shading) next to ColumnSrv
+	ID3D11ShaderResourceView* CarrySrv();   // cumulative origin - position displacement (world units)
 	ID3D11ShaderResourceView* VelSrv();     // simulated air velocity (units/s) for churn lift / flow advection
 	ID3D11ShaderResourceView* FlowGradSrv(); // precomputed 2D FlowGradient scalar (R16_FLOAT) for FlowNoise shear guard
 	void ChurnBase(float& a_x, float& a_y, float& a_allowance);   // base wind and gust allowance (units/s) the churn is measured beyond

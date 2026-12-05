@@ -201,9 +201,25 @@ namespace Settings
 		ReadInt(L"Interior", L"Style", interiorStyle, 1, 3);
 		ReadBool(L"Interior", L"ResidentialFog", interiorResidentialFog);
 		ReadFloat(L"Interior", L"WorldSize", interiorWorldSize, 1024.0f, 16384.0f);
-		ReadFloat(L"Interior", L"DensityScale", interiorDensityScale, 0.0f, 4.0f);
+		ReadFloat(L"Interior", L"DensityScale", interiorDensityScale, 0.0f, 40.0f);
 		ReadFloat(L"Interior", L"HeightScale", interiorHeightScale, 0.2f, 3.0f);
+		ReadFloat(L"Interior", L"Brightness", interiorBrightness, 0.0f, 10.0f);
+		ReadInt(L"Interior", L"VanillaMist", interiorVanillaMist, 0, 2);
+		ReadInt(L"Interior", L"VanillaMistScope", interiorVanillaMistScope, 0, 1);
+		ReadFloat(L"Interior", L"BaseFloorScale", interiorBaseFloorScale, 0.0f, 2.0f);
+		ReadFloat(L"Interior", L"VanillaMistBoost", interiorVanillaMistBoost, 0.5f, 3.0f);
 		ReadFloat(L"Interior", L"VanillaMistSuppression", interiorVanillaMistSuppression, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"WispStrength", interiorWispStrength, 0.0f, 20.0f);
+		ReadFloat(L"Interior", L"RandomVariation", interiorRandomVariation, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"WeatherCoupling", interiorWeatherCoupling, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"BankAmount", interiorBankAmount, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"OpacityCap", interiorOpacityCap, -1.0f, 0.95f);
+		ReadFloat(L"Interior", L"DarkAlphaFloor", interiorDarkAlphaFloor, -1.0f, 0.60f);
+		ReadFloat(L"Interior", L"Steepness", interiorSteepness, 0.2f, 4.0f);
+		ReadFloat(L"Interior", L"SurfaceResponse", interiorSurfaceResponse, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"ParticleScale", interiorParticleScale, 0.2f, 20.0f);
+		ReadFloat(L"Interior", L"FlowSpeed", interiorFlowSpeed, 0.0f, 20.0f);
+		ReadFloat(L"Interior", L"CoarseShare", interiorCoarseShare, 0.0f, 1.0f);
 		ReadInt(L"Gameplay", L"FogSight", fogSight, 0, 1);
 		ReadFloat(L"Gameplay", L"FogSightStrength", fogSightStrength, 0.0f, 1.0f);
 		int stage = static_cast<int>(drawStage);
@@ -256,6 +272,9 @@ namespace Settings
 		ReadFloat(L"Render", L"SkySelfShade", skySelfShade, 0.0f, 4.0f);
 		ReadInt(L"Render", L"FlowNoise", flowNoise, 0, 1);
 		ReadFloat(L"Render", L"FlowNoiseSpeed", flowNoiseSpeed, 0.0f, 8.0f);
+		ReadFloat(L"Render", L"ParticleScale", particleScale, 0.2f, 20.0f);
+		ReadFloat(L"Render", L"CoarseShare", coarseShare, 0.0f, 1.0f);
+		ReadBool(L"Render", L"OutdoorEnable", outdoorEnable);
 		ReadFloat(L"Render", L"BillowShade", billowShade, 0.0f, 1.0f);
 		ReadInt(L"Render", L"TopClumps", topClumps, 0, 2);
 		ReadInt(L"Render", L"BodyProfile", bodyProfile, 0, 2);
@@ -322,6 +341,7 @@ namespace Settings
 		ReadFloat(L"Weather", L"FarReference", weatherFarReference, 1000.0f, 1000000.0f);
 		ReadBool(L"Weather", L"FollowCommunityShaders", weatherFollowCs);
 		ReadFloat(L"Weather", L"CsReferenceDensity", weatherCsReference, 0.0001f, 1.0f);
+		ReadBool(L"Weather", L"CsAutoCompat", weatherCsAutoCompat);
 		ReadBool(L"HeightFog", L"Enable", heightFog);
 		ReadFloat(L"HeightFog", L"Density", heightFogDensity, 0.0f, 0.2f);
 		ReadFloat(L"HeightFog", L"FalloffHeight", heightFogFalloff, 50.0f, 50000.0f);
@@ -350,11 +370,12 @@ namespace Settings
 		ReadInt(L"Wind", L"MaxActors", maxActors, 0, 32);
 		ReadFloat(L"Wind", L"ActorRadius", actorRadius, 10.0f, 1000.0f);
 		ReadFloat(L"Wind", L"ActorFollow", actorFollow, 0.0f, 50.0f);
-		ReadFloat(L"Wind", L"ActorPush", actorPush, 0.0f, 3.0f);
+		ReadFloat(L"Wind", L"ActorPush", actorPush, 0.0f, 30.0f);
 		ReadFloat(L"Wind", L"ActorPushWalk", actorPushWalk, 0.0f, 1.0f);
 		ReadFloat(L"Wind", L"ActorPushMinSpeed", actorPushMinSpeed, 0.0f, 2000.0f);
-		ReadFloat(L"Wind", L"WakeEvaporate", wakeEvaporate, 0.0f, 3.0f);
-		ReadFloat(L"Wind", L"ActorEddies", actorEddies, 0.0f, 2.0f);
+		ReadFloat(L"Wind", L"WakeEvaporate", wakeEvaporate, 0.0f, 30.0f);
+		ReadFloat(L"Wind", L"ActorEddies", actorEddies, 0.0f, 20.0f);
+		ReadFloat(L"Wind", L"EddyRadiusScale", eddyRadiusScale, 0.2f, 10.0f);
 		ReadInt(L"Wind", L"FogSampling", fogSampling, 0, 1);
 		ReadFloat(L"Wind", L"BlastDepth", blastDepth, 0.0f, 20.0f);
 		ReadFloat(L"Wind", L"BlastDuration", blastDuration, 0.1f, 5.0f);
@@ -536,8 +557,8 @@ namespace Settings
 					 "SurfaceResponse={}",
 			enableWind, enableWalls, simResolution, pressureIterations, windScale, vorticity, gustAmount, wallSlope, surfaceResponse);
 		logger::info("settings: Wind WindRelax={} VelocityDissipation={} FogRefill={} MaxActors={} ActorRadius={} ActorFollow={} ActorPush={} ActorPushWalk={} "
-					 "ActorPushMinSpeed={} WakeEvaporate={} ActorEddies={} FogSampling={}",
-			windRelax, velocityDissipation, fogRefill, maxActors, actorRadius, actorFollow, actorPush, actorPushWalk, actorPushMinSpeed, wakeEvaporate, actorEddies, fogSampling);
+					 "ActorPushMinSpeed={} WakeEvaporate={} ActorEddies={} EddyRadiusScale={} FogSampling={}",
+			windRelax, velocityDissipation, fogRefill, maxActors, actorRadius, actorFollow, actorPush, actorPushWalk, actorPushMinSpeed, wakeEvaporate, actorEddies, eddyRadiusScale, fogSampling);
 		logger::info("settings: Wind BlastDepth={} BlastDuration={} BlastRadius={} BlastPush={} ExplosionRadiusScale={} FireEvaporate={} FireClear={} TorchClear={} TorchReach={}", blastDepth,
 			blastDuration, blastRadius, blastPush, explosionRadiusScale, fireEvaporate, fireClear, torchClear, torchReach);
 		logger::info("settings: Wind ProjectileTrails={} ProjectileArrowRadius={} ProjectileSpellRadius={} ProjectileDuration={} ProjectileFireThin={} ProjectileTunnel={} ProjectileTunnelRadius={} ProjectileTunnelNoise={} ProjectilePush={}",
@@ -555,9 +576,12 @@ namespace Settings
 			const std::scoped_lock lock(g_snapshotLock);
 			listed = g_interiorSnapshot.cells.size();
 		}
-		logger::info("settings: Interior Enable={} Style={} ResidentialFog={} WorldSize={:.0f} DensityScale={:.2f} HeightScale={:.2f} VanillaMistSuppression={:.2f}; InteriorCells {} listed",
-			interiorEnable, interiorStyle, interiorResidentialFog, interiorWorldSize, interiorDensityScale, interiorHeightScale, interiorVanillaMistSuppression, listed);
-		logger::info("settings: Render FlowNoise={} FlowNoiseSpeed={} BillowShade={} TopClumps={} NoiseType={} NoiseOneFetch={} BodyProfile={}", flowNoise, flowNoiseSpeed, billowShade, topClumps,
+		logger::info("settings: Interior Enable={} Style={} ResidentialFog={} WorldSize={:.0f} DensityScale={:.2f} HeightScale={:.2f} Brightness={:.2f} VanillaMist={} VanillaMistScope={} BaseFloorScale={:.2f} VanillaMistBoost={:.2f} VanillaMistSuppression={:.2f} WispStrength={:.2f} RandomVariation={:.2f} WeatherCoupling={:.2f} BankAmount={:.2f} OpacityCap={:.2f} DarkAlphaFloor={:.2f} Steepness={:.2f} SurfaceResponse={:.2f} ParticleScale={:.2f} FlowSpeed={:.2f} CoarseShare={:.2f}; InteriorCells {} listed",
+			interiorEnable, interiorStyle, interiorResidentialFog, interiorWorldSize, interiorDensityScale, interiorHeightScale, interiorBrightness, interiorVanillaMist, interiorVanillaMistScope,
+			interiorBaseFloorScale, interiorVanillaMistBoost, interiorVanillaMistSuppression, interiorWispStrength, interiorRandomVariation, interiorWeatherCoupling, interiorBankAmount,
+			interiorOpacityCap, interiorDarkAlphaFloor, interiorSteepness, interiorSurfaceResponse, interiorParticleScale, interiorFlowSpeed, interiorCoarseShare, listed);
+		logger::info("settings: Render OutdoorEnable={} FlowNoise={} FlowNoiseSpeed={} ParticleScale={:.2f} CoarseShare={:.2f} BillowShade={} TopClumps={} NoiseType={} NoiseOneFetch={} BodyProfile={}",
+			outdoorEnable, flowNoise, flowNoiseSpeed, particleScale, coarseShare, billowShade, topClumps,
 			noiseType, noiseOneFetch, bodyProfile);
 		logger::info("settings: HeightResolution={} RecenterDistance={} HeightRetriesPerFrame={}",
 			heightResolution, recenterDistance, heightRetriesPerFrame);
@@ -571,8 +595,8 @@ namespace Settings
 			placeSteamDensity, condEvaporation, placePoolRadius, placePoolMaxDepth, placePoolDensity, placeBankCap);
 		logger::info("settings: CoarsePools={} CoarsePoolRadius={} CoarseTolerance={} WispAmount={} GlowStrength={} GlowAnisotropy={}", coarsePools,
 			coarsePoolRadius, coarseTolerance, wispAmount, glowStrength, glowAnisotropy);
-		logger::info("settings: Weather Enable={} Flags P{} C{} R{} S{} FarReference={} FollowCommunityShaders={} CsReferenceDensity={}",
-			weatherFog, weatherFlagPleasant, weatherFlagCloudy, weatherFlagRainy, weatherFlagSnow, weatherFarReference, weatherFollowCs, weatherCsReference);
+		logger::info("settings: Weather Enable={} Flags P{} C{} R{} S{} FarReference={} FollowCommunityShaders={} CsReferenceDensity={} CsAutoCompat={}",
+			weatherFog, weatherFlagPleasant, weatherFlagCloudy, weatherFlagRainy, weatherFlagSnow, weatherFarReference, weatherFollowCs, weatherCsReference, weatherCsAutoCompat);
 		logger::info("settings: HeightFog Enable={} Density={} FalloffHeight={} BaseOffset={} MaxDistance={} GameFogScale={}",
 			heightFog, heightFogDensity, heightFogFalloff, heightFogBaseOffset, heightFogMaxDistance, gameFogScale);
 	}

@@ -3,9 +3,11 @@
 #include "WindField.h"
 
 #include "GridMath.h"
+#include "IndoorField.h"
 #include "Settings.h"
 #include "StreakTracker.h"
 #include "Terrain.h"
+#include "WindFieldBonesBridge.h"
 #include "WindRules.h"
 #include "WindSim.h"
 
@@ -43,6 +45,7 @@ namespace WindField
 			float             simTime{ 0.0f };  // field time the pulse started (set when moved into the active list)
 			float             lastHit{ 0.0f };  // field time of the latest report merged into this impact
 			float             heldSince{ -1.0f };  // field time a sustained hit reached the pulse's peak (-1 = not held)
+			std::uint32_t     cellId{ 0 };      // parent cell FormID when queued (prevents stale cross-cell replay, Codex R2 #2)
 		};
 
 		struct ActorTrack
@@ -301,11 +304,19 @@ namespace WindField
 			if (!Settings::enableWind || !std::isfinite(a_pos.x) || !std::isfinite(a_pos.y)) {
 				return;
 			}
+			std::uint32_t cellId = 0;
+			if (const auto* player = RE::PlayerCharacter::GetSingleton()) {
+				if (const auto* cell = player->GetParentCell()) {
+					cellId = cell->GetFormID();
+				}
+			}
 			const std::scoped_lock lock(g_lock);
 			if (g_queue.size() >= kMaxQueued) {
 				g_queue.erase(g_queue.begin());
 			}
-			g_queue.push_back({ a_kind, a_pos, a_dir, a_radius, a_fire, Clock::now() });
+			Impact im{ a_kind, a_pos, a_dir, a_radius, a_fire, Clock::now() };
+			im.cellId = cellId;
+			g_queue.push_back(im);
 			++g_stats.impacts;
 		}
 
@@ -498,22 +509,68 @@ namespace WindField
 		// Left out (WindRules::Disturbs): a rider (the mount is in the list too and stirs the fog for both), anything
 		// standing still, and anything with its feet above the layer's reach (flying, on a bridge or a wall).
 		void CollectTorch(RE::Actor* a_actor);
-		std::vector<WindRules::Heat> g_frameTorches;   // torches gathered during FillActors's highActorHandles pass
+		std::vector<WindRules::Heat>           g_frameTorches;   // torches gathered during FillActors's highActorHandles pass
+		std::uint64_t                          g_indoorEntryGen{ 0 };
+		std::vector<IndoorField::IndoorFire>   g_indoorFiresCache;
+		std::uint64_t                          g_indoorFiresCacheGen{ 0 };
+
+		// Outdoor: Terrain::HeightAt. Indoor: IndoorField::GroundAtNear (prefers height match to a_refZ within 2 texels).
+		// When a_snapX/a_snapY are given indoors and the raw texel is off-navmesh (e.g. wall brazier), snaps onto the
+		// valid floor anchor so IndoorSourceVisible starts on the room's own floor texel rather than inside a wall.
+		bool SampleActiveGround(float a_wx, float a_wy, float a_refZ, bool a_indoor, float& a_outZ, float* a_snapX = nullptr, float* a_snapY = nullptr)
+		{
+			if (!a_indoor) {
+				return Terrain::HeightAt(a_wx, a_wy, a_outZ);
+			}
+			int ax = -1, ay = -1;
+			if (!IndoorField::GroundAtNear(a_wx, a_wy, 2, a_outZ, ax, ay, a_refZ)) {
+				return false;
+			}
+			if (a_snapX && a_snapY && ax >= 0 && ay >= 0 && g_extent > 0.0f && Settings::simResolution > 0) {
+				const float texel = g_extent / static_cast<float>(Settings::simResolution);
+				const int   rx = static_cast<int>(std::floor((a_wx - g_originX) / texel));
+				const int   ry = static_cast<int>(std::floor((a_wy - g_originY) / texel));
+				if (rx != ax || ry != ay) {
+					*a_snapX = g_originX + (static_cast<float>(ax) + 0.5f) * texel;
+					*a_snapY = g_originY + (static_cast<float>(ay) + 0.5f) * texel;
+				}
+			}
+			return true;
+		}
+
+		// Indoors requires BOTH a known active-storey floor AND lower/upper Z bounds so lower-storey actors/fires/spells
+		// never disturb an upper-storey fog layer (Codex pre-design review #3).
+		bool WithinActiveLayer(float a_z, bool a_known, float a_ground, bool a_indoor, float a_thickness)
+		{
+			if (!a_indoor) {
+				return WindRules::WithinLayer(a_z, a_known, a_ground, Settings::thickness);
+			}
+			return a_known && a_z >= a_ground - 32.0f && a_z <= a_ground + std::max(a_thickness, 32.0f) + 128.0f;
+		}
 
 		void FillActors(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre, Clock::time_point a_now, float a_dt, float a_simCell,
-			float a_windX, float a_windY)
+			float a_windX, float a_windY, bool a_indoor, float a_layerThickness)
 		{
 			static std::vector<WindRules::Body> moving;   // render thread only; kept to save the allocations
 			static std::vector<float>           dist2;    // squared horizontal distance to the player
 			static std::vector<std::pair<float, float>> wake;   // per row: distance moved this frame, straight run so far (WakeDose)
 			static std::vector<RE::FormID>      actorIds;
+			static std::vector<RE::ActorPtr>    nearbyRefs;   // keeps NiPointers alive until ActorBones::Collect finishes, cleared before return
+			static std::vector<RE::Actor*>      nearbyActors;
+			static std::vector<ActorBones::BoneMover> boneMovers;
+			static Clock::time_point            boneClockOrigin{};
+			if (boneClockOrigin.time_since_epoch().count() == 0) {
+				boneClockOrigin = a_now;
+			}
 			moving.clear();
 			dist2.clear();
 			wake.clear();
 			actorIds.clear();
+			nearbyRefs.clear();
+			nearbyActors.clear();
 			g_frameTorches.clear();
 			auto* const        tes = RE::TES::GetSingleton();
-			const bool         collectTorches = Settings::torchClear > 0.0f && tes && !tes->interiorCell;
+			const bool         collectTorches = Settings::torchClear > 0.0f && (a_indoor || (tes && !tes->interiorCell));
 			auto*              player = RE::PlayerCharacter::GetSingleton();
 			const RE::NiPoint3 playerPos = player ? player->GetPosition() : a_centre;
 			g_player.seen = false;
@@ -558,16 +615,17 @@ namespace WindField
 					track.headY = speedNow > 0.0f ? vy / speedNow : 0.0f;
 				}
 				WindRules::Body body{ pos.x, pos.y, pos.z, vx, vy, 0.0f, a_actor->IsOnMount(), false, 0.0f };
-				body.groundKnown = Terrain::HeightAt(pos.x, pos.y, body.ground);
+				body.groundKnown = SampleActiveGround(pos.x, pos.y, pos.z, a_indoor, body.ground, &body.x, &body.y);
+				const bool inLayer = WithinActiveLayer(pos.z, body.groundKnown, body.ground, a_indoor, a_layerThickness);
 				const bool isPlayer = !playerSeen && a_actor == player;
 				if (isPlayer) {
 					playerSeen = true;
 					playerSpeed = std::hypot(vx, vy);
-					playerReach = WindRules::WithinLayer(pos.z, body.groundKnown, body.ground, Settings::thickness);
+					playerReach = inLayer;
 					playerRider = body.rider;
-					g_player = { true, pos.x, pos.y, vx, vy, Settings::actorRadius };
+					g_player = { true, body.x, body.y, vx, vy, Settings::actorRadius };
 				}
-				if (!WindRules::Disturbs(body, Settings::thickness)) {
+				if (!inLayer || !WindRules::Disturbs(body, a_indoor ? a_layerThickness : Settings::thickness)) {
 					return;
 				}
 				const auto boundMin = a_actor->GetBoundMin();
@@ -587,18 +645,23 @@ namespace WindField
 			add(player);   // first, at distance 0: keeps the first slot
 			if (auto* lists = RE::ProcessLists::GetSingleton()) {
 				for (auto& handle : lists->highActorHandles) {
-					const auto       actorPtr = handle.get();   // keep NiPointer alive through both calls (Codex review 2026-11-30)
+					const auto       actorPtr = handle.get();   // keep NiPointer alive through both calls and ActorBones::Collect
 					RE::Actor* const actor = actorPtr.get();
 					if (collectTorches && actor && actor != player) CollectTorch(actor);
 					add(actor);
+					if (actor && actor != player) {
+						nearbyRefs.push_back(actorPtr);
+						nearbyActors.push_back(actor);
+					}
 				}
 			}
 			const auto slots = static_cast<std::size_t>(std::clamp(Settings::maxActors, 0, WindShaders::kMaxDrags));
 			int        count = 0;
 			int        playerSlot = -1;
-			constexpr float kEddyStrideUnits = 110.0f;
-			constexpr float kEddyMinSpeed = 70.0f;
-			constexpr float kEddyLifetime = 2.4f;
+			const float eddyStride = a_indoor ? 76.0f : 110.0f;
+			const float eddyMinSpeed = a_indoor ? 45.0f : 70.0f;
+			const float eddyLifetime = a_indoor ? 2.8f : 2.4f;
+			const float eddyBoost = a_indoor ? 2.0f : 1.0f;
 			constexpr float kEddyGrowthRate = 16.0f;
 			for (const std::size_t i : GridMath::NearestFirst(dist2, slots)) {
 				const bool isPlr = static_cast<std::ptrdiff_t>(i) == playerRow;
@@ -610,28 +673,28 @@ namespace WindField
 				// Shed alternating von Karman walk eddies AFTER nearest-first selection (Codex #12), with player owning [0..7]
 				if (Settings::actorEddies > 0.0f && wake[i].first > 0.0f) {
 					const float spd = std::hypot(moving[i].vx, moving[i].vy);
-					if (spd >= kEddyMinSpeed) {
+					if (spd >= eddyMinSpeed) {
 						auto& tr = g_tracks[actorIds[i]];
 						tr.eddyStride += wake[i].first;
-						if (tr.eddyStride >= kEddyStrideUnits) {
-							tr.eddyStride = std::fmod(tr.eddyStride, kEddyStrideUnits);
+						if (tr.eddyStride >= eddyStride) {
+							tr.eddyStride = std::fmod(tr.eddyStride, eddyStride);
 							const float hx = moving[i].vx / spd;
 							const float hy = moving[i].vy / spd;
 							const int   side = tr.eddySide >= 0 ? 1 : -1;
 							tr.eddySide = -side;
 							const float bodyR = WindRules::DragRadius(Settings::actorRadius, moving[i].width);
-							// At least 2.5 sim texels so eddies resolve cleanly without grid noise (Claude #5)
-							const float r0 = std::max(bodyR * 1.4f, 2.5f * a_simCell);
+							// At least 2.5 sim texels so eddies resolve cleanly without grid noise (Claude #5); tighter indoors near boots
+							const float r0 = std::max(bodyR * (a_indoor ? 1.15f : 1.4f) * Settings::eddyRadiusScale, 2.5f * a_simCell);
 							Eddy        e{};
 							e.x = moving[i].x - hx * (0.45f * r0) - static_cast<float>(side) * hy * (0.65f * r0);
 							e.y = moving[i].y - hy * (0.45f * r0) + static_cast<float>(side) * hx * (0.65f * r0);
 							e.vx = hx * (0.20f * spd) - static_cast<float>(side) * hy * 18.0f;
 							e.vy = hy * (0.20f * spd) + static_cast<float>(side) * hx * 18.0f;
 							e.radius = r0;
-							const float mag = std::clamp(130.0f + 0.35f * spd, 130.0f, 300.0f) * Settings::actorEddies;
+							const float mag = std::clamp(130.0f + 0.35f * spd, 130.0f, 300.0f) * Settings::actorEddies * eddyBoost;
 							e.spin = static_cast<float>(side) * mag;
 							e.bornTime = g_simTime;
-							e.lifetime = kEddyLifetime;
+							e.lifetime = eddyLifetime;
 							constexpr int kHalf = WindShaders::kMaxEddies / 2;
 							int           slotIdx = 0;
 							if (isPlr) {
@@ -646,6 +709,40 @@ namespace WindField
 					}
 				}
 			}
+			if (player) {
+				const float boneClockSec = std::chrono::duration<float>(a_now - boneClockOrigin).count();
+				ActorBones::Collect(player, nearbyActors, boneClockSec, boneMovers);
+				WindFieldBones::ApplyBoneMoversToSim(a_cb, count, WindShaders::kMaxDrags, boneMovers, Settings::actorPush, a_simCell, a_indoor,
+					[&](float& a_bx, float& a_by, float a_bz) {
+						float      g = 0.0f;
+						const bool k = SampleActiveGround(a_bx, a_by, a_bz, a_indoor, g, &a_bx, &a_by);
+						return WithinActiveLayer(a_bz, k, g, a_indoor, a_layerThickness);
+					},
+					[&](float a_ex, float a_ey, float a_evx, float a_evy, float a_er, float a_espin, float a_elife, bool a_eplr) {
+						if (!(Settings::actorEddies > 0.0f)) return;
+						Eddy e{};
+						e.x = a_ex;
+						e.y = a_ey;
+						e.vx = a_evx;
+						e.vy = a_evy;
+						e.radius = std::max(a_er * Settings::eddyRadiusScale, 2.5f * a_simCell);
+						e.spin = a_espin * Settings::actorEddies * eddyBoost;
+						e.bornTime = g_simTime;
+						e.lifetime = a_elife;
+						constexpr int kHalf = WindShaders::kMaxEddies / 2;
+						int           slotIdx = 0;
+						if (a_eplr) {
+							slotIdx = g_nextPlayerEddy;
+							g_nextPlayerEddy = (g_nextPlayerEddy + 1) % kHalf;
+						} else {
+							slotIdx = g_nextNpcEddy;
+							g_nextNpcEddy = kHalf + ((g_nextNpcEddy - kHalf + 1) % (WindShaders::kMaxEddies - kHalf));
+						}
+						g_eddies[static_cast<std::size_t>(slotIdx)] = e;
+					});
+			}
+			nearbyActors.clear();
+			nearbyRefs.clear();
 			a_cb.counts[0] = static_cast<float>(count);
 			// Advance active eddies in simulation time (freezes on pause) and pack into SimCB
 			int eddyCount = 0;
@@ -666,7 +763,7 @@ namespace WindField
 						e.lifetime = 0.0f;
 						continue;
 					}
-					const float r = e.radius + age * kEddyGrowthRate;
+					const float r = e.radius + age * kEddyGrowthRate * Settings::eddyRadiusScale;
 					const float fade = 1.0f - age / e.lifetime;
 					if (eddyCount < WindShaders::kMaxEddies) {
 						a_cb.eddies[eddyCount][0] = e.x;
@@ -831,24 +928,37 @@ namespace WindField
 			g_frameTorches.push_back(Fire{ p.x, p.y, p.z, Settings::torchReach, Settings::torchClear });
 		}
 
-		void FillBlasts(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre)
+		void FillBlasts(WindShaders::SimCB& a_cb, const RE::NiPoint3& a_centre, bool a_indoor, float a_layerThickness)
 		{
 			std::vector<Impact> incoming;
 			{
 				const std::scoped_lock lock(g_lock);  // only the queue is shared with other threads
 				incoming.swap(g_queue);
 			}
+			const auto now = Clock::now();
+			std::uint32_t curCellId = 0;
+			if (const auto* player = RE::PlayerCharacter::GetSingleton()) {
+				if (const auto* cell = player->GetParentCell()) {
+					curCellId = cell->GetFormID();
+				}
+			}
 			const float half = g_extent * 0.5f;
 			const float duration = Settings::blastDuration;
 			for (auto& impact : incoming) {
+				if (std::chrono::duration<float>(now - impact.when).count() > 2.0f) {
+					continue;  // stale queued impact from paused/inactive period (Codex R2 #2)
+				}
+				if (curCellId != 0 && impact.cellId != 0 && impact.cellId != curCellId) {
+					continue;  // queued in a different cell before transition (Codex R2 #2)
+				}
 				if (std::fabs(impact.position.x - a_centre.x) > half || std::fabs(impact.position.y - a_centre.y) > half) {
 					continue;  // outside the grid: would only take a slot from a nearby impact
 				}
 				// Above the layer's reach (a spell hitting high on a cliff or a wall, a dragon shouting in the air):
 				// nothing for the fog below. Here and not in Queue: the height grid belongs to this thread.
 				float      ground = 0.0f;
-				const bool groundKnown = Terrain::HeightAt(impact.position.x, impact.position.y, ground);
-				if (!WindRules::WithinLayer(impact.position.z, groundKnown, ground, Settings::thickness)) {
+				const bool groundKnown = SampleActiveGround(impact.position.x, impact.position.y, impact.position.z, a_indoor, ground, &impact.position.x, &impact.position.y);
+				if (!WithinActiveLayer(impact.position.z, groundKnown, ground, a_indoor, a_layerThickness)) {
 					continue;
 				}
 				impact.simTime = g_simTime;
@@ -910,23 +1020,34 @@ namespace WindField
 				auto consider = [&](const Fire& a_f) {
 					if (std::fabs(a_f.x - a_centre.x) > half || std::fabs(a_f.y - a_centre.y) > half) return;
 					// a brazier on a wall or a bridge high over the ground leaves the fog below alone (as the impacts above)
+					Fire       f = a_f;
 					float      ground = 0.0f;
-					const bool known = Terrain::HeightAt(a_f.x, a_f.y, ground);
-					if (!WindRules::WithinLayer(a_f.z, known, ground, Settings::thickness)) return;
-					near.push_back(a_f);
+					const bool known = SampleActiveGround(f.x, f.y, f.z, a_indoor, ground, &f.x, &f.y);
+					if (!WithinActiveLayer(f.z, known, ground, a_indoor, a_layerThickness)) return;
+					near.push_back(f);
 				};
 				if (Settings::fireClear > 0.0f) {
-					if (!ScanFires()) ScanHazards();   // never both scans in one frame (Carbon review 2026-11-17)
-					for (const auto& f : g_fires) {
-						consider({ f.x, f.y, f.z, f.radius, Settings::fireClear });
-					}
-					for (const auto& h : g_hazards) {
-						const auto ref = h.get();   // gone when the hazard burnt out
-						if (!ref || ref->IsDisabled() || ref->IsMarkedForDeletion()) continue;
-						// round its 3D's bounding sphere, as DTD's ReachFor; read each frame, as the 3D may load after the scan
-						const auto* node = ref->Get3D();
-						const auto  p = ref->GetPosition();
-						consider({ p.x, p.y, p.z, std::clamp(node ? node->worldBound.radius : 0.0f, kFireLeast, kFireMost), Settings::fireClear });
+					if (a_indoor) {
+						// Main-thread POD fire snapshot from IndoorField (zero render-thread ForEachReference; Claude #4 + Codex #12).
+						if (g_indoorFiresCacheGen != g_indoorEntryGen) {
+							IndoorField::CopyIndoorFires(g_indoorFiresCache, g_indoorFiresCacheGen);
+						}
+						for (const auto& f : g_indoorFiresCache) {
+							consider({ f.x, f.y, f.z, f.radius, Settings::fireClear });
+						}
+					} else {
+						if (!ScanFires()) ScanHazards();   // never both scans in one frame (Carbon review 2026-11-17)
+						for (const auto& f : g_fires) {
+							consider({ f.x, f.y, f.z, f.radius, Settings::fireClear });
+						}
+						for (const auto& h : g_hazards) {
+							const auto ref = h.get();   // gone when the hazard burnt out
+							if (!ref || ref->IsDisabled() || ref->IsMarkedForDeletion()) continue;
+							// round its 3D's bounding sphere, as DTD's ReachFor; read each frame, as the 3D may load after the scan
+							const auto* node = ref->Get3D();
+							const auto  p = ref->GetPosition();
+							consider({ p.x, p.y, p.z, std::clamp(node ? node->worldBound.radius : 0.0f, kFireLeast, kFireMost), Settings::fireClear });
+						}
 					}
 				}
 				if (Settings::torchClear > 0.0f) {
@@ -1047,7 +1168,7 @@ namespace WindField
 			g_stats.pushers = static_cast<std::uint32_t>(n);
 		}
 
-		void FillStreaks(const RE::NiPoint3& a_centre, WindShaders::SimCB& a_cb)
+		void FillStreaks(const RE::NiPoint3& a_centre, WindShaders::SimCB& a_cb, bool a_indoor, float a_layerThickness)
 		{
 			static std::vector<Streaks::Observation>  obs;       // render thread only; kept to save the allocations
 			static std::vector<RE::ProjectileHandle> handles;
@@ -1102,12 +1223,12 @@ namespace WindField
 						continue;
 					}
 					float       ground = 0.0f;
-					const bool  groundKnown = Terrain::HeightAt(pos.x, pos.y, ground);
+					const bool  groundKnown = SampleActiveGround(pos.x, pos.y, pos.z, a_indoor, ground);
 					const auto& v = data.linearVelocity;
 					const auto& v2 = data.velocity;
 					const float speed = std::max(std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z), std::sqrt(v2.x * v2.x + v2.y * v2.y + v2.z * v2.z));
 					Streaks::Observation o{ static_cast<std::uint64_t>(handle.native_handle()), pos.x, pos.y, pos.z, speed,
-						WindRules::WithinLayer(pos.z, groundKnown, ground, Settings::thickness), kind };
+						WithinActiveLayer(pos.z, groundKnown, ground, a_indoor, a_layerThickness), kind };
 					if (held) {
 						// It stands at the caster while its 3D reaches out: the far end mirrors the point through the 3D's
 						// bounding centre (roxorvic's fog-v3, AirSources.cpp; GPL-3.0, used with permission). No 3D yet: skipped.
@@ -1122,14 +1243,14 @@ namespace WindField
 							continue;
 						}
 						float      reachGround = 0.0f;
-						const bool reachKnown = Terrain::HeightAt(o.rx, o.ry, reachGround);
-						o.nearLayer = o.nearLayer || WindRules::WithinLayer(o.rz, reachKnown, reachGround, Settings::thickness);
+						const bool reachKnown = SampleActiveGround(o.rx, o.ry, o.rz, a_indoor, reachGround);
+						o.nearLayer = o.nearLayer || WithinActiveLayer(o.rz, reachKnown, reachGround, a_indoor, a_layerThickness);
 					}
 					obs.push_back(o);
 				}
 			}
 			static const std::vector<Streaks::Observation> none;
-			g_streaks.Update(Settings::projectileTrails > 0.0f ? obs : none, g_simTime);
+			g_streaks.Update((!a_indoor && Settings::projectileTrails > 0.0f) ? obs : none, g_simTime);
 			FillPushers(a_cb, obs);
 			g_stats.projectilesSeen += obs.size();
 			g_stats.streakRows = static_cast<std::uint32_t>(g_streaks.Rows().size());
@@ -1255,18 +1376,26 @@ namespace WindField
 		const int   dx = a_grid.shiftDx;
 		const int   dy = a_grid.shiftDy;
 		const bool  modeChanged = g_haveGrid && (g_indoorMode != indoor);
-		const bool  rebuilt = a_grid.rebuilt || modeChanged;
+		const bool  indoorCellChanged = indoor && a_grid.indoorEntryGen != 0 && a_grid.indoorEntryGen != g_indoorEntryGen;
+		const bool  rebuilt = a_grid.rebuilt || modeChanged || indoorCellChanged;
 		const float ratio = indoor ? 1.0f : (a_grid.cell / simCell);
 		const int   k = static_cast<int>(std::lround(ratio));
 		const bool  wholeTexels = indoor || std::fabs(ratio - k) < 1e-3f;  // Settings::Load keeps this true
-		if (g_resetRequested.exchange(false) || modeChanged) {
+		if (g_resetRequested.exchange(false) || modeChanged || indoorCellChanged) {
+			{
+				const std::scoped_lock lock(g_lock);
+				g_queue.clear();   // discard stale queued impacts on mode/cell/save switch (Codex R2 #2)
+			}
 			g_tracks.clear();
+			ActorBones::Clear();
 			ClearEddies();
 			g_active.clear();
 			g_fires.clear();     // a loaded game's refs: scan again at once (hazard handles from the old game; Carbon review 2026-11-17)
 			g_fireScanIn = 0;
 			g_hazards.clear();
 			g_hazardScanIn = 0;
+			g_indoorFiresCache.clear();
+			g_indoorFiresCacheGen = 0;
 			g_streaks.Clear();
 			g_pushPrev.clear();   // its times are field times, which restart here
 			g_simTime = 0.0f;
@@ -1294,6 +1423,7 @@ namespace WindField
 		g_originY = a_grid.originY;
 		g_extent = extent;
 		g_indoorMode = indoor;
+		g_indoorEntryGen = indoor ? a_grid.indoorEntryGen : 0u;
 		g_haveGrid = true;
 
 		// [Wind] StepEvery 2: every other frame nothing moves (g_last kept, so the next frame's dt spans both frames).
@@ -1404,7 +1534,7 @@ namespace WindField
 		cb.wind[0] = windX;
 		cb.wind[1] = windY;
 		cb.wind[2] = Settings::windRelax;
-		cb.wind[3] = indoor ? 0.5f : Settings::vorticity;
+		cb.wind[3] = indoor ? std::max(Settings::vorticity, 3.0f) : Settings::vorticity;
 		cb.gust[0] = indoor ? 1.5f : (Settings::gustAmount * baseSpeed + Settings::gustMinimum);
 		g_churnBase[0] = windX;   // the fluff's churn is the air stirred beyond these (RaymarchShaders FluffChurn)
 		g_churnBase[1] = windY;
@@ -1420,25 +1550,22 @@ namespace WindField
 		cb.heightGrid[2] = a_grid.cell;
 		cb.heightGrid[3] = (!indoor && Settings::enableWalls) ? 1.0f : 0.0f;
 		cb.pushHead[2] = indoor ? 1.0f : 0.0f;
-		// Each body's radius and push are its own row (WindRules::SetDrag).
-		cb.dragParams[0] = Settings::actorPushWalk;
-		cb.dragParams[1] = Settings::actorFollow;
+		// Each body's radius and push are its own row (WindRules::SetDrag). Indoors, walkers stir dense floor mist/dust noticeably.
+		cb.dragParams[0] = indoor ? std::max(Settings::actorPushWalk, 0.75f) : Settings::actorPushWalk;
+		cb.dragParams[1] = indoor ? std::max(Settings::actorFollow, 8.5f) : Settings::actorFollow;
 		cb.dragParams[3] = Settings::actorPushMinSpeed;
 		// The wake's dose is the frame's, spread over its steps (WindShaders.h WakeDose); 0 = off.
-		cb.dragParams[2] = indoor ? 0.0f : (Settings::wakeEvaporate / static_cast<float>(steps));
+		cb.dragParams[2] = Settings::wakeEvaporate / static_cast<float>(steps);
 		cb.shift[2] = dt;   // the frame's field time: the air's own travel, which the wake's path leaves out (WakeDose)
 
-		if (indoor) {
-			cb.pushHead[3] = 0.0f;
-			if (needIndoorLand) {
-				g_sim.UpdateIndoorLand(a_ctx, cb, a_grid.heights, a_grid.floorMeta);
-			}
-		} else {
-			RE::NiPoint3 centre{ a_grid.originX + extent * 0.5f, a_grid.originY + extent * 0.5f, 0.0f };
-			FillActors(cb, centre, now, dt, simCell, windX, windY);
-			FillBlasts(cb, centre);
-			FillStreaks(centre, cb);   // after the clock moved on: the rows' ends carry this frame's field time; also the air push
+		if (indoor && needIndoorLand) {
+			g_sim.UpdateIndoorLand(a_ctx, cb, a_grid.heights, a_grid.floorMeta);
 		}
+		const float  layerThickness = indoor && a_grid.indoorThickness > 0.0f ? a_grid.indoorThickness : Settings::thickness;
+		RE::NiPoint3 centre{ a_grid.originX + extent * 0.5f, a_grid.originY + extent * 0.5f, 0.0f };
+		FillActors(cb, centre, now, dt, simCell, windX, windY, indoor, layerThickness);
+		FillBlasts(cb, centre, indoor, layerThickness);
+		FillStreaks(centre, cb, indoor, layerThickness);   // after the clock moved on: the rows' ends carry this frame's field time; also the air push
 
 		// The actors and impacts are the frame's (held over its steps); the clock and the wind travel advance with
 		// each step and end at the values BuildColumns passes (the equilibrium pattern must be the same in both).
@@ -1453,9 +1580,12 @@ namespace WindField
 			scb.time[2] = s == stepCount ? g_gustX : gustBeforeX + windX * dt * part;
 			scb.time[3] = s == stepCount ? g_gustY : gustBeforeY + windY * dt * part;
 		}
-		const int pressureIters = indoor ? std::min(Settings::pressureIterations, 6) : Settings::pressureIterations;
+		const int  lowSpecIndoorPressureCap = Settings::lowSpec >= 2 ? 2 : (Settings::lowSpec == 1 ? 4 : 6);
+		const int  pressureIters = indoor ? std::min(Settings::pressureIterations, lowSpecIndoorPressureCap) : Settings::pressureIterations;
+		const bool wantCarry = Settings::flowNoise > 0;
+		const bool wantFlowGrad = false;   // Carry handles both indoor and outdoor FlowNoise > 0 (no shader reads FlowGrad)
 		g_sim.StepMulti(a_ctx, stepCbs.data(), stepCount, (!indoor && Settings::enableWalls) ? a_grid.heights : nullptr,
-			pressureIters, indoor ? a_grid.sideBits : nullptr, a_grid.heightRev);
+			pressureIters, indoor ? a_grid.sideBits : nullptr, a_grid.heightRev, wantCarry, wantFlowGrad);
 		++g_stats.steps;
 		g_stats.substeps += static_cast<std::uint64_t>(stepCount);
 		if (stepCount > 1) {
@@ -1467,6 +1597,7 @@ namespace WindField
 	void Reset()
 	{
 		g_resetRequested = true;  // Update clears tracks and impacts on its own thread
+		ActorBones::Clear();
 		const std::scoped_lock lock(g_lock);
 		g_queue.clear();
 	}
@@ -1510,6 +1641,7 @@ namespace WindField
 		a_y = g_churnBase[1];
 		a_allowance = g_churnBase[2];
 	}
+	ID3D11ShaderResourceView* CarrySrv() { return g_sim.Ready() ? g_sim.CarrySrv() : nullptr; }
 	ID3D11ShaderResourceView* VelSrv() { return g_sim.Ready() ? g_sim.VelSrv() : nullptr; }
 	ID3D11ShaderResourceView* FlowGradSrv() { return g_sim.Ready() ? g_sim.FlowGradSrv() : nullptr; }
 	ID3D11ShaderResourceView* FogSrv() { return g_sim.Ready() ? g_sim.FogSrv() : nullptr; }

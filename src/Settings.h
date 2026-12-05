@@ -42,13 +42,44 @@ namespace Settings
 	// [Interior] (indoor fog, DESIGN-indoor-1a-draw.md). Enable: latched at game start (InteriorGate::Latch); 0 = nothing runs.
 	// Style: 1 realistic cave, 2 atmospheric (optional upper haze), 3 hybrid default. ResidentialFog: rule-allowed residential/civic
 	// cells get fog; 0 = off. [InteriorCells]: Interior().cells.
-	inline bool      interiorEnable{ false };
+	inline bool      interiorEnable{ true };
 	inline int       interiorStyle{ 3 };
 	inline bool      interiorResidentialFog{ GateRule::kResidentialFogDefault };
 	inline float     interiorWorldSize{ 6144.0f };
 	inline float     interiorDensityScale{ 1.0f };
 	inline float     interiorHeightScale{ 1.0f };
+	// [Interior] Brightness: independent indoor fog brightness multiplier (0..10, default 1.0; live-tunable).
+	inline float     interiorBrightness{ 1.0f };
+	// [Interior] VanillaMist: 0 = Way A (keep vanilla mist, suppress ground fog inside it), 1 = Way B hybrid replacement
+	// (default: hide replaceable vanilla floor mist with SetAppCulled(true) once indoor fog renders and boost ground fog
+	// there; set BaseFloorScale = 0.0 for mist-spot-only replacement), 2 = keep both with no suppression or culling.
+	inline int       interiorVanillaMist{ 1 };
+	// [Interior] VanillaMistScope: 0 = safe floor mist only (fxmistlow*, default), 1 = extended floor mist prefixes.
+	inline int       interiorVanillaMistScope{ 0 };
+	inline float     interiorBaseFloorScale{ 0.75f };
+	inline float     interiorVanillaMistBoost{ 1.5f };
 	inline float     interiorVanillaMistSuppression{ 0.6f };
+	// [Interior] WispStrength: 3D indoor wispy strand / tendril detail using NoiseVol (0 = legacy smooth layer, 1 = default, up to 2).
+	inline float     interiorWispStrength{ 1.8f };
+	// [Interior] RandomVariation: deterministic cell+calendar-day density/height spread and slow game-hour breathing (0 = static, 0.35 = default, up to 1).
+	inline float     interiorRandomVariation{ 0.35f };
+	// [Interior] WeatherCoupling: how strongly exterior weather/cold shifts indoor fog density/height weighted by kind exposure (0 = off, 0.30 = default, up to 1).
+	inline float     interiorWeatherCoupling{ 0.30f };
+	// [Interior] BankAmount: large-scale indoor spatial fog banks (denser and clearer pockets across rooms/halls; 0 = uniform, 0.50 = default, up to 1).
+	inline float     interiorBankAmount{ 0.50f };
+	// [Interior] OpacityCap / DarkAlphaFloor: override Style opacity ceiling and dark-room floor (-1 = use Style preset; e.g. 0.85 / 0.30 for dense OoT-style floor mist).
+	inline float     interiorOpacityCap{ -1.0f };
+	inline float     interiorDarkAlphaFloor{ -1.0f };
+	// [Interior] Steepness: indoor vertical density falloff (lower = denser, flatter-topped floor blanket like OoT; 0.2..4.0, default 0.85).
+	inline float     interiorSteepness{ 0.85f };
+	// [Interior] SurfaceResponse: how strongly indoor fog top height H dips/lifts with local fluid density q = rho/rho_eq (0 = flat top, 0.65 = default, up to 1).
+	inline float     interiorSurfaceResponse{ 0.65f };
+	// [Interior] ParticleScale: scales indoor 3D dust/mist clump size (1.0 = 110x52u, 1.8 = chunky 198x94u, up to 6.0; live-tunable).
+	inline float     interiorParticleScale{ 1.8f };
+	// [Interior] FlowSpeed: multiplies indoor 3D particle velocity advection & churn lift speed (0 = static, 2.0 = vivid swirls, up to 6.0).
+	inline float     interiorFlowSpeed{ 2.0f };
+	// [Interior] CoarseShare: blend weight of coarse clump octave vs fine detail octave indoors (0 = fine dust, 0.62 = chunky puffs, 1 = pure clumps).
+	inline float     interiorCoarseShare{ 0.62f };
 	// Fog sight ([Gameplay] FogSight, off by default; the hook is installed at game start when this or the probe is 1, and
 	// from then on both this and the strength follow the ini in play): an actor
 	// seen through the fog is seen in less light, by the fog on the line between the two, so sneaking through fog works as
@@ -133,9 +164,15 @@ namespace Settings
 	// roxorvic fog-v3 port (2026-11-27, PLAN-roxorvic.md; every default keeps the old picture):
 	// [Render] FlowNoise: 0 = the 3D clumps slide with the base wind (as before); 1 = they move with the local air (velocity x
 	// shear x FlowNoiseSpeed), two phases half a period apart, faster at the layer's top than at its bottom (his FlowNoise, SHEAR).
-	inline int       flowNoise{ 0 };
+	inline int       flowNoise{ 1 };
 	// [Render] FlowNoiseSpeed: how fast the local air carries the clumps with FlowNoise 1 (his NoiseFlow slider, 1).
 	inline float     flowNoiseSpeed{ 1.0f };
+	// [Render] ParticleScale: scales outdoor 3D clump/wisp size (1.0 = default 320x160u; 0.2..20.0; live-tunable).
+	inline float     particleScale{ 1.0f };
+	// [Render] CoarseShare: blend weight of coarse clump octave vs fine detail octave outdoors (0.6 = default 60/40; 0..1; live-tunable).
+	inline float     coarseShare{ 0.6f };
+	// [Render] OutdoorEnable: 1 = draw outdoor ground fog (default), 0 = skip outdoor fog while keeping indoor fog active.
+	inline bool      outdoorEnable{ true };
 	// [Render] BillowShade: 0 = off; above 0 = a billow over the plain column shades the fog under it from the sky (his
 	// 4x5 BILLOW_SHADE 0.15). Needs SkySelfShade and FluffAmount above 0.
 	inline float     billowShade{ 0.0f };
@@ -152,7 +189,7 @@ namespace Settings
 
 	// [Render] NoiseType: 0 = 32^3 value noise (as before); 1 = 64^3 Perlin-Worley clumps with Worley detail (his EnsureNoise),
 	// built on a worker thread the first time it is asked for.
-	inline int       noiseType{ 0 };
+	inline int       noiseType{ 1 };
 	// [Render] NoiseOneFetch (roxorvic NOISE_ONE_FETCH, 2026-12-01): 1 = bake detail octave into G channel at the same tile
 	// coordinate (12/24 cells/tile on 64^3) so FluffNoiseAt reads R+G in 1 3D fetch (halves 3D texture reads); 0 = legacy 2-fetch.
 	inline int       noiseOneFetch{ 1 };
@@ -272,6 +309,9 @@ namespace Settings
 	inline float weatherFarReference{ 100000.0f };   // ... times sqrt(this / daytime fog distance), 0.5..2
 	inline bool  weatherFollowCs{ true };
 	inline float weatherCsReference{ 0.015f };   // CS height fog density that counts as 1
+	// [Weather] CsAutoCompat: 1 = when Community Shaders Exponential Height Fog / Volumetric Fog is active,
+	// yield GroundFog's overlapping far/height fog tiers, cap CS density amplification, and soften local-light bloom (0.35x).
+	inline bool  weatherCsAutoCompat{ true };
 	// Weather fog near/far distances (TESWeather FNAM) times this; > 1 starts the game fog farther away. 1 = records.
 	inline float gameFogScale{ 1.0f };
 
@@ -311,7 +351,9 @@ namespace Settings
 	inline float wakeEvaporate{ 0.7f };      // [Wind] WakeEvaporate: fog evaporated in a moving body's wake, on its path: exp(-this x the push's gate), never under 0.15 x the layer by the wake alone (0 = off; 0.7 the test value, DEBUG-LEDGER.md 2026-11-14 15:xx)
 	// [Wind] ActorEddies (2026-12-01, inspired by paweljarosz/zelda-fog-defold MIT): alternating von Karman swirls shed behind
 	// walking/running actors outdoors (0 = off, 1 = default strength, up to 2).
-	inline float actorEddies{ 1.0f };
+	inline float actorEddies{ 2.0f };
+	// [Wind] EddyRadiusScale: independent multiplier for walking and weapon-blade eddy swirl radii (0.2..10.0, 1.5 = default; live-tunable).
+	inline float eddyRadiusScale{ 1.5f };
 	inline int   fogSampling{ 0 };          // [Wind] FogSampling: how CSAdvectFog reads the carried fog: 0 = bilinear (as before), 1 = Catmull-Rom held to the 4 nearest texels, on the thin side only and only in air a body drags (WindShaders.h)
 	inline float blastDepth{ 4.0f };         // divergence integrated over an impact's pulse: the fog at the centre thins to about exp(-this)
 	inline float blastDuration{ 0.6f };      // s: length of an impact's pulse
@@ -335,7 +377,7 @@ namespace Settings
 	// Test option (2026-11-20): 0 = the groove from the top (V, as built), 1 = round tubes through the fog along the flights,
 	// fog left over and under them (O; the march cuts them, RaymarchShaders TubeSetup / TubeCut; design v4).
 	// ProjectileTunnelRadius = the tube's radius (fire 1.25 x); it closes over the groove's time.
-	inline int   projectileTunnel{ 0 };
+	inline int   projectileTunnel{ 1 };
 	inline float projectileTunnelRadius{ 30.0f };
 	// [Wind] ProjectilePush (2026-11-21, after roxorvic's fog-v3): projectiles push the air along their flight (a share of
 	// their speed), spells part it to their sides and thin the fog on their path; 0 = off, 1 = his strengths, up to 2.

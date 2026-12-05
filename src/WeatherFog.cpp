@@ -32,6 +32,7 @@ namespace WeatherFog
 		std::atomic<float>                           g_csFactor{ 1.0f };
 		std::atomic<Renderer>                        g_renderer{ Renderer::kVanilla };
 		std::atomic<int>                             g_autoColorSpace{ 0 };
+		CsFogState                                   g_csFogState{};          // guarded by g_lock
 		std::atomic<bool>                            g_resetSmooth{ false };   // a game was loaded
 		std::chrono::steady_clock::time_point        g_lastCsCheck{};          // render thread only
 		std::filesystem::file_time_type              g_csWriteTime{};          // render thread only
@@ -270,6 +271,10 @@ namespace WeatherFog
 			float csFactor = 1.0f;
 			int   colorSpace = 0;
 			if (g_renderer.load() != Renderer::kCommunityShaders) {
+				{
+					const std::scoped_lock lock(g_lock);
+					g_csFogState = {};
+				}
 				g_csFactor = csFactor;
 				g_autoColorSpace = colorSpace;
 				return;
@@ -297,6 +302,11 @@ namespace WeatherFog
 							 "Lighting is on: the fog's brightness is not matched to it yet and may look too bright or too dark");
 			}
 			if (def.empty() && user.empty()) {
+				{
+					const std::scoped_lock lock(g_lock);
+					g_csFogState = {};
+					g_csFogState.csLoaded = true;
+				}
 				logger::info("weather fog: CS settings not readable ({}, {}); CS height fog link off (Linear Lighting as above)", PathText(CsDefault()),
 					PathText(CsSettings()));
 				g_csFactor = csFactor;
@@ -309,13 +319,43 @@ namespace WeatherFog
 			const bool   ehfOn = !ehfDisabledAtBoot && CsValue(def, user, "Exponential Height Fog", "enabled", 0.0) != 0.0;
 			const double density = CsValue(def, user, "Exponential Height Fog", "fogDensity", 0.005);
 			const double noVanilla = CsValue(def, user, "Exponential Height Fog", "disableVanillaFog", 1.0);
+			const bool   useVanilla = CsValue(def, user, "Exponential Height Fog", "useVanillaFogSettings", 1.0) != 0.0;
+			const bool   volOn = ehfOn && CsValue(def, user, "Exponential Height Fog", "volumetricFogEnabled", 0.0) != 0.0;
+			const double volLocal = CsValue(def, user, "Exponential Height Fog", "volumetricLocalLightScatteringIntensity", 1.0);
+			const double density2 = CsValue(def, user, "Exponential Height Fog", "fogDensity2", 0.0);
+			const double volNoise = CsValue(def, user, "Exponential Height Fog", "volumetricFogNoiseScale", 0.0);
+			CsFogState st{};
+			st.csLoaded = true;
+			st.heightFogOn = ehfOn;
+			st.volumetricOn = volOn;
+			st.volumetricLocalLight = volOn && volLocal > 0.01;
+			st.secondLayerOn = ehfOn && density2 > 1.0e-5;
+			st.volumetricNoiseOn = volOn && volNoise > 1.0e-6;
+			st.useVanillaFog = useVanilla;
+			st.fogDensity = static_cast<float>(density);
+			{
+				const std::scoped_lock lock(g_lock);
+				g_csFogState = st;
+			}
 			if (Settings::weatherFollowCs && ehfOn && Settings::weatherCsReference > 0.0f) {
-				csFactor = std::clamp(static_cast<float>(density) / Settings::weatherCsReference, 0.0f, 4.0f);
+				if (Settings::weatherCsAutoCompat) {
+					// With CsAutoCompat, do not amplify by unused fogDensity when CS follows vanilla fog settings,
+					// and keep manual density scaling gently bounded so thick CS height fog does not double-stack.
+					csFactor = useVanilla ? 1.0f : std::clamp(static_cast<float>(density) / Settings::weatherCsReference, 0.5f, 1.25f);
+				} else {
+					csFactor = std::clamp(static_cast<float>(density) / Settings::weatherCsReference, 0.0f, 4.0f);
+				}
 			}
 			g_csFactor = csFactor;
 			g_autoColorSpace = colorSpace;
-			logger::info("weather fog: CS height fog {} (density {:.4f}, vanilla fog {}), CS factor {:.2f}", ehfOn ? "on" : "off", density,
-				noVanilla != 0.0 ? "off" : "on", csFactor);
+			logger::info("weather fog: CS height fog {} (density {:.4f}, vanilla fog {}, useVanilla {}, volFog {}, volLights {}, layer2 {}, volNoise {}), CS factor {:.2f}, CsAutoCompat {}",
+				ehfOn ? "on" : "off", density, noVanilla != 0.0 ? "off" : "on", useVanilla ? "on" : "off",
+				volOn ? "on" : "off", st.volumetricLocalLight ? "on" : "off", st.secondLayerOn ? "on" : "off",
+				st.volumetricNoiseOn ? "on" : "off", csFactor, Settings::weatherCsAutoCompat ? "on" : "off");
+			if (st.secondLayerOn || st.volumetricNoiseOn) {
+				logger::warn("weather fog: CS Exponential Height Fog has {} enabled; this visually overlaps GroundFog's 3D ground layer (recommended: set CS Second Fog Layer density / Volumetric Noise scale to 0)",
+					st.secondLayerOn && st.volumetricNoiseOn ? "Second Fog Layer and Volumetric Noise" : (st.secondLayerOn ? "Second Fog Layer" : "Volumetric Noise"));
+			}
 		}
 
 		WeatherRules::Params MakeParams()
@@ -497,6 +537,12 @@ namespace WeatherFog
 		return std::format("weather {} ({:.2f}) <- {} ({:.2f}) at {:.0f}%, game fog far {:.0f} (day share {:.2f}), CS x{:.2f}, applied {:.2f}",
 			name(sky->currentWeather), FactorOf(sky->currentWeather), name(sky->lastWeather), FactorOf(sky->lastWeather),
 			sky->currentWeatherPct * 100.0f, sky->fogFar, DayFogShare(sky), g_csFactor.load(), g_smoothed);
+	}
+
+	CsFogState GetCsFogState()
+	{
+		const std::scoped_lock lock(g_lock);
+		return g_csFogState;
 	}
 
 	int      AutoColorSpace() { return g_autoColorSpace.load(); }

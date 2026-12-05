@@ -19,7 +19,7 @@ namespace
 	}
 
 	constexpr const char* kEntries[] = { "CSShift", "CSWall", "CSCurl", "CSForce", "CSAdvectVel", "CSDivergence",
-		"CSPressure", "CSSubtract", "CSAdvectFog", "CSLandCache", "CSIndoorLand", "CSColumn", "CSFlowGrad" };
+		"CSPressure", "CSSubtract", "CSAdvectFog", "CSAdvectCarryFwd", "CSAdvectCarry", "CSLandCache", "CSIndoorLand", "CSColumn", "CSFlowGrad" };
 
 	constexpr UINT kSrvSlots = ComputeGuard::kSrvSlots;
 	constexpr UINT kUavSlots = ComputeGuard::kUavSlots;
@@ -106,6 +106,7 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	          SUCCEEDED(a_device->CreateBuffer(&streakDesc, &streakInit, &_streak));
 	for (int i = 0; ok && i < 2; ++i) {
 		ok = CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _vel[i]) &&
+		     CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _carry[i]) &&
 		     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _fog[i]) &&  // rho, delta; fp16 rounds away slow recovery
 		     CreateTarget(a_device, DXGI_FORMAT_R32_FLOAT, _pressure[i]);
 	}
@@ -116,12 +117,21 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _upper) &&
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _relief) &&   // typed R16 UAV, as _wall and _curl
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _flowGrad) && // precomputed 2D FlowGradient scalar
+	     CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _carryHat) &&
 	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _landCache);
 	if (!ok) {
 		a_error = "texture, buffer or sampler creation failed";
 		Release();
 		return false;
 	}
+	// Carry has a defined rest state even before the caller's first Reset().
+	ID3D11DeviceContext* ctx = nullptr;
+	a_device->GetImmediateContext(&ctx);
+	const float zero[4]{ 0, 0, 0, 0 };
+	for (auto& t : _carry) ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+	ctx->ClearUnorderedAccessViewFloat(_carryHat.uav, zero);
+	SafeRelease(ctx);
+	_carryCur = 0;
 	_landCacheValid = false;
 	_wallCacheValid = false;
 	_indoorLandReady = false;
@@ -141,6 +151,9 @@ void WindSim::Release()
 	SafeRelease(_streak);
 	for (auto& t : _vel) ReleaseTarget(t);
 	for (auto& t : _fog) ReleaseTarget(t);
+	for (auto& t : _carry) ReleaseTarget(t);
+	ReleaseTarget(_carryHat);
+	_carryCur = 0;
 	for (auto& t : _pressure) ReleaseTarget(t);
 	ReleaseTarget(_div);
 	ReleaseTarget(_curl);
@@ -180,9 +193,12 @@ void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 	const float fog[4]{ 1, 0, 0, 0 };   // rho 1 (the undisturbed layer), delta 0
 	for (int i = 0; i < 2; ++i) {
 		a_ctx->ClearUnorderedAccessViewFloat(_vel[i].uav, zero);
+		a_ctx->ClearUnorderedAccessViewFloat(_carry[i].uav, zero);
 		a_ctx->ClearUnorderedAccessViewFloat(_pressure[i].uav, zero);
 		a_ctx->ClearUnorderedAccessViewFloat(_fog[i].uav, fog);
 	}
+	a_ctx->ClearUnorderedAccessViewFloat(_carryHat.uav, zero);
+	_carryCur = 0;
 	a_ctx->ClearUnorderedAccessViewFloat(_div.uav, zero);
 	a_ctx->ClearUnorderedAccessViewFloat(_curl.uav, zero);
 	a_ctx->ClearUnorderedAccessViewFloat(_wall.uav, zero);
@@ -294,6 +310,8 @@ void WindSim::Shift(ID3D11DeviceContext* a_ctx, int a_sx, int a_sy)
 	a_ctx->CSSetConstantBuffers(1, 1, &_iter);
 	ShiftOne(a_ctx, _vel, _velCur, { 0, 0, 0, 1 });  // w = 1: copy edge velocity instead of filling
 	ShiftOne(a_ctx, _fog, _fogCur, { 1, 0, 0, 0 });   // rho 1, delta 0 (w must stay 0: fill, not edge copy); pressure is not carried between frames
+	// Offsets are world-space differences: copy them exactly, with zero on newly exposed cells.
+	ShiftOne(a_ctx, _carry, _carryCur, { 0, 0, 0, 0 });
 	_lastCb.shift[0] = _lastCb.shift[1] = 0.0f;
 	_landCacheValid = false;
 	_wallCacheValid = false;
@@ -325,13 +343,13 @@ void WindSim::UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::Si
 }
 
 void WindSim::Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
-	int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits, std::uint64_t a_heightRev)
+	int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits, std::uint64_t a_heightRev, bool a_wantCarry, bool a_wantFlowGrad)
 {
-	StepMulti(a_ctx, &a_cb, 1, a_heights, a_pressureIterations, a_sideBits, a_heightRev);
+	StepMulti(a_ctx, &a_cb, 1, a_heights, a_pressureIterations, a_sideBits, a_heightRev, a_wantCarry, a_wantFlowGrad);
 }
 
 void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_cbs, int a_count, ID3D11ShaderResourceView* a_heights,
-	int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits, std::uint64_t a_heightRev)
+	int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits, std::uint64_t a_heightRev, bool a_wantCarry, bool a_wantFlowGrad)
 {
 	if (!_ready || !a_cbs || a_count <= 0) {
 		return;
@@ -448,9 +466,30 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		Run(a_ctx, kAdvectFog);
 		_fogCur = 1 - _fogCur;
 
-		// precompute 2D FlowGradient once per frame on the final projected velocity (outdoors & indoors alike)
-		if (s == a_count - 1) {
+		// Two-pass Selle 2008 MacCormack Carry: once per frame on the final projected velocity (uses full frame dt via Shift.z).
+		// Runs indoors (default) and outdoors when requested (a_wantCarry); never writes velocity or fog.
+		if (s == a_count - 1 && (indoor || a_wantCarry)) {
 			srv(0, _vel[_velCur].srv);
+			srv(1, _carry[_carryCur].srv);
+			srv(4, _wall.srv);
+			if (indoor) srv(10, a_sideBits);
+			uav(0, _carryHat.uav);
+			Run(a_ctx, kAdvectCarryFwd);
+
+			srv(0, _vel[_velCur].srv);
+			srv(1, _carry[_carryCur].srv);
+			srv(4, _wall.srv);
+			if (indoor) srv(10, a_sideBits);
+			srv(11, _carryHat.srv);
+			uav(0, _carry[1 - _carryCur].uav);
+			Run(a_ctx, kAdvectCarry);
+			_carryCur = 1 - _carryCur;
+		}
+
+		// Precompute 2D FlowGradient once per frame only when a consumer (legacy 2-phase FlowNoise) needs it.
+		if (s == a_count - 1 && a_wantFlowGrad) {
+			srv(0, _vel[_velCur].srv);
+			if (indoor) srv(10, a_sideBits);
 			uav(2, _flowGrad.uav);
 			Run(a_ctx, kFlowGrad);
 		}

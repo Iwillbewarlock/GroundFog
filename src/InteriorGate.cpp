@@ -200,7 +200,13 @@ namespace InteriorGate
 		}
 	}
 
-	void Latch(bool a_enable) { g_active = a_enable; }
+	void Latch(bool a_enable)
+	{
+		g_active = a_enable;
+		if (!a_enable && OnMainThread()) {
+			IndoorField::RestoreCulledMistMainThread(true);
+		}
+	}
 	bool Active() { return g_active; }
 
 	void Register()
@@ -235,13 +241,23 @@ namespace InteriorGate
 		g_registered.store(true, std::memory_order_release);
 	}
 
-	void Reset() { g_resetPending = true; }
+	void Reset()
+	{
+		g_resetPending = true;
+		// Restore live 3D before same-cell reload potentially reuses root nodes (Claude review #9); main thread guarded.
+		if (OnMainThread()) {
+			IndoorField::RestoreCulledMistMainThread(true);
+		}
+	}
 
 	void Tick()
 	{
 		if (!OnMainThread() || !g_registered.load(std::memory_order_acquire)) return;   // nothing before kDataLoaded's Register
 		++g_tick;
 		const bool  reset = g_resetPending.exchange(false);   // first thing: a load into the same cell is decided again
+		if (reset) {
+			IndoorField::RestoreCulledMistMainThread(true);
+		}
 		const bool  reload = (!g_config || Settings::Generation() != g_generation) && TakeConfig();
 		auto*       player = RE::PlayerCharacter::GetSingleton();
 		auto*       cell = player ? player->GetParentCell() : nullptr;
@@ -249,6 +265,7 @@ namespace InteriorGate
 		const bool  ready = interior && Ready(cell);
 		const auto  out = G::Step(g_track, { cell ? cell->GetFormID() : 0, interior, ready, reload, reset, g_tick });
 		if (out.dropped) {
+			IndoorField::RestoreCulledMistMainThread(true);
 			IndoorField::Invalidate();
 			g_wasOn = false;
 			g_activeCellId = 0;
@@ -259,6 +276,7 @@ namespace InteriorGate
 			const std::string why = out.action == G::Action::kPending || out.warn ? WhyNotReady(cell) : std::string{};
 			if (out.action == G::Action::kPending) {
 				if (g_wasOn) {
+					IndoorField::RestoreCulledMistMainThread(false);
 					IndoorField::Invalidate();
 					g_wasOn = false;
 					g_activeCellId = 0;
@@ -273,6 +291,7 @@ namespace InteriorGate
 					g_activeCellId = cell->GetFormID();
 					PublishState(true, g_activeCellId, g_activeKind);
 				} else if (g_wasOn) {
+					IndoorField::RestoreCulledMistMainThread(false);
 					IndoorField::Invalidate();
 					g_wasOn = false;
 					g_activeCellId = 0;
@@ -285,8 +304,19 @@ namespace InteriorGate
 					G::kRetryTicks);
 			}
 		}
+		if (!Settings::enable || !Settings::enableWind || !(Settings::interiorDensityScale > 0.0f) || !(Settings::opacity > 0.0f)) {
+			IndoorField::RestoreCulledMistMainThread(false);
+			return;
+		}
 		if (g_wasOn && cell && interior && ready) {
-			IndoorField::TickMainThread(cell, Settings::interiorWorldSize, Settings::simResolution, Settings::interiorVanillaMistSuppression, Settings::recenterDistance);
+			const IndoorFieldMath::MistConfig mistCfg{
+				Settings::interiorVanillaMist,
+				Settings::interiorVanillaMistScope,
+				Settings::interiorVanillaMistSuppression,
+				Settings::interiorBaseFloorScale,
+				Settings::interiorVanillaMistBoost
+			};
+			IndoorField::TickMainThread(cell, Settings::interiorWorldSize, Settings::simResolution, mistCfg, Settings::recenterDistance);
 			PublishState(true, g_activeCellId, g_activeKind);
 		}
 	}

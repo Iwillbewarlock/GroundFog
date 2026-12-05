@@ -1,5 +1,9 @@
 @echo off
 setlocal EnableDelayedExpansion
+if exist "D:\DEV\GroundFog-wt\GAME_RUNNING" (
+    echo ERROR: a game measurement is running ^(D:\DEV\GroundFog-wt\GAME_RUNNING exists^); no build until it is removed.
+    exit /b 3
+)
 
 set "ROOT=%~dp0"
 set "BUILD=%ROOT%build\release"
@@ -42,7 +46,7 @@ cmake --build "%BUILD%" || exit /b 1
 rem the shipped shader files (kept where they are still right, so only changed shaders are compiled again)
 if exist "%BUILD%\ShaderPack.exe" (
     "%BUILD%\ShaderPack.exe" "%ROOT%dist\SKSE\Plugins\GroundFogShaders" > "%BUILD%\shader-pack.log" 2>&1
-    if errorlevel 1 (
+    if !errorlevel! neq 0 (
         echo ERROR: the shipped shaders could not be made:
         type "%BUILD%\shader-pack.log"
         goto :fail
@@ -52,7 +56,7 @@ if exist "%BUILD%\ShaderPack.exe" (
 
 if exist "%BUILD%\FogShaderCheck.exe" (
     "%BUILD%\FogShaderCheck.exe" > "%BUILD%\shader-check.log" 2>&1
-    if errorlevel 1 (
+    if !errorlevel! neq 0 (
         echo ERROR: the offline shader check failed:
         type "%BUILD%\shader-check.log"
         rem not exit /b here: from inside these two nested blocks it reached "cmd /c build.cmd" as exit code 0

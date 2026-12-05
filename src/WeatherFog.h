@@ -28,6 +28,21 @@ namespace WeatherFog
 	std::string Describe();
 
 
+	struct CsFogState
+	{
+		bool  csLoaded{ false };
+		bool  heightFogOn{ false };
+		bool  volumetricOn{ false };
+		bool  volumetricLocalLight{ false };
+		bool  secondLayerOn{ false };
+		bool  volumetricNoiseOn{ false };
+		bool  useVanillaFog{ false };
+		float fogDensity{ 0.0f };
+	};
+
+	// Thread-safe snapshot of Community Shaders' Exponential Height Fog / Volumetric Fog settings read from disk.
+	CsFogState GetCsFogState();
+
 	// 1 when fog colours should be converted to linear (CS Linear Lighting on), 0 otherwise.
 	int AutoColorSpace();
 
