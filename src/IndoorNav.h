@@ -505,7 +505,8 @@ namespace IndoorNav
 
 	// ---- side bits ----
 
-	constexpr std::uint8_t kSideE = 1, kSideN = 2, kSideW = 4, kSideS = 8;   // set = blocked
+	constexpr std::uint8_t kSideE = 1, kSideN = 2, kSideW = 4, kSideS = 8;        // bits 0..3: symmetric 2D wall block (set = blocked)
+	constexpr std::uint8_t kDropE = 16, kDropN = 32, kDropW = 64, kDropS = 128;  // bits 4..7: one-way downhill cascade drop (set = allowed downhill)
 
 	enum class SideReason
 	{

@@ -1543,13 +1543,18 @@ namespace WindField
 		cb.gust[2] = Settings::fogRefill;
 		cb.gust[3] = Settings::velocityDissipation;
 		cb.shift[3] = static_cast<float>(a_grid.size);
-		cb.counts[2] = Settings::wallSlope;
+		cb.counts[2] = Settings::enableWalls ? Settings::wallSlope : 1000.0f;
 		cb.counts[3] = Settings::wispAmount;
 		cb.heightGrid[0] = a_grid.originX;
 		cb.heightGrid[1] = a_grid.originY;
 		cb.heightGrid[2] = a_grid.cell;
-		cb.heightGrid[3] = (!indoor && Settings::enableWalls) ? 1.0f : 0.0f;
+		const bool useOutdoorHeights = !indoor && a_grid.heights != nullptr && (Settings::enableWalls || Settings::slopeFlow > 0.0f || Settings::cliffCascade > 0.0f);
+		cb.heightGrid[3] = useOutdoorHeights ? 1.0f : 0.0f;
 		cb.pushHead[2] = indoor ? 1.0f : 0.0f;
+		cb.slopeP[0] = indoor ? 0.0f : Settings::slopeFlow;
+		cb.slopeP[1] = Settings::cliffCascade;
+		cb.slopeP[2] = indoor && a_grid.indoorThickness > 0.0f ? a_grid.indoorThickness : Settings::thickness;
+		cb.slopeP[3] = indoor ? 18.0f : 20.0f;   // minimum height drop per sim cell to classify as a spillover ledge/step
 		// Each body's radius and push are its own row (WindRules::SetDrag). Indoors, walkers stir dense floor mist/dust noticeably.
 		cb.dragParams[0] = indoor ? std::max(Settings::actorPushWalk, 0.75f) : Settings::actorPushWalk;
 		cb.dragParams[1] = indoor ? std::max(Settings::actorFollow, 8.5f) : Settings::actorFollow;
@@ -1584,7 +1589,7 @@ namespace WindField
 		const int  pressureIters = indoor ? std::min(Settings::pressureIterations, lowSpecIndoorPressureCap) : Settings::pressureIterations;
 		const bool wantCarry = Settings::flowNoise > 0;
 		const bool wantFlowGrad = false;   // Carry handles both indoor and outdoor FlowNoise > 0 (no shader reads FlowGrad)
-		g_sim.StepMulti(a_ctx, stepCbs.data(), stepCount, (!indoor && Settings::enableWalls) ? a_grid.heights : nullptr,
+		g_sim.StepMulti(a_ctx, stepCbs.data(), stepCount, useOutdoorHeights ? a_grid.heights : nullptr,
 			pressureIters, indoor ? a_grid.sideBits : nullptr, a_grid.heightRev, wantCarry, wantFlowGrad);
 		++g_stats.steps;
 		g_stats.substeps += static_cast<std::uint64_t>(stepCount);
@@ -1635,6 +1640,7 @@ namespace WindField
 	ID3D11Texture2D*          ColumnTexture() { return g_sim.Ready() ? g_sim.ColumnTexture() : nullptr; }
 	ID3D11Texture2D*          UpperTexture() { return g_sim.Ready() ? g_sim.UpperTexture() : nullptr; }
 	ID3D11ShaderResourceView* ReliefSrv() { return g_sim.Ready() ? g_sim.ReliefSrv() : nullptr; }
+	ID3D11ShaderResourceView* CascadeSrv() { return g_sim.Ready() ? g_sim.CascadeSrv() : nullptr; }
 	void ChurnBase(float& a_x, float& a_y, float& a_allowance)
 	{
 		a_x = g_churnBase[0];

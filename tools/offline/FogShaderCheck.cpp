@@ -606,6 +606,7 @@ namespace
 }
 
 int RunWindSimChecks();   // WindSimCheck.cpp, returns failures
+int RunCascadeChecks();   // WindSimCheck.cpp: outdoor slope flow + conservative cliff cascade checks
 int RunRaymarchChecks();  // RaymarchCheck.cpp
 int RunProfileBodyChecks();   // ProfileBodyCheck.cpp: BodyProfile 0 golden hashes, the glow across the plain top
 int RunSceneRatioChecks();   // SceneRatioCheck.cpp
@@ -629,11 +630,18 @@ int main(int a_argc, char** a_argv)
 	bool indoorOnly = false;
 	bool ltexOnly = false;
 	bool raymarchOnly = false;
+	bool cascadeOnly = false;
 	for (int i = 1; i < a_argc; ++i) {
 		if (std::strcmp(a_argv[i], "--indoor-soak") == 0) indoorSoak = true;
 		if (std::strcmp(a_argv[i], "--indoor-only") == 0) indoorOnly = true;
 		if (std::strcmp(a_argv[i], "--ltex-only") == 0) ltexOnly = true;
 		if (std::strcmp(a_argv[i], "--raymarch-only") == 0) raymarchOnly = true;
+		if (std::strcmp(a_argv[i], "--cascade-only") == 0) cascadeOnly = true;
+	}
+	if (cascadeOnly) {
+		g_fail += RunCascadeChecks();
+		std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);
+		return g_fail == 0 ? 0 : 1;
 	}
 	if (ltexOnly) {
 		g_fail += RunLandTextureChecks();

@@ -71,9 +71,11 @@ namespace WindShaders
 		float pushers[kMaxPushers][3][4];
 		// Alternating walk eddies (2026-12-01, inspired by paweljarosz/zelda-fog-defold MIT): xy = world pos, z = 1 / radius^2, w = signed tangential target speed (units/s)
 		float eddies[kMaxEddies][4];
+		// Downhill slope flow & cliff cascade (2026-12-06): x = SlopeFlow (0 = off), y = CliffCascade (0 = off), z = layer thickness (units), w = min drop per cell (units)
+		float slopeP[4];
 	};
 	// The same rows in the same order as the shader's cbuffer SimCB below.
-	static_assert(sizeof(SimCB) == 16 * (7 + 2 * kMaxDrags + 1 + 2 * kMaxBlasts + 1 + 3 * kMaxPushers + kMaxEddies));
+	static_assert(sizeof(SimCB) == 16 * (8 + 2 * kMaxDrags + 1 + 2 * kMaxBlasts + 1 + 3 * kMaxPushers + kMaxEddies));
 
 	// Projectile grooves for CSColumn (b3; StreakTracker.h, DESIGN-projectile-trails.md design v2). Must match cbuffer
 	// StreakCB and MAX_STREAKS (= Streaks::kMaxRows).
@@ -118,6 +120,7 @@ cbuffer SimCB : register(b0)
 	float4 PushHead;                   // x = pushers in use, y = follow rate (1/s), z = indoorMode, w = eddies in use
 	float4 Pushers[MAX_PUSHERS * 3];   // per pusher: [0] from xy, to xy; [1] push velocity xy, 1 / radius^2, shove (1/s); [2] x = evaporation (1/s)
 	float4 Eddies[MAX_EDDIES];         // alternating walk eddies: xy = world pos, z = 1 / radius^2, w = signed tangential target speed (units/s)
+	float4 SlopeP;                     // x = SlopeFlow (0 = off), y = CliffCascade (0 = off), z = layer thickness (units), w = min drop per cell (units)
 };
 
 )" R"(
@@ -219,6 +222,75 @@ float2 ToWorld(float2 texel) { return Grid.xy + (texel + 0.5) * Grid.z; }
 bool Inside(int2 p) { return all(p >= 0) && all(p < (int)Res()); }
 float WallAt(int2 p) { return Inside(p) ? InWall[p] : 0.0; }
 bool IndoorMode() { return PushHead.z > 0.5; }
+bool SlopeFlowOn() { return !IndoorMode() && HeightGrid.w > 0.5 && SlopeP.x > 0.0; }
+bool CascadeSimOn() { return SlopeP.y > 0.0 && (IndoorMode() || HeightGrid.w > 0.5); }
+
+// 8-direction offsets shared by CSCascadeMap, CSCascadeStep, and CSAdvectFog (steepest-descent D8 graph).
+static const int2 kDir8[8] = {
+	int2(1, 0), int2(0, 1), int2(-1, 0), int2(0, -1),
+	int2(1, 1), int2(-1, 1), int2(-1, -1), int2(1, -1)
+};
+static const float kDir8Dist[8] = {
+	1.0, 1.0, 1.0, 1.0,
+	1.41421356, 1.41421356, 1.41421356, 1.41421356
+};
+static const float kKatabaticAccel = 90.0;     // units/s^2 peak density-weighted downhill buoyancy acceleration in CSForce
+static const float kSlopeDriftSpeed = 42.0;    // units/s (~0.6 m/s) shallow-water downhill fog advection drift
+static const float kCascadeHorizSpeed = 140.0; // units/s (~2.0 m/s) horizontal spillover transport speed across cliff bands
+static const float kCascadeFallSpeed = 110.0;  // units/s (~1.6 m/s) vertical curtain descent speed
+static const float kCrestGravitySpeed = 44.0;  // units/s (~0.63 m/s) calm-air downhill gravity drive at a cliff crest
+
+// Central-difference terrain gradient (dz/dx, dz/dy) from cached _landCache (InAny, t7: x = ground, <= kKnownLimit if unknown).
+// Wall or unknown neighbours fall back to one-sided differences or 0 so steep cliff jumps never pollute gentle hillside flow.
+float2 OutdoorGroundGrad(int2 p)
+{
+	const float hc = InAny[p].x;
+	if (!(hc > kKnownLimit)) return float2(0.0, 0.0);
+	const int   n = (int)Res() - 1;
+	const int2  pl = int2(max(p.x - 1, 0), p.y), pr = int2(min(p.x + 1, n), p.y);
+	const int2  pb = int2(p.x, max(p.y - 1, 0)), pt = int2(p.x, min(p.y + 1, n));
+	const float hl = InAny[pl].x, hr = InAny[pr].x, hb = InAny[pb].x, ht = InAny[pt].x;
+	const bool  okL = p.x > 0 && hl > kKnownLimit && InWall[pl] < 0.5;
+	const bool  okR = p.x < n && hr > kKnownLimit && InWall[pr] < 0.5;
+	const bool  okB = p.y > 0 && hb > kKnownLimit && InWall[pb] < 0.5;
+	const bool  okT = p.y < n && ht > kKnownLimit && InWall[pt] < 0.5;
+	const float d = max(Grid.z, 1.0);
+	const float gx = (okL && okR) ? (hr - hl) / (2.0 * d) : (okR ? (hr - hc) / d : (okL ? (hc - hl) / d : 0.0));
+	const float gy = (okB && okT) ? (ht - hb) / (2.0 * d) : (okT ? (ht - hc) / d : (okB ? (hc - hb) / d : 0.0));
+	return float2(gx, gy);
+}
+
+// Shallow-water downhill drift velocity (units/s) on non-wall outdoor slopes (used by CSAdvectFog & CSAdvectCarry).
+float2 OutdoorSlopeDrift(int2 p)
+{
+	if (!SlopeFlowOn() || InWall[p] > 0.5) return float2(0.0, 0.0);
+	const float2 g = OutdoorGroundGrad(p);
+	const float  s = length(g);
+	if (!(s > 0.04)) return float2(0.0, 0.0);
+	const float  mag = smoothstep(0.05, 0.45, s) * SlopeP.x * kSlopeDriftSpeed;
+	return (-g / s) * mag;
+}
+
+// Shared exact spillover & landing amounts so CSCascadeStep and CSAdvectFog stay mass-conservative to float precision.
+float CrestSpillAmount(int2 p, int dir, float dropZ, float rho, float dt)
+{
+	if (!(rho > 1e-4) || dir >= 8 || !(SlopeP.y > 0.0)) return 0.0;
+	const float2 dVec = float2(kDir8[dir]) / kDir8Dist[dir];
+	const float  gravSpeed = kCrestGravitySpeed * SlopeP.y * saturate(dropZ / max(SlopeP.w, 8.0));
+	const float  vDrive = max(dot(Wind.xy, dVec) + gravSpeed, 0.0);
+	const float  frac = saturate(vDrive * dt / max(Grid.z, 1.0) * 0.45);
+	return min(rho * frac, rho * 0.45);
+}
+
+float FootLandAmount(float mass, float botZ, float ground, float dt, float rhoFloor)
+{
+	if (!(mass > 1e-5)) return 0.0;
+	const float headroom = max(kMaxFog - max(rhoFloor, 0.0), 0.0);
+	if (!(headroom > 1e-6)) return 0.0;
+	const float nearGround = 1.0 - smoothstep(12.0, 48.0, botZ - ground);
+	const float frac = saturate(2.2 * dt) * nearGround;
+	return min(min(mass * frac, mass), headroom);
+}
 
 // Face-block query from texel p toward dir (0=E, 1=N, 2=W, 3=S).
 // Outdoor (!IndoorMode): identical to the legacy neighbour InWall[clamp(q)] > 0.5 test.
@@ -479,6 +551,17 @@ void CSForce(uint3 id : SV_DispatchThreadID)
 	                            -(GustPsi(world + float2(e, 0)) - GustPsi(world - float2(e, 0)))) / (2.0 * e);
 	const float2 target = Wind.xy + gustV;
 	v += (target - v) * saturate(Wind.z * dt);
+
+	// Density-weighted downhill katabatic buoyancy (2026-12-06): rho * non-linear smoothstep(slope) has non-zero curl,
+	// so it survives incompressible pressure projection and drives real downhill gravity currents along hillsides.
+	if (SlopeFlowOn()) {
+		const float2 g = OutdoorGroundGrad(p);
+		const float  s = length(g);
+		if (s > 0.04) {
+			const float buoy = saturate(InFog[p].x) * smoothstep(0.05, 0.42, s) * (1.0 - smoothstep(0.75, 1.25, s));
+			v += (-g / s) * (buoy * SlopeP.x * kKatabaticAccel) * dt;
+		}
+	}
 
 	// Vorticity confinement keeps small swirls alive after numerical smoothing.
 	const int n = (int)Res() - 1;
@@ -904,7 +987,8 @@ void CSAdvectFog(uint3 id : SV_DispatchThreadID)
 	const float dt = Time.x;
 	if (InWall[p] > 0.5) { OutFog[p] = float2(1, 0); return; }
 	const float2 vel = InVel[p];
-	const float2 from = TraceBack(float2(p), vel);
+	const float2 advVel = vel + OutdoorSlopeDrift(p);
+	const float2 from = TraceBack(float2(p), advVel);
 #if FOG_SAMPLING == 1
 	float delta = IndoorMode() ? SampleFogNoWall(from, InFog[p]).y : SampleDeltaCubic(from, InFog[p].y, vel);
 #else
@@ -917,9 +1001,27 @@ void CSAdvectFog(uint3 id : SV_DispatchThreadID)
 		const float  e = Grid.z;
 		const float2 grad = float2(EqFog(world + float2(e, 0), Time.zw, Time.y, Counts.w) - EqFog(world - float2(e, 0), Time.zw, Time.y, Counts.w),
 		                           EqFog(world + float2(0, e), Time.zw, Time.y, Counts.w) - EqFog(world - float2(0, e), Time.zw, Time.y, Counts.w)) / (2.0 * e);
-		delta -= dot(vel - Wind.xy, grad) * dt;
+		delta -= dot(advVel - Wind.xy, grad) * dt;
 	}
-	const float rho = clamp((eq + delta) * exp(-(Source(world) + Evaporation(world, p)) * dt), 0.0, kMaxFog);
+	float rho = clamp((eq + delta) * exp(-(Source(world) + Evaporation(world, p)) * dt), 0.0, kMaxFog);
+	// Conservative cliff cascade coupling (2026-12-06): exact same formulas as CSCascadeStep on the pre-step snapshots.
+	if (CascadeSimOn()) {
+		const float2 cmap = InCoarse[p];
+		const int    code = (int)round(cmap.x);
+		const int    dir = code & 15;
+		const int    role = code >> 4;
+		if (role == 1) {
+			rho -= CrestSpillAmount(p, dir, cmap.y, InFog[p].x, dt);
+		} else if (role == 3) {
+			const float4 cas = InPlace[p];
+			const float  ground = InAny[p].x;
+			if (cas.z > 1e-5 && ground > kKnownLimit) {
+				const float botZ = cas.y / cas.z;
+				rho += FootLandAmount(cas.z, botZ, ground, dt, InFog[p].x);
+			}
+		}
+		rho = clamp(rho, 0.0, kMaxFog);
+	}
 	float rhoAfter = rho;
 	if (DragParams.z > 0.0) {   // wake evaporation (WakeDose), held at the floor; off: rho as it was
 		const float wakeFloor = kWakeFloor * eq;
@@ -979,7 +1081,7 @@ void CSAdvectCarryFwd(uint3 id : SV_DispatchThreadID)
 	if (InWall[p] > 0.5) { OutVel[p] = float2(0.0, 0.0); return; }
 	const float  dt = Shift.z > 1e-6 ? Shift.z : Time.x;
 	const float2 windShift = IndoorMode() ? float2(0.0, 0.0) : Wind.xy * dt;
-	const float2 vel = InVel[p];
+	const float2 vel = InVel[p] + OutdoorSlopeDrift(p);
 	const float2 from = TraceBackDt(float2(p), vel, dt);
 	const int2   fromCell = clamp(int2(round(from)), 0, (int)Res() - 1);
 	const CarrySample fwd = SampleCarryNoWall(InFog, from, fromCell, InFog[p]);
@@ -997,7 +1099,7 @@ void CSAdvectCarry(uint3 id : SV_DispatchThreadID)
 	if (InWall[p] > 0.5) { OutVel[p] = float2(0.0, 0.0); return; }
 	const float  dt = Shift.z > 1e-6 ? Shift.z : Time.x;
 	const float2 windShift = IndoorMode() ? float2(0.0, 0.0) : Wind.xy * dt;
-	const float2 vel = InVel[p];
+	const float2 vel = InVel[p] + OutdoorSlopeDrift(p);
 	const float2 from = TraceBackDt(float2(p), vel, dt);
 	const int2   fromCell = clamp(int2(round(from)), 0, (int)Res() - 1);
 	const CarrySample fwd = SampleCarryNoWall(InFog, from, fromCell, InFog[p]);
@@ -1377,6 +1479,205 @@ void CSFlowGrad(uint3 id : SV_DispatchThreadID)
 	const float  gx = length(xp - xm) / (2.0 * d) + length(xp + xm - 2.0 * vc) / d;
 	const float  gy = length(yp - ym) / (2.0 * d) + length(yp + ym - 2.0 * vc) / d;
 	OutScalar[p] = 0.5 * (gx + gy);
+}
+)" R"(
+// ---- static D8 steepest-descent map for outdoor cliff/ledge cascade & indoor step/balcony cascade (2026-12-06).
+// Runs only when _landCache / _wall rebuilds (0 per-frame cost on static terrain or indoor cells).
+// Inputs: InWall (t4), InAny (t7 = _landCache: x = ground), InSideBits (t10, indoor only: bits 4..7 = verified one-way drops).
+// Output: OutUpper (u5 = _cascadeMap, RG32F): x = dir + 16 * role (dir 0..7 or 15 = none; role 0=none, 1=crest, 2=band, 3=foot), y = dropZ.
+[numthreads(8, 8, 1)]
+void CSCascadeMap(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= Res())) return;
+	const int2  p = int2(id.xy);
+	const float ground = InAny[p].x;
+	if (!(ground > kKnownLimit)) {
+		OutUpper[p] = float2(15.0, 0.0);
+		return;
+	}
+	const bool  isWall = InWall[p] > 0.5;
+	const float minDrop = max(SlopeP.w, 8.0);
+	if (IndoorMode()) {
+		if (isWall) {
+			OutUpper[p] = float2(15.0, 0.0);
+			return;
+		}
+		const uint sb = InSideBits[p];
+		int        bestDir = 15;
+		float      bestDrop = 0.0;
+		[unroll] for (int d = 0; d < 4; ++d) {
+			if (((sb >> (uint)(d + 4)) & 1u) == 0u) continue;
+			const int2 q = p + kDir8[d];
+			if (!Inside(q) || InWall[q] > 0.5) continue;
+			const float nh = InAny[q].x;
+			if (!(nh > kKnownLimit)) continue;
+			const float dz = ground - nh;
+			if (dz >= minDrop && dz > bestDrop) {
+				bestDrop = dz;
+				bestDir = d;
+			}
+		}
+		if (bestDir < 4) {
+			OutUpper[p] = float2((float)(bestDir + 16 * 1), bestDrop);   // role 1 = indoor step/balcony crest
+		} else {
+			OutUpper[p] = float2((float)(15 + 16 * 3), 0.0);             // role 3 = indoor receiving floor
+		}
+		return;
+	}
+	int         bestDir = 15;
+	float       bestSlope = 0.0;
+	float       bestDrop = 0.0;
+	bool        downIsWall = false;
+	[unroll] for (int d = 0; d < 8; ++d) {
+		const int2 q = p + kDir8[d];
+		if (!Inside(q)) continue;
+		const float nh = InAny[q].x;
+		if (!(nh > kKnownLimit)) continue;
+		const float dz = ground - nh;
+		if (!(dz > 0.5)) continue;   // strict monotonic downhill: guarantees an acyclic DAG
+		const float s = dz / (kDir8Dist[d] * max(Grid.z, 1.0));
+		if (s > bestSlope) {
+			bestSlope = s;
+			bestDrop = dz;
+			bestDir = d;
+			downIsWall = InWall[q] > 0.5;
+		}
+	}
+	int role = 0;
+	if (!isWall) {
+		if (bestDir < 8 && (downIsWall || bestDrop >= minDrop)) {
+			role = 1;   // crest: elevated non-wall edge spilling into a cliff band or steep drop
+		} else {
+			role = 3;   // foot: non-wall receiving floor
+			bestDir = 15;
+			bestDrop = 0.0;
+		}
+	} else {
+		if (bestDir < 8 && bestDrop > 0.5) {
+			role = 2;   // cliff band cell forwarding downhill along steepest descent
+		} else {
+			role = 0;   // dead-end wall or unknown neighbour
+			bestDir = 15;
+			bestDrop = 0.0;
+		}
+	}
+	OutUpper[p] = float2((float)(bestDir + 16 * role), bestDrop);
+}
+
+// ---- conservative gather step for cliff/ledge cascade curtain (2026-12-06).
+// Inputs: InFog (t1, pre-step), InWall (t4), InAny (t7 = _landCache), InPlace (t8 = InCascade cur), InCoarse (t9 = _cascadeMap).
+// Output: OutAny (u4 = OutCascade next, RGBA32F): (topZ * mass, botZ * mass, mass, phase).
+[numthreads(8, 8, 1)]
+void CSCascadeStep(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= Res())) return;
+	const int2  p = int2(id.xy);
+	const float dt = Time.x;
+	if (!CascadeSimOn()) {
+		OutAny[p] = float4(0.0, 0.0, 0.0, 0.0);
+		return;
+	}
+	const float ground = InAny[p].x;
+	if (!(ground > kKnownLimit)) {
+		OutAny[p] = float4(0.0, 0.0, 0.0, 0.0);
+		return;
+	}
+	const float  minThick = max(SlopeP.z * 0.45, 28.0);
+	const float  crestH = max(SlopeP.z * 0.85, 42.0);
+	// Hug the cliff face instead of projecting a tall vertical veil into open sky above deep canyons (2026-12-06 Valtheim test).
+	const float  maxCurtainH = min(max(crestH * 2.5, 200.0), 340.0);
+	const float2 myMap = InCoarse[p];
+	const int    myCode = (int)round(myMap.x);
+	const int    myDir = myCode & 15;
+	const int    myRole = myCode >> 4;
+	const float4 oldC = InPlace[p];
+	const float  oldMass = max(oldC.z, 0.0);
+	const float  oldTop = oldMass > 1e-5 ? (oldC.x / oldMass) : (ground + minThick);
+	const float  oldBot = oldMass > 1e-5 ? (oldC.y / oldMass) : ground;
+
+	// 1. Outflow / landing of existing mass at p (exact mirror of CSAdvectFog FootLandAmount)
+	float stayMass = 0.0;
+	float stayTop = oldTop;
+	float stayBot = oldBot;
+	if (oldMass > 1e-5) {
+		if (myRole == 1 || myRole == 2) {
+			const float stepDist = myDir < 8 ? (kDir8Dist[myDir] * max(Grid.z, 1.0)) : max(Grid.z, 1.0);
+			const float outFrac = saturate(kCascadeHorizSpeed * SlopeP.y * dt / stepDist);
+			stayMass = oldMass * (1.0 - outFrac);
+			stayBot = max(ground, oldBot - kCascadeFallSpeed * dt);
+			stayTop = max(stayBot + minThick, min(lerp(oldTop, ground + crestH, saturate(0.45 * dt)), ground + maxCurtainH));
+		} else if (myRole == 3) {
+			const float land = FootLandAmount(oldMass, oldBot, ground, dt, InFog[p].x);
+			stayMass = max(oldMass - land, 0.0);
+			stayBot = max(ground, oldBot - kCascadeFallSpeed * dt);
+			stayTop = max(stayBot + minThick * 0.7, oldTop - kCascadeFallSpeed * 0.65 * dt);
+		} else {
+			// Dead-end wall (no downhill target): dissipate softly so fog never traps on unknown borders
+			stayMass = oldMass * exp(-2.5 * dt);
+			stayBot = max(ground, oldBot - kCascadeFallSpeed * dt);
+			stayTop = max(stayBot + minThick, oldTop);
+		}
+	}
+
+	float totalMass = stayMass;
+	float sumTop = stayMass * stayTop;
+	float sumBot = stayMass * stayBot;
+
+	// 2. Gather inflow from all 8 neighbours whose D8 steepest-descent target is p
+	[unroll] for (int d = 0; d < 8; ++d) {
+		const int2 q = p - kDir8[d];
+		if (!Inside(q)) continue;
+		const float2 qMap = InCoarse[q];
+		const int    qCode = (int)round(qMap.x);
+		const int    qDir = qCode & 15;
+		const int    qRole = qCode >> 4;
+		if (qDir != d) continue;
+		const float qGround = InAny[q].x;
+		if (!(qGround > kKnownLimit)) continue;
+
+		// Crest spillover from non-wall upper fog (matches CSAdvectFog subtraction exactly)
+		if (qRole == 1) {
+			const float spill = CrestSpillAmount(q, qDir, qMap.y, InFog[q].x, dt);
+			if (spill > 1e-6) {
+				const float inTop = max(qGround + crestH, ground + minThick);
+				const float inBot = max(ground, qGround - kCascadeFallSpeed * dt);
+				totalMass += spill;
+				sumTop += spill * inTop;
+				sumBot += spill * inBot;
+			}
+		}
+
+		// Cascade continuation from an upstream cliff/crest cell already carrying falling fog
+		if (qRole == 1 || qRole == 2) {
+			const float4 qCas = InPlace[q];
+			const float  qMass = max(qCas.z, 0.0);
+			if (qMass > 1e-5) {
+				const float qDist = kDir8Dist[d] * max(Grid.z, 1.0);
+				const float outFrac = saturate(kCascadeHorizSpeed * SlopeP.y * dt / qDist);
+				const float inMass = qMass * outFrac;
+				if (inMass > 1e-6) {
+					const float qTop = qCas.x / qMass;
+					const float qBot = qCas.y / qMass;
+					const float inBot = max(ground, qBot - kCascadeFallSpeed * dt);
+					// Keep the curtain hugging the rock face (capped to ground + maxCurtainH) so deep canyons do not draw tall sky veils
+					const float inTop = max(inBot + minThick, min(max(qTop, qGround + crestH * 0.65), ground + maxCurtainH));
+					totalMass += inMass;
+					sumTop += inMass * inTop;
+					sumBot += inMass * inBot;
+				}
+			}
+		}
+	}
+
+	if (totalMass > 1e-5) {
+		const float capped = min(totalMass, kMaxFog * 1.5);
+		const float avgTop = sumTop / totalMass;
+		const float avgBot = min(sumBot / totalMass, avgTop - 8.0);
+		const float phase = min(oldC.w + dt, 100.0);
+		OutAny[p] = float4(avgTop * capped, avgBot * capped, capped, phase);
+	} else {
+		OutAny[p] = float4(0.0, 0.0, 0.0, 0.0);
+	}
 }
 )";
 }

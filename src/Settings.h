@@ -342,6 +342,10 @@ namespace Settings
 	inline float fogRefill{ 0.06f };         // 1/s: a hole in the fog fills back in over about 1 / this seconds (0.06: 17 s; measured: a runner's trail back at 0.9 after 24 s, a hit's hole after 38 s)
 	inline float velocityDissipation{ 0.2f };
 	inline float wallSlope{ 1.2f };          // ground rise per unit run that counts as a wall
+	// [Wind] SlopeFlow (2026-12-06): outdoor downhill katabatic buoyancy & shallow-water slope drift along terrain slopes (0 = off, 1 = default, up to 3).
+	inline float slopeFlow{ 1.0f };
+	// [Wind] CliffCascade (2026-12-06): conservative D8 cliff/ledge spillover curtain from upper terrain edges down onto lower ground (0 = off, 0.85 = natural default, up to 3).
+	inline float cliffCascade{ 0.85f };
 	inline int   maxActors{ 32 };
 	inline float actorRadius{ 70.0f };       // 1 m: reach of a body's drag on the air and radius of its push; a body wider than 1.4 m gets its own (WindRules::DragRadius)
 	inline float actorFollow{ 6.0f };        // 1/s: how fast the air at a body takes the body's speed

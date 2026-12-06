@@ -87,6 +87,7 @@ namespace WindField
 	ID3D11Texture2D*          ColumnTexture();   // the two maps' textures, for FogSight's CPU copy (nullptr until ready)
 	ID3D11Texture2D*          UpperTexture();
 	ID3D11ShaderResourceView* ReliefSrv();   // the column height factor - 1 (relief shading) next to ColumnSrv
+	ID3D11ShaderResourceView* CascadeSrv();  // conservative cliff/ledge spillover curtain (topZ*m, botZ*m, m, phase)
 	ID3D11ShaderResourceView* CarrySrv();   // cumulative origin - position displacement (world units)
 	ID3D11ShaderResourceView* VelSrv();     // simulated air velocity (units/s) for churn lift / flow advection
 	ID3D11ShaderResourceView* FlowGradSrv(); // precomputed 2D FlowGradient scalar (R16_FLOAT) for FlowNoise shear guard

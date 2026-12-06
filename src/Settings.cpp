@@ -367,6 +367,8 @@ namespace Settings
 		ReadFloat(L"Wind", L"FogRefill", fogRefill, 0.0f, 5.0f);
 		ReadFloat(L"Wind", L"VelocityDissipation", velocityDissipation, 0.0f, 10.0f);
 		ReadFloat(L"Wind", L"WallSlope", wallSlope, 0.1f, 20.0f);
+		ReadFloat(L"Wind", L"SlopeFlow", slopeFlow, 0.0f, 3.0f);
+		ReadFloat(L"Wind", L"CliffCascade", cliffCascade, 0.0f, 3.0f);
 		ReadInt(L"Wind", L"MaxActors", maxActors, 0, 32);
 		ReadFloat(L"Wind", L"ActorRadius", actorRadius, 10.0f, 1000.0f);
 		ReadFloat(L"Wind", L"ActorFollow", actorFollow, 0.0f, 50.0f);
@@ -553,9 +555,9 @@ namespace Settings
 		logger::info("settings: WorldSize={} Thickness={} Opacity={} ProfileSteepness={}", worldSize, thickness, opacity, profileSteepness);
 		logger::info("settings: Brightness={} SunMix={} ColorSaturation={} FogColorMatch={} FogPower={} FogMax={} ColorSpace={} RaymarchScale={} RaymarchSteps={} ThinFogStart={} GrassCover={} ReliefGain={}",
 			brightness, sunMix, colorSaturation, fogColorMatch, fogPower, fogMax, colorSpace, raymarchScale, raymarchSteps, thinFogStart, grassCover, reliefGain);
-		logger::info("settings: Wind Enable={} Walls={} Resolution={} PressureIterations={} WindScale={} Vorticity={} GustAmount={} WallSlope={} "
+		logger::info("settings: Wind Enable={} Walls={} Resolution={} PressureIterations={} WindScale={} Vorticity={} GustAmount={} WallSlope={} SlopeFlow={} CliffCascade={} "
 					 "SurfaceResponse={}",
-			enableWind, enableWalls, simResolution, pressureIterations, windScale, vorticity, gustAmount, wallSlope, surfaceResponse);
+			enableWind, enableWalls, simResolution, pressureIterations, windScale, vorticity, gustAmount, wallSlope, slopeFlow, cliffCascade, surfaceResponse);
 		logger::info("settings: Wind WindRelax={} VelocityDissipation={} FogRefill={} MaxActors={} ActorRadius={} ActorFollow={} ActorPush={} ActorPushWalk={} "
 					 "ActorPushMinSpeed={} WakeEvaporate={} ActorEddies={} EddyRadiusScale={} FogSampling={}",
 			windRelax, velocityDissipation, fogRefill, maxActors, actorRadius, actorFollow, actorPush, actorPushWalk, actorPushMinSpeed, wakeEvaporate, actorEddies, eddyRadiusScale, fogSampling);

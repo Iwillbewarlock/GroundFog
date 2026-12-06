@@ -384,6 +384,12 @@ namespace Menu
 			Float({ "Vorticity retention", "와도(말림) 유지력" }, "Wind", "Vorticity", Settings::vorticity, 0.0f, 20.0f, "%.2f",
 				{ "Keeps small swirls curling instead of smoothing out (higher = sharper curls).",
 					"생긴 작은 소용돌이가 퍼지지 않고 계속 말려 도는 세기입니다." });
+			Float({ "Downhill slope flow", "경사면 내리막 흐름" }, "Wind", "SlopeFlow", Settings::slopeFlow, 0.0f, 3.0f, "%.2f",
+				{ "Cold outdoor fog gently slides downhill along slopes into hollows and valleys (0 = off, 1 = default).",
+					"야외 안개가 언덕과 비탈 경사를 따라 낮은 골짜기로 흘러내리는 세기입니다 (0 = 끔, 1 = 기본값)." });
+			Float({ "Cliff spillover cascade", "절벽·단차 흘러내림" }, "Wind", "CliffCascade", Settings::cliffCascade, 0.0f, 3.0f, "%.2f",
+				{ "Fog spills over elevated cliff and ledge edges as a falling curtain onto lower ground (0 = off, 1 = default).",
+					"높은 지형·절벽 가장자리에서 아래쪽 지면으로 안개가 폭포처럼 흘러내려 착지하는 세기입니다 (0 = 끔, 1 = 기본값)." });
 
 			Section({ "Actor Push & Wake", "캐릭터 밀어내기·흔적" });
 			Float({ "Actor body radius", "몸통 반응 반경" }, "Wind", "ActorRadius", Settings::actorRadius, 10.0f, 300.0f, "%.0f",

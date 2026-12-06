@@ -550,6 +550,33 @@ namespace IndoorFieldMath
 			}
 		}
 
+		// Upper 4 bits of sideBits (kDropE/N/W/S): one-way downhill spillover drops for indoor cascade (2026-12-06).
+		// Only set across navmesh-connected stairs/steps (kStep/kOpen); never set across kNotAdjacent (even within the
+		// same RoomBound, where interior partition walls can separate floors) or doors -> guarantees zero cross-wall leak.
+		constexpr float kIndoorCascadeMinDrop = 18.0f;
+		for (int j = 0; j < n; ++j) {
+			for (int i = 0; i < n; ++i) {
+				const auto t = static_cast<std::size_t>(j) * static_cast<std::size_t>(n) + static_cast<std::size_t>(i);
+				if (!(a_out.floorZ[t] > -1.0e29f)) continue;
+				for (int s = 0; s < 2; ++s) {   // 0 = East (t -> u), 1 = North (t -> u)
+					const int ni = i + (s == 0 ? 1 : 0);
+					const int nj = j + (s == 1 ? 1 : 0);
+					if (ni >= n || nj >= n) continue;
+					const auto u = static_cast<std::size_t>(nj) * static_cast<std::size_t>(n) + static_cast<std::size_t>(ni);
+					if (!(a_out.floorZ[u] > -1.0e29f)) continue;
+					const float dz = a_out.floorZ[t] - a_out.floorZ[u];
+					if (std::fabs(dz) < kIndoorCascadeMinDrop) continue;
+					const auto r = IndoorNav::Side(a_g, a_choice, a_grid, t, u, 0, kMaxStepUnits);
+					if (r != IndoorNav::SideReason::kStep && r != IndoorNav::SideReason::kOpen) continue;
+					if (dz > 0.0f) {
+						a_out.sideBits[t] |= (s == 0 ? IndoorNav::kDropE : IndoorNav::kDropN);
+					} else {
+						a_out.sideBits[u] |= (s == 0 ? IndoorNav::kDropW : IndoorNav::kDropS);
+					}
+				}
+			}
+		}
+
 		// Precompute OBB caches and Way B replaceable set before baking per-texel mistScale
 		std::vector<MistObbCache> cachedMists;
 		cachedMists.reserve(a_mists.size());

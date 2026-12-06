@@ -1716,7 +1716,7 @@ namespace FogRenderer
 		// low-res march can be read; the caller's StateGuard restores them, ComputeGuard restores the compute
 		// bindings. Debug only.
 		bool RunProbe(ID3D11DeviceContext* a_ctx, float a_phase, ID3D11ShaderResourceView* a_depthSrv, ID3D11ShaderResourceView* a_sceneSrv,
-			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false, bool a_bindSideBits = false, bool a_bindCarry = false)
+			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false, bool a_bindSideBits = false, bool a_bindCarry = false, bool a_bindCascade = false)
 		{
 			const ComputeGuard guard(a_ctx);
 			a_ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1781,7 +1781,17 @@ namespace FogRenderer
 				ID3D11ShaderResourceView* carryIn = WindField::CarrySrv();
 				a_ctx->CSSetShaderResources(24, 1, &carryIn);
 			}
+			ID3D11ShaderResourceView* savedCascade = nullptr;   // t25: cliff/ledge spillover curtain, matching PS
+			if (a_bindCascade) {
+				a_ctx->CSGetShaderResources(25, 1, &savedCascade);
+				ID3D11ShaderResourceView* casIn = WindField::CascadeSrv();
+				a_ctx->CSSetShaderResources(25, 1, &casIn);
+			}
 			a_ctx->Dispatch(1, 1, 1);
+			if (a_bindCascade) {
+				a_ctx->CSSetShaderResources(25, 1, &savedCascade);
+				SafeRelease(savedCascade);
+			}
 			if (a_bindCarry) {
 				a_ctx->CSSetShaderResources(24, 1, &savedCarry);
 				SafeRelease(savedCarry);
@@ -3402,6 +3412,11 @@ namespace FogRenderer
 				rc.fluff2[1] = (indoorNoiseReady && WindField::VelSrv()) ? (rc.flow[3] < 0.5f && WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
 				rc.fluff2[2] = 0.0f;
 				WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
+				const bool indoorCascade = Settings::cliffCascade > 0.0f && WindField::CascadeSrv() != nullptr;
+				rc.cascade[0] = indoorCascade ? Settings::cliffCascade : 0.0f;
+				rc.cascade[1] = 80.0f;    // gentler indoor step/balcony vertical fall noise speed (units/s)
+				rc.cascade[2] = 110.0f;   // indoor corridor-scaled XY curtain noise span (units)
+				rc.cascade[3] = 72.0f;    // indoor Z curtain noise span (units)
 			} else {
 				rc.box[0] = lo - 1.0f;
 				// CSColumn: the low layer's H <= Thickness, scaled by SurfaceResponse, Banks, Hollow, and Fluff reach (LowLayerTop)
@@ -3438,6 +3453,11 @@ namespace FogRenderer
 				rc.stereo[2] = std::clamp(Settings::particleScale, 0.2f, 20.0f);
 				const float cs = std::clamp(Settings::coarseShare, 0.0f, 1.0f);
 				rc.stereo[3] = (std::fabs(cs - 0.6f) < 1e-6f) ? 0.0f : (cs + 2.0f);
+				const bool outdoorCascade = Settings::cliffCascade > 0.0f && WindField::CascadeSrv() != nullptr;
+				rc.cascade[0] = outdoorCascade ? Settings::cliffCascade : 0.0f;
+				rc.cascade[1] = 110.0f;   // vertical cascade noise scroll speed (units/s)
+				rc.cascade[2] = 180.0f;   // XY cascade curtain noise span (units)
+				rc.cascade[3] = 110.0f;   // Z cascade curtain noise span (units)
 				if (CoarseUsable() && g_coarseTop > -1.0e29f) rc.box[1] = std::max(rc.box[1], g_coarseTop + 2.0f);   // wide-valley pool lids
 			}
 			rc.box[2] = a_cb.fluid[2];   // never march further than the field size
@@ -3810,6 +3830,14 @@ namespace FogRenderer
 				ID3D11ShaderResourceView* carryIn = WindField::CarrySrv();
 				a_ctx->PSSetShaderResources(24, 1, &carryIn);
 			}
+			// t25 (CascadeCols), conservative cliff/ledge spillover curtain, saved/restored outside StateGuard.
+			ID3D11ShaderResourceView* savedCascade = nullptr;
+			const bool cascadeBound = rc.cascade[0] > 0.0f && WindField::CascadeSrv() != nullptr;
+			if (cascadeBound) {
+				a_ctx->PSGetShaderResources(25, 1, &savedCascade);
+				ID3D11ShaderResourceView* casIn = WindField::CascadeSrv();
+				a_ctx->PSSetShaderResources(25, 1, &casIn);
+			}
 
 			// AutoBench: each pass timed on its own while a cycle runs (in VR, eye 0 only so each frame yields one per-pass sample)
 			const bool passTimed = timed && g_benchActive && eyeIdx == 0;
@@ -3935,7 +3963,7 @@ namespace FogRenderer
 			}
 			bool probeOk = false;
 			if (probeSlot >= 0) {
-				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound);   // the march the composite reads
+				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound, cascadeBound);   // the march the composite reads
 			}
 
 			// 2. composite onto the scene at full resolution
@@ -4063,7 +4091,11 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(24, 1, &savedCarry);
 				SafeRelease(savedCarry);
 			}
-			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound)) {
+			if (cascadeBound) {
+				a_ctx->PSSetShaderResources(25, 1, &savedCascade);
+				SafeRelease(savedCascade);
+			}
+			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound, cascadeBound)) {
 				a_ctx->CopyResource(g_probeStaging[probeSlot], g_probeBuf);
 				if (g_probeMeta[probeSlot].sweepStep >= 0) {
 					g_sweep.probed = true;   // this step's probe is submitted

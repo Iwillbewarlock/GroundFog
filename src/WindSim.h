@@ -65,6 +65,8 @@ public:
 	// for the composite's relief shading.
 	[[nodiscard]] ID3D11ShaderResourceView* ReliefSrv() const { return _relief.srv; }
 	[[nodiscard]] ID3D11Texture2D*          ReliefTexture() const { return _relief.tex; }
+	[[nodiscard]] ID3D11ShaderResourceView* CascadeSrv() const { return _cascade[_cascadeCur].srv; }
+	[[nodiscard]] ID3D11Texture2D*          CascadeTexture() const { return _cascade[_cascadeCur].tex; }
 
 	// Fog columns for the raymarch from the current fog field and the height texture (see CSColumn).
 	// a_place: PlacementRules grid at the height texture's size (nullptr = none); a_placeParams: PlaceCB
@@ -115,6 +117,8 @@ private:
 		kIndoorLand,
 		kColumn,
 		kFlowGrad,
+		kCascadeMap,
+		kCascadeStep,
 		kKernelCount
 	};
 
@@ -127,6 +131,7 @@ private:
 		std::array<float, 4>      heightGrid{};
 		float                     heightSize{ 0.0f };
 		float                     wallSlope{ 0.0f };
+		float                     cascadeMinDrop{ 0.0f };
 		bool operator==(const LandCacheKey&) const = default;
 	};
 
@@ -154,10 +159,15 @@ private:
 	Target              _relief{};     // R16: column height factor - 1 (CSColumn OutRelief)
 	Target              _flowGrad{};   // R16: precomputed 2D FlowGradient scalar (CSFlowGrad -> Raymarch t22)
 	Target              _landCache{};  // R32G32B32A32: cached ground/known, hollow, flat, wallFade (CSLandCache -> CSColumn)
+	Target              _cascadeMap{}; // R32G32: static D8 steepest-descent code (dir + 16*role) and dropZ (CSCascadeMap)
+	Target              _cascade[2]{}; // R32G32B32A32: pre-multiplied (topZ*m, botZ*m, m, phase) cliff spillover curtain
 	LandCacheKey        _landKey{};
 	bool                _landCacheValid{ false };
 	LandCacheKey        _wallKey{};
 	bool                _wallCacheValid{ false };
+	LandCacheKey        _cascadeMapKey{};
+	bool                _cascadeMapValid{ false };
+	bool                _cascadeDirty{ false };
 	bool                _indoorLandReady{ false };
 	std::uint64_t       _landCacheHits{ 0 };
 	std::uint64_t       _landCacheMisses{ 0 };
@@ -166,6 +176,7 @@ private:
 	int                 _velCur{ 0 };
 	int                 _fogCur{ 0 };
 	int                 _carryCur{ 0 };
+	int                 _cascadeCur{ 0 };
 	int                 _pressureCur{ 0 };
 	int                 _res{ 0 };
 	int                 _fogSampling{ 0 };

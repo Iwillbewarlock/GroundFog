@@ -19,7 +19,8 @@ namespace
 	}
 
 	constexpr const char* kEntries[] = { "CSShift", "CSWall", "CSCurl", "CSForce", "CSAdvectVel", "CSDivergence",
-		"CSPressure", "CSSubtract", "CSAdvectFog", "CSAdvectCarryFwd", "CSAdvectCarry", "CSLandCache", "CSIndoorLand", "CSColumn", "CSFlowGrad" };
+		"CSPressure", "CSSubtract", "CSAdvectFog", "CSAdvectCarryFwd", "CSAdvectCarry", "CSLandCache", "CSIndoorLand", "CSColumn", "CSFlowGrad",
+		"CSCascadeMap", "CSCascadeStep" };
 
 	constexpr UINT kSrvSlots = ComputeGuard::kSrvSlots;
 	constexpr UINT kUavSlots = ComputeGuard::kUavSlots;
@@ -108,7 +109,8 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 		ok = CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _vel[i]) &&
 		     CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _carry[i]) &&
 		     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _fog[i]) &&  // rho, delta; fp16 rounds away slow recovery
-		     CreateTarget(a_device, DXGI_FORMAT_R32_FLOAT, _pressure[i]);
+		     CreateTarget(a_device, DXGI_FORMAT_R32_FLOAT, _pressure[i]) &&
+		     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _cascade[i]);
 	}
 	ok = ok && CreateTarget(a_device, DXGI_FORMAT_R32_FLOAT, _div) &&
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _curl) &&
@@ -118,22 +120,29 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _relief) &&   // typed R16 UAV, as _wall and _curl
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _flowGrad) && // precomputed 2D FlowGradient scalar
 	     CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _carryHat) &&
-	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _landCache);
+	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _landCache) &&
+	     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _cascadeMap);
 	if (!ok) {
 		a_error = "texture, buffer or sampler creation failed";
 		Release();
 		return false;
 	}
-	// Carry has a defined rest state even before the caller's first Reset().
+	// Carry and Cascade have defined rest states even before the caller's first Reset().
 	ID3D11DeviceContext* ctx = nullptr;
 	a_device->GetImmediateContext(&ctx);
 	const float zero[4]{ 0, 0, 0, 0 };
 	for (auto& t : _carry) ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
 	ctx->ClearUnorderedAccessViewFloat(_carryHat.uav, zero);
+	for (auto& t : _cascade) ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+	const float noMap[4]{ 15.0f, 0.0f, 0.0f, 0.0f };
+	ctx->ClearUnorderedAccessViewFloat(_cascadeMap.uav, noMap);
 	SafeRelease(ctx);
 	_carryCur = 0;
+	_cascadeCur = 0;
 	_landCacheValid = false;
 	_wallCacheValid = false;
+	_cascadeMapValid = false;
+	_cascadeDirty = false;
 	_indoorLandReady = false;
 	_landCacheHits = 0;
 	_landCacheMisses = 0;
@@ -163,8 +172,13 @@ void WindSim::Release()
 	ReleaseTarget(_relief);
 	ReleaseTarget(_flowGrad);
 	ReleaseTarget(_landCache);
+	ReleaseTarget(_cascadeMap);
+	for (auto& t : _cascade) ReleaseTarget(t);
+	_cascadeCur = 0;
 	_landCacheValid = false;
 	_wallCacheValid = false;
+	_cascadeMapValid = false;
+	_cascadeDirty = false;
 	_indoorLandReady = false;
 	_ready = false;
 	++_colRevision;
@@ -196,9 +210,13 @@ void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 		a_ctx->ClearUnorderedAccessViewFloat(_carry[i].uav, zero);
 		a_ctx->ClearUnorderedAccessViewFloat(_pressure[i].uav, zero);
 		a_ctx->ClearUnorderedAccessViewFloat(_fog[i].uav, fog);
+		a_ctx->ClearUnorderedAccessViewFloat(_cascade[i].uav, zero);
 	}
 	a_ctx->ClearUnorderedAccessViewFloat(_carryHat.uav, zero);
 	_carryCur = 0;
+	_cascadeCur = 0;
+	const float noMap[4]{ 15.0f, 0.0f, 0.0f, 0.0f };
+	a_ctx->ClearUnorderedAccessViewFloat(_cascadeMap.uav, noMap);
 	a_ctx->ClearUnorderedAccessViewFloat(_div.uav, zero);
 	a_ctx->ClearUnorderedAccessViewFloat(_curl.uav, zero);
 	a_ctx->ClearUnorderedAccessViewFloat(_wall.uav, zero);
@@ -208,6 +226,8 @@ void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 	a_ctx->ClearUnorderedAccessViewFloat(_flowGrad.uav, zero);
 	_landCacheValid = false;
 	_wallCacheValid = false;
+	_cascadeMapValid = false;
+	_cascadeDirty = false;
 	_indoorLandReady = false;
 	++_colRevision;
 }
@@ -312,9 +332,13 @@ void WindSim::Shift(ID3D11DeviceContext* a_ctx, int a_sx, int a_sy)
 	ShiftOne(a_ctx, _fog, _fogCur, { 1, 0, 0, 0 });   // rho 1, delta 0 (w must stay 0: fill, not edge copy); pressure is not carried between frames
 	// Offsets are world-space differences: copy them exactly, with zero on newly exposed cells.
 	ShiftOne(a_ctx, _carry, _carryCur, { 0, 0, 0, 0 });
+	if (_cascadeDirty) {
+		ShiftOne(a_ctx, _cascade, _cascadeCur, { 0, 0, 0, 0 });
+	}
 	_lastCb.shift[0] = _lastCb.shift[1] = 0.0f;
 	_landCacheValid = false;
 	_wallCacheValid = false;
+	_cascadeMapValid = false;
 }
 
 void WindSim::UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_floorZ,
@@ -340,6 +364,12 @@ void WindSim::UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::Si
 	_indoorLandReady = true;
 	_landCacheValid = false;   // force outdoor CSLandCache / CSWall rebuild if we later return outdoors
 	_wallCacheValid = false;
+	_cascadeMapValid = false;
+	if (_cascadeDirty) {
+		const float zero[4]{ 0, 0, 0, 0 };
+		for (auto& t : _cascade) a_ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+		_cascadeDirty = false;
+	}
 }
 
 void WindSim::Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
@@ -369,8 +399,11 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		_lastCb.heightGrid[3] = (!indoor && a_heights) ? _lastCb.heightGrid[3] : 0.0f;
 		a_ctx->UpdateSubresource(_cb, 0, nullptr, &_lastCb, 0, 0);
 
-		// Outdoor walls: heights, grid, and wallSlope do not change between substeps or frames with the same heightRev.
-		// Indoor mode populates _wall once via UpdateIndoorLand() and skips CSWall here.
+		// Outdoor walls, land cache (when slope flow or cliff cascade is active), and static D8 cascade map.
+		// Indoor mode populates _wall/_landCache once via UpdateIndoorLand() and builds its step/balcony cascade map from SideBits bits 4..7.
+		const bool wantSlope = !indoor && a_heights != nullptr && _lastCb.heightGrid[3] > 0.5f && _lastCb.slopeP[0] > 0.0f;
+		const bool wantCascade = _lastCb.slopeP[1] > 0.0f &&
+		                         (indoor ? (_indoorLandReady && a_sideBits != nullptr) : (a_heights != nullptr && _lastCb.heightGrid[3] > 0.5f));
 		if (s == 0 && !indoor) {
 			LandCacheKey wkey{};
 			wkey.heights = a_heights;
@@ -393,6 +426,59 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 			} else {
 				++_wallCacheHits;
 			}
+			if (wantSlope || wantCascade) {
+				const bool landHit = _landCacheValid && a_heightRev != 0 && wkey == _landKey;
+				if (!landHit) {
+					srv(6, a_heights);
+					uav(4, _landCache.uav);
+					Run(a_ctx, kLandCache);
+					_landKey = wkey;
+					_landCacheValid = (a_heightRev != 0);
+					++_landCacheMisses;
+				} else {
+					++_landCacheHits;
+				}
+			}
+			if (wantCascade) {
+				LandCacheKey ckey = wkey;
+				ckey.cascadeMinDrop = _lastCb.slopeP[3];
+				const bool cmapHit = _cascadeMapValid && a_heightRev != 0 && ckey == _cascadeMapKey;
+				if (!cmapHit) {
+					srv(4, _wall.srv);
+					srv(7, _landCache.srv);
+					uav(5, _cascadeMap.uav);
+					Run(a_ctx, kCascadeMap);
+					_cascadeMapKey = ckey;
+					_cascadeMapValid = (a_heightRev != 0);
+				}
+			} else if (_cascadeDirty) {
+				const float zero[4]{ 0, 0, 0, 0 };
+				for (auto& t : _cascade) a_ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+				_cascadeDirty = false;
+			}
+		} else if (s == 0 && indoor) {
+			if (wantCascade) {
+				LandCacheKey ckey{};
+				ckey.heights = a_sideBits;
+				ckey.heightRev = a_heightRev;
+				ckey.res = _res;
+				for (std::size_t i = 0; i < 4; ++i) ckey.grid[i] = _lastCb.grid[i];
+				ckey.cascadeMinDrop = _lastCb.slopeP[3];
+				const bool cmapHit = _cascadeMapValid && ckey == _cascadeMapKey;
+				if (!cmapHit) {
+					srv(4, _wall.srv);
+					srv(7, _landCache.srv);
+					srv(10, a_sideBits);
+					uav(5, _cascadeMap.uav);
+					Run(a_ctx, kCascadeMap);
+					_cascadeMapKey = ckey;
+					_cascadeMapValid = true;
+				}
+			} else if (_cascadeDirty) {
+				const float zero[4]{ 0, 0, 0, 0 };
+				for (auto& t : _cascade) a_ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+				_cascadeDirty = false;
+			}
 		}
 
 		// curl
@@ -404,8 +490,12 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		uav(2, _curl.uav);
 		Run(a_ctx, kCurl);
 
-		// forces
+		// forces (outdoor katabatic buoyancy reads InFog t1 and _landCache t7 when SlopeFlow > 0)
 		srv(0, _vel[_velCur].srv);
+		if (wantSlope) {
+			srv(1, _fog[_fogCur].srv);
+			srv(7, _landCache.srv);
+		}
 		srv(4, _wall.srv);
 		srv(5, _curl.srv);
 		if (indoor) srv(10, a_sideBits);
@@ -457,14 +547,34 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		Run(a_ctx, kSubtract);
 		_velCur = 1 - _velCur;
 
-		// advect fog with the projected velocity
+		// Conservative cliff cascade step (reads the exact same pre-step _fog[_fogCur] & _cascade[_cascadeCur] snapshots as CSAdvectFog).
+		if (wantCascade) {
+			srv(1, _fog[_fogCur].srv);
+			srv(4, _wall.srv);
+			srv(7, _landCache.srv);
+			srv(8, _cascade[_cascadeCur].srv);
+			srv(9, _cascadeMap.srv);
+			uav(4, _cascade[1 - _cascadeCur].uav);
+			Run(a_ctx, kCascadeStep);
+			_cascadeDirty = true;
+		}
+
+		// advect fog with the projected velocity (and optional downhill drift / conservative cascade coupling)
 		srv(0, _vel[_velCur].srv);
 		srv(1, _fog[_fogCur].srv);
 		srv(4, _wall.srv);
+		if (wantSlope || wantCascade) srv(7, _landCache.srv);
+		if (wantCascade) {
+			srv(8, _cascade[_cascadeCur].srv);
+			srv(9, _cascadeMap.srv);
+		}
 		if (indoor) srv(10, a_sideBits);
 		uav(1, _fog[1 - _fogCur].uav);
 		Run(a_ctx, kAdvectFog);
 		_fogCur = 1 - _fogCur;
+		if (wantCascade) {
+			_cascadeCur = 1 - _cascadeCur;
+		}
 
 		// Two-pass Selle 2008 MacCormack Carry: once per frame on the final projected velocity (uses full frame dt via Shift.z).
 		// Runs indoors (default) and outdoors when requested (a_wantCarry); never writes velocity or fog.
@@ -472,6 +582,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 			srv(0, _vel[_velCur].srv);
 			srv(1, _carry[_carryCur].srv);
 			srv(4, _wall.srv);
+			if (wantSlope) srv(7, _landCache.srv);
 			if (indoor) srv(10, a_sideBits);
 			uav(0, _carryHat.uav);
 			Run(a_ctx, kAdvectCarryFwd);
@@ -479,6 +590,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 			srv(0, _vel[_velCur].srv);
 			srv(1, _carry[_carryCur].srv);
 			srv(4, _wall.srv);
+			if (wantSlope) srv(7, _landCache.srv);
 			if (indoor) srv(10, a_sideBits);
 			srv(11, _carryHat.srv);
 			uav(0, _carry[1 - _carryCur].uav);

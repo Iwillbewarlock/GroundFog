@@ -68,7 +68,7 @@ Offline tools in `tools/offline` (none of them needs the game):
   columns; `RaymarchShaders.h` is the march and the composite; `PlacementRules.h`, `RegionRules.h`,
   `WorldspaceRules.h`, `WeatherRules.h` and `FogConditions.h` decide where and when fog forms; `Hooks.cpp` and
   `CallScan.cpp` find the draw points.
-- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 45 files) as shipped.
+- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 49 files) as shipped.
 - `extern/CommonLibSSE-NG` submodule (alandtse/CommonLibVR, v16.1.0).
 
 ## License

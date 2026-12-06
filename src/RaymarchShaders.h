@@ -65,9 +65,10 @@ namespace RaymarchShaders
 		float body[4];          // x = BodyProfile (Settings::bodyProfile, 2 since 0.4.2, 0 = the 0.4.1 cut; ProfileSpan), y = 1: far fog from half-res pass (FarFogHalfRes), z = indoorMode (1 = indoor point-load/cap/mask), w = indoorDarkAlphaCap
 		float indoor[4];        // indoor 1a (DESIGN-indoor-1a-draw.md section 4): x = floorFloor working-space (>0 Style 3 lower 35%, <0 Style 2 full layer, 0 Style 1), y = indoorRes (N), z = 1 if IndoorLightMask (t21) bound, w = indoorFade (0..1)
 		float stereo[4];        // x = eyeX (left pixel of the scene area in the target: 0 on SE/AE and VR left eye, eye width on VR right eye), y = 1 if IndoorSideBits (t23) bound, z = indoor upper haze active (Style 2) OR outdoor ParticleScale (0 = 1.0), w = indoor wisp strength OR outdoor CoarseShare encoded as 2 + share (0 = exact 0.6/0.4)
+		float cascade[4];       // cliff/ledge spillover curtain (2026-12-06): x = strength (0 = off / unbound), y = vertical fall noise speed (units/s), z = XY noise span (units), w = Z noise span (units)
 	};
 	inline constexpr int kMaxTubes = 24;   // = Streaks::kMaxRows and MAX_TUBES in the shader
-	static_assert(sizeof(RayCB) == 16 * (85 + 2 * kMaxTubes));
+	static_assert(sizeof(RayCB) == 16 * (86 + 2 * kMaxTubes));
 	inline constexpr int kMaxLocalLights = 16;
 
 	inline constexpr float kUpperSteepnessCpp = 1.0f;   // the HLSL kUpperSteepness (the tall layer's profile)
@@ -119,6 +120,7 @@ cbuffer RayCB : register(b0)
 	float4 Body;           // x = BodyProfile (0 = the cut exponential of 0.4.1; 1 = roxorvic's soft top; 2 = the far tier's profile, the default), y = FarFogHalfRes, z = indoorMode, w = indoorDarkAlphaCap
 	float4 IndoorP;        // indoor 1a: x = floorFloor (>0 lower 35%, <0 full layer), y = indoorRes, z = IndoorLightMask bound, w = indoorFade
 	float4 Stereo;         // x = eyeX (target X offset of this eye's scene area; 0 on SE/AE and VR left eye), y = 1 if IndoorSideBits (t23) bound, z = indoor upper haze OR outdoor ParticleScale, w = indoor wisp strength OR outdoor CoarseShare (2+share)
+	float4 CascadeP;       // cliff/ledge spillover curtain: x = strength (0 = off / unbound), y = fall noise speed (units/s), z = XY noise span, w = Z noise span
 };
 
 static const float kUnitsPerMetre = 70.0;
@@ -273,7 +275,8 @@ Texture2D<float2> NoiseCorr  : register(t18);  // FlowNoise: the bound volume's 
 Texture2D<uint>   IndoorLightMask : register(t21);   // indoor 1a: N x N R16_UINT per-texel 16-light visibility mask (read when Body.z > 0.5 && IndoorP.z > 0.5)
 Texture2D<float>  FlowGrad        : register(t22);   // precomputed 2D FlowGradient scalar (R16_FLOAT, CSFlowGrad; read when Fluff2.y > 1.5)
 Texture2D<uint>   IndoorSideBits  : register(t23);   // indoor 1a: N x N R8_UINT 4-bit face block (0=E, 1=N, 2=W, 3=S; read when Body.z > 0.5 && Stereo.y > 0.5)
-Texture2D<float2> CarryCols       : register(t24);   // indoor cumulative origin - position displacement (world units)
+Texture2D<float2> CarryCols       : register(t24);   // indoor/outdoor cumulative origin - position displacement (world units)
+Texture2D<float4> CascadeCols     : register(t25);   // conservative cliff/ledge spillover curtain: (topZ*m, botZ*m, m, phase); read when CascadeP.x > 0
 SamplerState      LinearClamp : register(s0);
 SamplerComparisonState ShadowCmp : register(s1);      // less-equal comparison, linear
 SamplerState      LinearWrap  : register(s2);  // wrapping linear sampler for NoiseVol
@@ -436,6 +439,24 @@ float2 SampleIndoorUpper(IndoorTap a_tap)
 		}
 	}
 	return outU;
+}
+
+float4 SampleIndoorCascade(IndoorTap a_tap)
+{
+	float4 outC = float4(0.0, 0.0, 0.0, 0.0);
+	if (a_tap.wFloor > 1e-6) {
+		[branch] if (!IndoorSideBitsOn()) {
+			outC = CascadeCols.Load(int3(a_tap.c0, 0));
+		} else {
+			const float4 c0 = CascadeCols.Load(int3(a_tap.c0, 0));
+			const float4 c1 = CascadeCols.Load(int3(a_tap.c1, 0));
+			const float4 c2 = CascadeCols.Load(int3(a_tap.c2, 0));
+			const float4 c3 = CascadeCols.Load(int3(a_tap.c3, 0));
+			const float4 sum = a_tap.passW.x * c0 + a_tap.passW.y * c1 + a_tap.passW.z * c2 + a_tap.passW.w * c3;
+			outC = (sum / a_tap.wFloor) * a_tap.q;
+		}
+	}
+	return outC;
 }
 
 float4 ReadColumns(float2 a_cuv)
@@ -943,6 +964,42 @@ float BillowShadeSpan(float a_hBillow, float a_billowTop, float a_H, float a_a, 
 {
 	const float hB = max(a_hBillow, a_H);
 	return a_billowTop > hB ? ProfileSpan(hB, a_billowTop, a_billowTop, a_a, a_shape) : 0.0;
+}
+
+// Optical depth of a cliff/ledge spillover curtain (CascadeCols t25: pre-multiplied topZ*m, botZ*m, m, phase) over the
+// world-Z span [a_za, a_zb] of a ray step. Conserves total optical mass across arbitrary drop heights (meanRho = W / span)
+// and scrolls 3D noise downward (-Z) so the curtain visibly cascades over cliff edges without altering the OFF path.
+float CascadeLayerTau(float3 a_world, float4 a_cas, float a_za, float a_zb, float a_stepLen, float a_dz, out float a_bright)
+{
+	a_bright = 0.7;
+	if (!(a_cas.z > 1e-4) || !(CascadeP.x > 0.0)) return 0.0;
+	const float topZ = a_cas.x / a_cas.z;
+	const float botZ = a_cas.y / a_cas.z;
+	const float span = max(topZ - botZ, 12.0);
+	float       ovFrac = 0.0;
+	float       zMid = 0.5 * (a_za + a_zb);
+	if (abs(a_dz) > 1e-3) {
+		const float ovLo = max(min(a_za, a_zb), botZ);
+		const float ovHi = min(max(a_za, a_zb), topZ);
+		if (!(ovHi > ovLo)) return 0.0;
+		ovFrac = saturate((ovHi - ovLo) / abs(a_dz));
+		zMid = 0.5 * (ovLo + ovHi);
+	} else {
+		if (zMid < botZ || zMid > topZ) return 0.0;
+		ovFrac = 1.0;
+	}
+	const float uH = saturate((zMid - botZ) / span);
+	const float edgeFade = lerp(0.55, 1.0, smoothstep(0.0, 0.16, uH)) * (1.0 - smoothstep(0.84, 1.0, uH));
+	float       nMul = 1.0;
+	[branch] if (Fluff2.x > 0.5) {
+		const float3 nw = float3(a_world.xy / max(CascadeP.z, 16.0), (a_world.z + FarN.z * CascadeP.y) / max(CascadeP.w, 16.0));
+		const float2 cn = NoiseVol.SampleLevel(LinearWrap, nw, 0);
+		nMul = lerp(0.45, 1.65, 0.65 * cn.x + 0.35 * cn.y);
+	}
+	const float wEq = a_cas.z * (max(Fluff.z, 32.0) / kUnitsPerMetre) * min(CascadeP.x, 3.0);
+	const float meanRho = wEq / max(span / kUnitsPerMetre, 0.5);
+	a_bright = lerp(0.35, 1.0, uH);
+	return FogP.x * meanRho * edgeFade * nMul * (a_stepLen * ovFrac / kUnitsPerMetre);
 }
 
 // Optical depth of one column layer (height H, optical thickness W, profile steepness a, shape a_shape: BodyShape() for
@@ -1767,6 +1824,7 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 	const float3 origin = PosAdjust.xyz + eye;
 	const bool   fluffOn = Fluff.x > 0.0;
 	const bool   skyShadeOn = Fluff.y > 0.0;
+	const bool   cascadeOn = CascadeP.x > 0.0;
 	float transmit = 1.0;
 	float sumWeight = 0.0;
 	float sumBright = 0.0;
@@ -1793,54 +1851,70 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 		float2       up;
 		IndoorTap    tap;
 		ReadColumnsPair(cuv, col, up, tap);
-		if (col.w < (IsIndoor() ? 1e-4 : 0.05)) continue;
-		const float ground = col.z / col.w;
+		float4 cas = float4(0.0, 0.0, 0.0, 0.0);
+		[branch] if (cascadeOn) {
+			cas = IsIndoor() ? SampleIndoorCascade(tap) : CascadeCols.SampleLevel(LinearClamp, cuv, 0);
+		}
+		const bool hasCol = col.w >= (IsIndoor() ? 1e-4 : 0.05);
+		const bool hasCas = cascadeOn && cas.z > 1e-4;
+		if (!hasCol && !hasCas) continue;
+		const float ground = hasCol ? (col.z / col.w) : (cas.y / max(cas.z, 1e-5));
 		const float ha = origin.z + dir.z * ta - ground;
 		const float hb = ha + dz;
 		const float h = world.z - ground;
 		// Low layer and tall layer marched as two columns over the same ground, their optical depths added.
-		float       lowTop = col.x;
-		float       billowTop = col.x;   // BillowShade: the fluff top without the churn lift
-		float       tauLow;
-		if (fluffOn) {
-			float       wispT, bodyPlain;
-			float       tauB = FluffLayerTau(world, cuv, tap, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, lowTop, wispT, bodyPlain, billowTop);
-			[branch] if (gTubeN > 0) {
-				// the body cut by its own (stretched) profile, the wisps by the share of the step inside the tubes
-				if (bodyPlain > 1e-6) tauB *= 1.0 - saturate(TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen, shape) / bodyPlain);
-				// the share of the wisps' own part of the step (their height band as a span of t) inside the tubes
-				const float wTopB = FluffWispTop(lowTop, col.x);
-				float       wa = ta, wb = tb;
-				if (abs(hb - ha) > 1e-3) {
-					const float f0 = saturate((lowTop - ha) / (hb - ha)), f1 = saturate((wTopB - ha) / (hb - ha));
-					wa = ta + min(f0, f1) * (tb - ta);
-					wb = ta + max(f0, f1) * (tb - ta);
+		float       lowTop = hasCol ? col.x : 1.0;
+		float       billowTop = lowTop;   // BillowShade: the fluff top without the churn lift
+		float       tauLow = 0.0;
+		float       upH = 0.0;
+		float       tauUp = 0.0;
+		if (hasCol) {
+			if (fluffOn) {
+				float       wispT, bodyPlain;
+				float       tauB = FluffLayerTau(world, cuv, tap, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, lowTop, wispT, bodyPlain, billowTop);
+				[branch] if (gTubeN > 0) {
+					// the body cut by its own (stretched) profile, the wisps by the share of the step inside the tubes
+					if (bodyPlain > 1e-6) tauB *= 1.0 - saturate(TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen, shape) / bodyPlain);
+					// the share of the wisps' own part of the step (their height band as a span of t) inside the tubes
+					const float wTopB = FluffWispTop(lowTop, col.x);
+					float       wa = ta, wb = tb;
+					if (abs(hb - ha) > 1e-3) {
+						const float f0 = saturate((lowTop - ha) / (hb - ha)), f1 = saturate((wTopB - ha) / (hb - ha));
+						wa = ta + min(f0, f1) * (tb - ta);
+						wb = ta + max(f0, f1) * (tb - ta);
+					}
+					wispT *= 1.0 - TubeLenShare(wa, max(wb, wa + 1e-3));
 				}
-				wispT *= 1.0 - TubeLenShare(wa, max(wb, wa + 1e-3));
-			}
-			const float tauF = tauB + wispT;
-			if (Fluff.x < 1.0) {
-				float tauP = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
-				tauP -= TubeCut(tauP, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
-				tauLow = lerp(tauP, tauF, Fluff.x);
+				const float tauF = tauB + wispT;
+				if (Fluff.x < 1.0) {
+					float tauP = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
+					tauP -= TubeCut(tauP, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
+					tauLow = lerp(tauP, tauF, Fluff.x);
+				} else {
+					tauLow = tauF;
+				}
 			} else {
-				tauLow = tauF;
+				tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
+				tauLow -= TubeCut(tauLow, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
 			}
-		} else {
-			tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
-			tauLow -= TubeCut(tauLow, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
+			upH = up.x / col.w;   // H was stored x known, as the ground
+			tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz, 0.0);
+			tauUp -= TubeCut(tauUp, ta, tb, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen, 0.0);
 		}
-		const float upH = up.x / col.w;   // H was stored x known, as the ground
-		float       tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz, 0.0);
-		tauUp -= TubeCut(tauUp, ta, tb, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen, 0.0);
-		const float tau = tauLow + tauUp;
+		float brightCas = 0.7;
+		float tauCas = 0.0;
+		[branch] if (hasCas) {
+			const float za = origin.z + dir.z * ta;
+			tauCas = CascadeLayerTau(world, cas, za, za + dz, stepLen, dz, brightCas);
+		}
+		const float tau = tauLow + tauUp + tauCas;
 		if (tau <= 0.0) continue;
 		// Brightness = height fraction h / H in each layer (0 at the ground, 1 at its top); ColorLow and ColorHigh set the range.
 		const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(lowTop, 1.0)) / max(lowTop, 1.0);
 		const float brightUp = clamp(0.5 * (ha + hb), 0.0, max(upH, 1.0)) / max(upH, 1.0);
-		float       baseBright = (tauLow * brightLow + tauUp * brightUp) / tau;
+		float       baseBright = (tauLow * brightLow + tauUp * brightUp + tauCas * brightCas) / tau;
 		float       skyShade = 1.0;
-		[branch] if (skyShadeOn) {
+		[branch] if (skyShadeOn && hasCol) {
 			// Sky self-shadowing using undisturbed (settled) depth so wakes stay shaded like surrounding fog (roxorvic 4c).
 			const float hRep = SunRepHeight(ha, hb, max(col.x, upH));
 			const float wSettled = col.y * SettledRatio(cuv);
@@ -1863,11 +1937,11 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 				}
 			}
 			skyShade = exp(-Fluff.y * tauAbove);
-			baseBright = skyShade;
+			baseBright = (tauLow + tauUp) > 0.0 ? ((tauLow + tauUp) * skyShade + tauCas * brightCas) / tau : brightCas;
 		}
 		const float absorbed = transmit * (1.0 - exp(-tau));
 		sumWeight += absorbed;
-		[branch] if (SunShadowP.x > 0.0) {
+		[branch] if (SunShadowP.x > 0.0 && hasCol) {
 			const float sunB = SunFieldBright(baseBright, cuv, ha, hb, max(col.x, upH));
 			sumBright += absorbed * sunB;   // with SkySelfShade, baseBright (the unlit share) is already the sky shade: not again
 			                                  // (it was x lerp(0.6, 1, skyShade) as well: twice; reviewer 2026-11-21)

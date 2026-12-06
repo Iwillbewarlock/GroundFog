@@ -3011,6 +3011,329 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 		SafeRelease(hSrv);
 		SafeRelease(hTex);
 	}
+
+	// Outdoor downhill slope flow (SlopeFlow) and conservative D8 cliff/ledge spillover cascade (CliffCascade) checks:
+	//  1. Calm-air single cliff band (5 texels wide, 260u drop): mass conservation (sum(non-wall rho + cascade) within 1%),
+	//     non-negativity, crest depletion, cliff-band curtain (topZ > botZ + 8), and lower-floor landing (rho > 1.02).
+	//  2. Gentle hillside (slope 0.25, calm air, SlopeFlow=1): non-zero downhill velocity survives incompressible projection.
+	//  3. OFF mode (slopeP = {0,0,...}): cascade texture stays identically zero.
+	void TestOutdoorCascade(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim)
+	{
+		// Build a 1D-profile height texture with a 260u plateau (x < 28), steep cliff band (28..32), and low plain (x > 32)
+		auto makeStepHeights = [&](const std::vector<float>& a_h, ID3D11Texture2D*& a_tex) -> ID3D11ShaderResourceView* {
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = td.Height = static_cast<UINT>(kRes);
+			td.MipLevels = td.ArraySize = 1;
+			td.Format = DXGI_FORMAT_R32_FLOAT;
+			td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_DEFAULT;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA init{ a_h.data(), static_cast<UINT>(kRes * sizeof(float)), 0 };
+			if (FAILED(a_dev->CreateTexture2D(&td, &init, &a_tex))) return nullptr;
+			ID3D11ShaderResourceView* srv = nullptr;
+			if (FAILED(a_dev->CreateShaderResourceView(a_tex, nullptr, &srv))) {
+				SafeRelease(a_tex);
+				return nullptr;
+			}
+			return srv;
+		};
+
+		// 1. Cliff spillover conservation + transport + landing (calm air, FogRefill = 0)
+		{
+			std::vector<float> h(kRes * kRes, 0.0f);
+			for (int y = 0; y < kRes; ++y) {
+				for (int x = 0; x < kRes; ++x) {
+					float z = 0.0f;
+					if (x <= 27) z = 260.0f;
+					else if (x == 28) z = 205.0f;
+					else if (x == 29) z = 145.0f;
+					else if (x == 30) z = 85.0f;
+					else if (x == 31) z = 25.0f;
+					else z = 0.0f;
+					h[static_cast<std::size_t>(y * kRes + x)] = z;
+				}
+			}
+			ID3D11Texture2D* hTex = nullptr;
+			auto*            hSrv = makeStepHeights(h, hTex);
+			auto             cb = BaseCB(32.0f);
+			cb.time[0] = 1.0f / 30.0f;
+			cb.wind[0] = cb.wind[1] = 0.0f;
+			cb.gust[0] = 0.0f;
+			cb.gust[2] = 0.0f;   // FogRefill = 0 for strict mass conservation check
+			cb.counts[2] = 1.2f; // WallSlope
+			cb.counts[3] = 0.0f; // uniform equilibrium
+			cb.heightGrid[0] = cb.grid[0];
+			cb.heightGrid[1] = cb.grid[1];
+			cb.heightGrid[2] = 32.0f;
+			cb.heightGrid[3] = 1.0f;
+			cb.shift[3] = static_cast<float>(kRes);
+
+			// OFF check first
+			cb.slopeP[0] = 0.0f;
+			cb.slopeP[1] = 0.0f;
+			cb.slopeP[2] = 126.0f;
+			cb.slopeP[3] = 20.0f;
+			a_sim.Reset(a_ctx);
+			a_sim.Step(a_ctx, cb, hSrv, 8, nullptr, 1001);
+			const auto offCasM = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 2);
+			float      offMax = 0.0f;
+			for (float v : offCasM) offMax = std::max(offMax, std::fabs(v));
+			Check(offMax == 0.0f, "cascade OFF leaves CascadeTexture identically zero", "max=" + std::to_string(offMax));
+
+			// ON check: 90 steps (3.0 s)
+			cb.slopeP[1] = 1.0f;
+			a_sim.Reset(a_ctx);
+			// Step once with cascade OFF just to read wall mask for initial non-wall count
+			double initialMass = 0.0;
+			{
+				auto cbInit = cb;
+				cbInit.slopeP[1] = 0.0f;
+				a_sim.Step(a_ctx, cbInit, hSrv, 4, nullptr, 1002);
+				const auto walls = Read(a_dev, a_ctx, a_sim.WallTexture(), 1, 0);
+				for (float w : walls) {
+					if (w < 0.5f) initialMass += 1.0;
+				}
+			}
+			a_sim.Reset(a_ctx);
+			for (int s = 0; s < 90; ++s) {
+				cb.time[1] += cb.time[0];
+				a_sim.Step(a_ctx, cb, hSrv, 8, nullptr, 1003);
+			}
+			const auto walls = Read(a_dev, a_ctx, a_sim.WallTexture(), 1, 0);
+			const auto rho = Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0);
+			const auto casTopW = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 0);
+			const auto casBotW = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 1);
+			const auto casMass = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 2);
+			const bool allFin = AllFinite(rho) && AllFinite(casTopW) && AllFinite(casBotW) && AllFinite(casMass);
+			float      minRho = 1e9f, minCas = 1e9f, bandPeak = 0.0f, bandSpanMax = 0.0f;
+			double     finalMass = 0.0;
+			for (int i = 0; i < kRes * kRes; ++i) {
+				minRho = std::min(minRho, rho[i]);
+				minCas = std::min(minCas, casMass[i]);
+				if (walls[i] < 0.5f) finalMass += static_cast<double>(rho[i]);
+				finalMass += static_cast<double>(casMass[i]);
+				const int x = i % kRes;
+				const int y = i / kRes;
+				if (y >= 16 && y < kRes - 16 && x >= 28 && x <= 32 && casMass[i] > 1e-4f) {
+					bandPeak = std::max(bandPeak, casMass[i]);
+					const float span = (casTopW[i] - casBotW[i]) / casMass[i];
+					bandSpanMax = std::max(bandSpanMax, span);
+				}
+			}
+			const int   midY = kRes / 2;
+			float       crestMinRho = 10.0f, footMaxRho = 0.0f;
+			for (int x = 25; x <= 28; ++x) {
+				if (At(walls, x, midY) < 0.5f) crestMinRho = std::min(crestMinRho, At(rho, x, midY));
+			}
+			for (int x = 31; x <= 35; ++x) {
+				if (At(walls, x, midY) < 0.5f) footMaxRho = std::max(footMaxRho, At(rho, x, midY));
+			}
+			const double relErr = initialMass > 0.0 ? std::fabs(finalMass - initialMass) / initialMass : 1.0;
+			const bool   ok = allFin && minRho >= -1e-6f && minCas >= -1e-6f && bandPeak > 0.02f && bandSpanMax > 20.0f &&
+			                crestMinRho < 0.99f && footMaxRho > 1.01f && relErr < 0.01;
+			Check(ok, "cliff cascade conserves mass, crosses cliff band, forms curtain and lands on lower floor",
+				"bandPeak=" + std::to_string(bandPeak) + ", spanMax=" + std::to_string(bandSpanMax) +
+					", crestRho=" + std::to_string(crestMinRho) + ", footRho=" + std::to_string(footMaxRho) +
+					", relMassErr=" + std::to_string(relErr));
+			SafeRelease(hSrv);
+			SafeRelease(hTex);
+		}
+
+		// 2. Gentle hillside katabatic flow (slope 0.25 downhill toward +X, calm air, non-uniform rho via gust/wisp)
+		{
+			std::vector<float> h(kRes * kRes, 0.0f);
+			for (int y = 0; y < kRes; ++y) {
+				for (int x = 0; x < kRes; ++x) {
+					// Smooth hillside dropping toward +X in the middle, flat edges
+					const float t = std::clamp((static_cast<float>(x) - 16.0f) / 32.0f, 0.0f, 1.0f);
+					h[static_cast<std::size_t>(y * kRes + x)] = (1.0f - t) * 256.0f;   // slope ~0.25 over 32*32=1024u
+				}
+			}
+			ID3D11Texture2D* hTex = nullptr;
+			auto*            hSrv = makeStepHeights(h, hTex);
+			auto             cb = BaseCB(32.0f);
+			cb.time[0] = 1.0f / 30.0f;
+			cb.wind[0] = cb.wind[1] = 0.0f;
+			cb.gust[0] = 0.0f;
+			cb.counts[2] = 1.2f;
+			cb.counts[3] = 0.5f;   // spatial density variation gives non-zero baroclinic curl
+			cb.heightGrid[0] = cb.grid[0];
+			cb.heightGrid[1] = cb.grid[1];
+			cb.heightGrid[2] = 32.0f;
+			cb.heightGrid[3] = 1.0f;
+			cb.shift[3] = static_cast<float>(kRes);
+			cb.slopeP[0] = 1.0f;
+			cb.slopeP[1] = 0.0f;
+			cb.slopeP[2] = 126.0f;
+			cb.slopeP[3] = 20.0f;
+			a_sim.Reset(a_ctx);
+			for (int s = 0; s < 30; ++s) {
+				cb.time[1] += cb.time[0];
+				a_sim.Step(a_ctx, cb, hSrv, 12, nullptr, 1004);
+			}
+			const auto vx = Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 0);
+			const auto vy = Read(a_dev, a_ctx, a_sim.VelTexture(), 2, 1);
+			double     sumVx = 0.0;
+			int        cnt = 0;
+			for (int y = 20; y < kRes - 20; ++y) {
+				for (int x = 22; x <= 42; ++x) {
+					sumVx += static_cast<double>(At(vx, x, y));
+					++cnt;
+				}
+			}
+			const double meanVx = cnt > 0 ? sumVx / cnt : 0.0;
+			Check(AllFinite(vx) && AllFinite(vy) && meanVx > 1.0,
+				"outdoor SlopeFlow drives downhill velocity that survives pressure projection",
+				"meanDownhillVx=" + std::to_string(meanVx));
+			SafeRelease(hSrv);
+			SafeRelease(hTex);
+		}
+	}
+
+	// Indoor step/balcony cascade + zero cross-wall leak check (2026-12-06):
+	// Upper floor (x=16..31, z=160) borders lower floor (x=32..47, z=0) across x=31|32:
+	//   - y=16..31: verified open step/balcony (kSideE | kDropE on x=31) -> spills over, forms curtain, lands on x=32.
+	//   - y=32..47: solid partition wall (kSideE only, no kDropE) -> 0.000000 cascade & 0.000000 fog leak into x=32.
+	void TestIndoorCascade(ID3D11Device* a_dev, ID3D11DeviceContext* a_ctx, WindSim& a_sim)
+	{
+		std::vector<float>        floorZ(kRes * kRes, -2.0e30f);
+		std::vector<std::uint32_t> floorMeta(kRes * kRes, 0u);
+		std::vector<std::uint8_t>  sideBits(kRes * kRes, 0u);
+		auto at = [](int x, int y) { return static_cast<std::size_t>(y * kRes + x); };
+		constexpr std::uint8_t kSideE = 1, kSideN = 2, kSideW = 4, kSideS = 8;
+		constexpr std::uint8_t kDropE = 16;
+		const std::uint32_t    validMeta = 0xFF0000FFu | (64u << 24);   // R=1 valid, G/B=0, A=0.25 (mistScale=1.0)
+		int                    validCount = 0;
+		for (int y = 16; y <= 47; ++y) {
+			for (int x = 16; x <= 47; ++x) {
+				floorZ[at(x, y)] = (x <= 31) ? 160.0f : 0.0f;
+				floorMeta[at(x, y)] = validMeta;
+				++validCount;
+				std::uint8_t b = 0;
+				if (x == 16) b |= kSideW;
+				if (x == 47) b |= kSideE;
+				if (y == 16) b |= kSideS;
+				if (y == 47) b |= kSideN;
+				if (x == 31) {
+					b |= kSideE;
+					if (y <= 31) b |= kDropE;   // open balcony/step drop only on lower half y=16..31
+				}
+				if (x == 32) {
+					b |= kSideW;
+				}
+				// Isolate open half (y<=31) from walled half (y>=32) along y=31|32 so lower-floor flow does not mix them
+				if (y == 31) b |= kSideN;
+				if (y == 32) b |= kSideS;
+				sideBits[at(x, y)] = b;
+			}
+		}
+
+		auto makeTex = [&](DXGI_FORMAT a_fmt, const void* a_data, UINT a_pitch, ID3D11Texture2D*& a_tex) -> ID3D11ShaderResourceView* {
+			D3D11_TEXTURE2D_DESC td{};
+			td.Width = td.Height = static_cast<UINT>(kRes);
+			td.MipLevels = td.ArraySize = 1;
+			td.Format = a_fmt;
+			td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_DEFAULT;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			D3D11_SUBRESOURCE_DATA init{ a_data, a_pitch, 0 };
+			if (FAILED(a_dev->CreateTexture2D(&td, &init, &a_tex))) return nullptr;
+			ID3D11ShaderResourceView* srv = nullptr;
+			if (FAILED(a_dev->CreateShaderResourceView(a_tex, nullptr, &srv))) {
+				SafeRelease(a_tex);
+				return nullptr;
+			}
+			return srv;
+		};
+		ID3D11Texture2D* fzTex = nullptr;
+		ID3D11Texture2D* fmTex = nullptr;
+		ID3D11Texture2D* sbTex = nullptr;
+		auto* fzSrv = makeTex(DXGI_FORMAT_R32_FLOAT, floorZ.data(), static_cast<UINT>(kRes * sizeof(float)), fzTex);
+		auto* fmSrv = makeTex(DXGI_FORMAT_R8G8B8A8_UNORM, floorMeta.data(), static_cast<UINT>(kRes * sizeof(std::uint32_t)), fmTex);
+		auto* sbSrv = makeTex(DXGI_FORMAT_R8_UINT, sideBits.data(), static_cast<UINT>(kRes), sbTex);
+
+		auto cb = BaseCB(32.0f);
+		cb.time[0] = 1.0f / 30.0f;
+		cb.wind[0] = cb.wind[1] = 0.0f;
+		cb.gust[0] = 0.0f;
+		cb.gust[2] = 0.0f;   // FogRefill = 0 for strict conservation
+		cb.counts[3] = 0.0f;
+		cb.pushHead[2] = 1.0f;   // indoor mode
+		cb.slopeP[0] = 0.0f;
+		cb.slopeP[1] = 1.0f;
+		cb.slopeP[2] = 90.0f;
+		cb.slopeP[3] = 18.0f;
+
+		a_sim.Reset(a_ctx);
+		a_sim.UpdateIndoorLand(a_ctx, cb, fzSrv, fmSrv);
+		for (int s = 0; s < 60; ++s) {
+			cb.time[1] += cb.time[0];
+			a_sim.Step(a_ctx, cb, nullptr, 4, sbSrv, 2001);
+		}
+		const auto rho = Read32(a_dev, a_ctx, a_sim.FogTexture(), 2, 0);
+		const auto casTopW = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 0);
+		const auto casBotW = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 1);
+		const auto casMass = Read32(a_dev, a_ctx, a_sim.CascadeTexture(), 4, 2);
+
+		float  openCrestMin = 10.0f, openFootMax = 0.0f, openCasPeak = 0.0f, openSpanMax = 0.0f;
+		float  wallCasLeak = 0.0f, wallRhoDrift = 0.0f;
+		double finalMass = 0.0;
+		for (int y = 16; y <= 47; ++y) {
+			for (int x = 16; x <= 47; ++x) {
+				const auto t = at(x, y);
+				finalMass += static_cast<double>(rho[t]) + static_cast<double>(casMass[t]);
+			}
+		}
+		for (int y = 18; y <= 29; ++y) {
+			openCrestMin = std::min(openCrestMin, At(rho, 31, y));
+			openFootMax = std::max(openFootMax, At(rho, 32, y));
+			const float cm = At(casMass, 32, y);
+			openCasPeak = std::max(openCasPeak, cm);
+			if (cm > 1e-4f) openSpanMax = std::max(openSpanMax, (At(casTopW, 32, y) - At(casBotW, 32, y)) / cm);
+		}
+		for (int y = 34; y <= 45; ++y) {
+			wallCasLeak = std::max(wallCasLeak, std::fabs(At(casMass, 32, y)));
+			wallRhoDrift = std::max(wallRhoDrift, std::fabs(At(rho, 32, y) - 1.0f));
+		}
+		const double relErr = std::fabs(finalMass - static_cast<double>(validCount)) / static_cast<double>(validCount);
+		const bool   ok = AllFinite(rho) && AllFinite(casMass) && openCrestMin < 0.99f && openFootMax > 1.02f &&
+		                openCasPeak > 0.05f && openSpanMax > 30.0f && wallCasLeak == 0.0f && wallRhoDrift == 0.0f && relErr < 0.01;
+		Check(ok, "indoor cascade spills over open step/balcony, conserves mass, and leaks 0.000000 across solid wall",
+			"openCrest=" + std::to_string(openCrestMin) + ", openFoot=" + std::to_string(openFootMax) +
+				", casPeak=" + std::to_string(openCasPeak) + ", span=" + std::to_string(openSpanMax) +
+				", wallCasLeak=" + std::to_string(wallCasLeak) + ", wallRhoDrift=" + std::to_string(wallRhoDrift) +
+				", relErr=" + std::to_string(relErr));
+
+		SafeRelease(sbSrv);
+		SafeRelease(fmSrv);
+		SafeRelease(fzSrv);
+		SafeRelease(sbTex);
+		SafeRelease(fmTex);
+		SafeRelease(fzTex);
+	}
+}
+
+int RunCascadeChecks()
+{
+	g_failures = 0;
+	ID3D11Device*        dev = nullptr;
+	ID3D11DeviceContext* ctx = nullptr;
+	if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+		Check(false, "cascade WARP device", "D3D11CreateDevice failed");
+		return g_failures;
+	}
+	WindSim     sim;
+	std::string error;
+	const bool  created = sim.Create(dev, kRes, error, 0);
+	Check(created, "wind compute shaders (with cascade)", created ? "17 kernels compiled" : error);
+	if (created) {
+		TestOutdoorCascade(dev, ctx, sim);
+		TestIndoorCascade(dev, ctx, sim);
+	}
+	sim.Release();
+	SafeRelease(ctx);
+	SafeRelease(dev);
+	return g_failures;
 }
 
 int WaivedSamplingFailures() { return g_samplingFails; }   // for the last line of FogShaderCheck
@@ -3059,6 +3382,7 @@ int RunWindSimChecks()
 		TestTerrainHuggingAndBanks(dev, ctx, sim, flat);
 		TestStepMultiMatchesStep(dev, ctx, sim, cliff);
 		TestLandCacheMatchesUncachedAndInvalidates(dev, ctx, sim);
+		TestOutdoorCascade(dev, ctx, sim);
 		SafeRelease(flat);
 		SafeRelease(cliff);
 		SafeRelease(flatTex);
