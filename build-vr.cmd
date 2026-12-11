@@ -45,25 +45,29 @@ if not exist "%BUILD%\CMakeCache.txt" (
 cmake --build "%BUILD%" || exit /b 1
 
 rem the shipped shader files (kept where they are still right, so only changed shaders are compiled again)
-if exist "%BUILD%\ShaderPack.exe" (
-    "%BUILD%\ShaderPack.exe" "%ROOT%dist\SKSE\Plugins\GroundFogShaders" > "%BUILD%\shader-pack.log" 2>&1
-    if !errorlevel! neq 0 (
-        echo ERROR: the shipped shaders could not be made:
-        type "%BUILD%\shader-pack.log"
-        goto :fail
-    )
+if not exist "%BUILD%\ShaderPack.exe" (
+    echo ERROR: "%BUILD%\ShaderPack.exe" was not built, so the shipped shaders were not made. Check the cmake build output above.
+    goto :fail
+)
+"%BUILD%\ShaderPack.exe" "%ROOT%dist\SKSE\Plugins\GroundFogShaders" > "%BUILD%\shader-pack.log" 2>&1
+if !errorlevel! neq 0 (
+    echo ERROR: the shipped shaders could not be made:
     type "%BUILD%\shader-pack.log"
+    goto :fail
 )
+type "%BUILD%\shader-pack.log"
 
-if exist "%BUILD%\FogShaderCheck.exe" (
-    "%BUILD%\FogShaderCheck.exe" > "%BUILD%\shader-check.log" 2>&1
-    if !errorlevel! neq 0 (
-        echo ERROR: the offline shader check failed:
-        type "%BUILD%\shader-check.log"
-        goto :fail
-    )
-    type "%BUILD%\shader-check.log"
+if not exist "%BUILD%\FogShaderCheck.exe" (
+    echo ERROR: "%BUILD%\FogShaderCheck.exe" was not built, so the offline shader check did not run. Check the cmake build output above.
+    goto :fail
 )
+"%BUILD%\FogShaderCheck.exe" > "%BUILD%\shader-check.log" 2>&1
+if !errorlevel! neq 0 (
+    echo ERROR: the offline shader check failed:
+    type "%BUILD%\shader-check.log"
+    goto :fail
+)
+type "%BUILD%\shader-check.log"
 
 echo Done.
 endlocal

@@ -1,7 +1,7 @@
 {
     "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
     "name": "groundfog",
-    "version-string": "0.4.1",
+    "version-string": "0.5.0",
     "description": "Reactive ground fog SKSE plugin.",
     "supports": "windows & x64",
     "builtin-baseline": "dddca6fa87f177e0678e2545c4b4636a44aa05bd",

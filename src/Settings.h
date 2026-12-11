@@ -80,6 +80,11 @@ namespace Settings
 	inline float     interiorFlowSpeed{ 2.0f };
 	// [Interior] CoarseShare: blend weight of coarse clump octave vs fine detail octave indoors (0 = fine dust, 0.62 = chunky puffs, 1 = pure clumps).
 	inline float     interiorCoarseShare{ 0.62f };
+	// [Interior] StylizedMix / StylizedMaskStrength / StylizedLutStrength: the indoor copies of the [Render] keys of the same
+	// names (those now drive outdoor fog only), so outdoor and indoor can use different presets (live-tunable).
+	inline float     interiorStylizedMix{ 0.25f };
+	inline float     interiorStylizedMaskStrength{ 0.0f };
+	inline float     interiorStylizedLutStrength{ 0.0f };
 	// Fog sight ([Gameplay] FogSight, off by default; the hook is installed at game start when this or the probe is 1, and
 	// from then on both this and the strength follow the ini in play): an actor
 	// seen through the fog is seen in less light, by the fog on the line between the two, so sneaking through fog works as
@@ -171,6 +176,19 @@ namespace Settings
 	inline float     particleScale{ 1.0f };
 	// [Render] CoarseShare: blend weight of coarse clump octave vs fine detail octave outdoors (0.6 = default 60/40; 0..1; live-tunable).
 	inline float     coarseShare{ 0.6f };
+	// [Render] FineDetail: near-field upper-edge & wisp erosion from pre-warped RGBA8 B/A channels (0 = off / bit-exact legacy, 0..2; live-tunable).
+	inline float     fineDetail{ 0.0f };
+	// [Render] DomainWarp: analytic near-field wind-shear curl/roll warp before the 3D noise fetch (0 = off / bit-exact legacy, 0..2; live-tunable).
+	inline float     domainWarp{ 0.0f };
+	// [Render] HandParting: sub-texel 3D player hand / forearm / blade mist parting & toroidal curl wake (0 = off / bit-exact legacy, 0..2; live-tunable).
+	inline float     handParting{ 0.0f };
+	// The three [Render] Stylized* keys below drive outdoor fog only; indoor fog reads [Interior] Stylized* (interiorStylized*).
+	// [Render] StylizedMix: blend from realistic volumetric fog (0 = off / bit-exact legacy) toward Zelda-style low silk mist (1 = standard, up to 2 = exaggerated; live-tunable).
+	inline float     stylizedMix{ 0.0f };
+	// [Render] StylizedMaskStrength: GroundFogTextures/stylized_mask.png carves the near fog body, wisps and crevices (0 = off, 0..1; live-tunable).
+	inline float     stylizedMaskStrength{ 0.0f };
+	// [Render] StylizedLutStrength: GroundFogTextures/stylized_lut.png shifts the fog's hue at the same luminance (0 = off, 0..1; live-tunable).
+	inline float     stylizedLutStrength{ 0.0f };
 	// [Render] OutdoorEnable: 1 = draw outdoor ground fog (default), 0 = skip outdoor fog while keeping indoor fog active.
 	inline bool      outdoorEnable{ true };
 	// [Render] BillowShade: 0 = off; above 0 = a billow over the plain column shades the fog under it from the sky (his
@@ -431,6 +449,14 @@ namespace Settings
 	// keeping every other line and comment, or adds the key at the end of the section (or a new section). The hot reload
 	// then reads it. Returns false (logged) when the file cannot be read or written.
 	bool WriteValue(const char* a_section, const char* a_key, const std::string& a_value);
+
+	struct KeyValueEdit
+	{
+		const char* section;
+		const char* key;
+		std::string value;
+	};
+	bool WriteValues(const std::vector<KeyValueEdit>& a_edits, const char* a_label = nullptr);
 	// Puts the shipped ini back (the copy built into the DLL), keeping the menu language; the ini as it was is saved
 	// beside it as GroundFog.ini.bak first. The hot reload then takes the values. False (and nothing changed) on failure.
 	bool ResetToDefaults();

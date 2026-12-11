@@ -13,7 +13,10 @@
 #include "FogConditions.h"
 #include "FogLight.h"
 #include "GridMath.h"
+#include "HandParting.h"
+#include "IndoorPresets.h"
 #include "WindFieldBonesBridge.h"
+#include "StylizedTextures.h"   // last: it brings in windows.h (WIC, D3D11)
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +24,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -34,6 +40,119 @@ namespace
 		if (!a_ok) {
 			++g_fail;
 		}
+	}
+
+	void TestIndoorAlphaCap()
+	{
+		// The renderer calls this same helper. Check dark, partially lit and bright rooms for every style.
+		bool regression = true;
+		bool manualBound = true;
+		bool manualFloor = true;
+		bool autoDefaults = true;
+		for (const int style : { 1, 2, 3 }) {
+			const auto& preset = IndoorPresets::ForStyle(style);
+			for (const float ambient : { 0.0f, 0.075f, 0.15f, 0.30f }) {
+				const float alpha = IndoorPresets::DarkAlphaCap(preset, 0.30f, -1.0f, 0.95f, ambient);
+				regression = regression && alpha >= 0.0f && alpha <= 0.30f;
+				for (const float cap : { 0.0f, 0.05f, 0.30f, 0.90f }) {
+					for (const float mix : { 0.0f, 0.95f, 2.0f }) {
+						const float bounded = IndoorPresets::DarkAlphaCap(preset, cap, -1.0f, mix, ambient);
+						manualBound = manualBound && bounded >= 0.0f && bounded <= cap;
+					}
+				}
+				manualFloor = manualFloor && std::fabs(IndoorPresets::DarkAlphaCap(preset, 0.30f, 0.60f, 0.95f, ambient) - 0.60f) < 1e-6f;
+			}
+			autoDefaults = autoDefaults && std::fabs(IndoorPresets::DarkAlphaCap(preset, -1.0f, -1.0f, 0.0f, 0.0f) - (style == 1 ? 0.10f : 0.26f)) < 1e-6f;
+			autoDefaults = autoDefaults && std::fabs(IndoorPresets::DarkAlphaCap(preset, -1.0f, -1.0f, 0.0f, 0.15f) - (style == 1 ? 0.45f : 0.82f)) < 1e-6f;
+		}
+		Check(regression, "indoor alpha cap regression", "OpacityCap=0.30, DarkAlphaFloor=-1, StylizedMix=0.95 stays <= 0.30 at every ambient level");
+		Check(manualBound, "indoor alpha cap manual bound", "automatic floor never exceeds manual caps 0, 0.05, 0.30, 0.90 at StylizedMix 0, 0.95, 2");
+		Check(manualFloor, "indoor alpha cap manual floor", "manual DarkAlphaFloor=0.60 retains precedence over manual OpacityCap=0.30");
+		Check(autoDefaults, "indoor alpha cap defaults", "automatic dark and bright caps retain all three styles' defaults without StylizedMix");
+	}
+
+	// StylizedTextures.h: the shipped GroundFogTextures PNGs load through WIC into R8G8B8A8_UNORM on WARP, the mask's
+	// channels keep their 0.5 means (straight RGBA: no premultiplication by its crevice alpha), and a missing or broken
+	// file gives false with null pointers. Set::ReloadIfChanged loads once, then reports no change until a file changes.
+	void TestStylizedTextures()
+	{
+		namespace fs = std::filesystem;
+		const fs::path pluginDir = fs::path(GROUNDFOG_SOURCE_DIR) / "dist" / "SKSE" / "Plugins";
+		const fs::path texDir = pluginDir / StylizedTextures::kFolder;
+
+		std::vector<std::uint8_t> px;
+		UINT                      dw = 0, dh = 0;
+		const bool                decoded = StylizedTextures::DecodeRgba8(texDir / StylizedTextures::kMaskFile, px, dw, dh);
+		double                    mean[4]{};
+		if (decoded && !px.empty()) {
+			for (std::size_t i = 0; i < px.size(); ++i) mean[i % 4] += px[i];
+			for (double& m : mean) m /= (static_cast<double>(px.size()) / 4.0) * 255.0;
+		}
+		bool meansOk = decoded;
+		for (const double m : mean) meansOk = meansOk && std::fabs(m - 0.5) < 0.02;
+		Check(meansOk && dw == 512 && dh == 512, "stylized textures: stylized_mask.png decodes to 512x512 straight RGBA, every channel mean 0.5",
+			std::format("decoded={} {}x{} mean R={:.4f} G={:.4f} B={:.4f} A={:.4f} (|m - 0.5| < 0.02)", decoded, dw, dh, mean[0], mean[1], mean[2], mean[3]));
+
+		ID3D11Device*        dev = nullptr;
+		ID3D11DeviceContext* ctx = nullptr;
+		if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+			Check(false, "stylized textures: WARP device", "D3D11CreateDevice failed");
+			return;
+		}
+		auto load = [&](const fs::path& a_path, UINT a_w, UINT a_h) {
+			ID3D11Texture2D*          tex = nullptr;
+			ID3D11ShaderResourceView* srv = nullptr;
+			UINT                      w = 0, h = 0;
+			const bool                ok = StylizedTextures::LoadTexture(dev, a_path, tex, srv, &w, &h);
+			D3D11_TEXTURE2D_DESC      d{};
+			if (tex) tex->GetDesc(&d);
+			const bool good = ok && tex && srv && w == a_w && h == a_h && d.Width == a_w && d.Height == a_h && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+			if (srv) srv->Release();
+			if (tex) tex->Release();
+			return std::pair<bool, std::string>{ good, std::format("ok={} {}x{} format={}", ok, w, h, static_cast<int>(d.Format)) };
+		};
+		const auto [maskOk, maskText] = load(texDir / StylizedTextures::kMaskFile, 512, 512);
+		const auto [lutOk, lutText] = load(texDir / StylizedTextures::kLutFile, 256, 96);
+		Check(maskOk && lutOk, "stylized textures: WIC loads stylized_mask.png 512x512 and stylized_lut.png 256x96 as R8G8B8A8_UNORM SRVs",
+			"mask " + maskText + ", lut " + lutText);
+
+		// Missing file and a file with PNG's name but no image in it: false, both outputs overwritten with null.
+		const fs::path broken = fs::temp_directory_path() /
+		                        std::format("groundfog_stylized_broken_{}.png", static_cast<unsigned long>(GetCurrentProcessId()));
+		bool wroteBroken = false;
+		{
+			std::ofstream f(broken, std::ios::binary | std::ios::trunc);
+			f << "not a png, only text";
+			f.flush();
+			wroteBroken = static_cast<bool>(f);
+		}
+		std::error_code ec;
+		wroteBroken = wroteBroken && fs::is_regular_file(broken, ec) && fs::file_size(broken, ec) > 0;
+		auto failsClean = [&](const fs::path& a_path) {
+			auto* tex = reinterpret_cast<ID3D11Texture2D*>(std::uintptr_t{ 1 });            // sentinels: must be overwritten, never released
+			auto* srv = reinterpret_cast<ID3D11ShaderResourceView*>(std::uintptr_t{ 1 });
+			const bool ok = StylizedTextures::LoadTexture(dev, a_path, tex, srv);
+			return !ok && tex == nullptr && srv == nullptr;
+		};
+		const bool missingOk = failsClean(texDir / "no_such_stylized.png");
+		const bool brokenOk = wroteBroken && failsClean(broken);
+		fs::remove(broken, ec);
+
+		StylizedTextures::Set set;
+		const bool first = set.ReloadIfChanged(dev, pluginDir);
+		const bool bothLoaded = set.MaskSrv() != nullptr && set.LutSrv() != nullptr;
+		const bool second = set.ReloadIfChanged(dev, pluginDir);
+		set.Release();
+		const bool released = set.MaskSrv() == nullptr && set.LutSrv() == nullptr;
+		StylizedTextures::Set none;
+		const bool noneChanged = none.ReloadIfChanged(dev, pluginDir / "no_such_folder");
+		const bool noneNull = none.MaskSrv() == nullptr && none.LutSrv() == nullptr;
+		Check(missingOk && brokenOk && first && bothLoaded && !second && released && !noneChanged && noneNull,
+			"stylized textures: missing/broken PNG -> false + null, Set loads once, no reload without a change, Release nulls, missing folder -> null",
+			std::format("missing={} broken={} firstLoad={} both={} secondChanged={} released={} missingDirChanged={} missingDirNull={}",
+				missingOk, brokenOk, first, bothLoaded, second, released, noneChanged, noneNull));
+		ctx->Release();
+		dev->Release();
 	}
 
 	void PutCall(std::vector<std::uint8_t>& a_code, std::size_t a_at, std::uintptr_t a_base, std::uintptr_t a_target)
@@ -156,11 +275,11 @@ namespace
 		{
 			std::vector<float> h(n * n, unknown);
 			h[3 * n + 3] = 50.0f;
-			std::vector<float> small(10, 7.0f);
-			GridMath::BuildLandTable(h, n, cell, unknown, small);
-			GridMath::BuildLandTable(std::vector<float>(5, 0.0f), n, cell, unknown, std::span<float>(small));
+			std::vector<float> tooSmall(10, 7.0f);   // not "small": rpcndr.h (StylizedTextures.h's WIC headers) #defines small as char
+			GridMath::BuildLandTable(h, n, cell, unknown, tooSmall);
+			GridMath::BuildLandTable(std::vector<float>(5, 0.0f), n, cell, unknown, std::span<float>(tooSmall));
 			const auto rg = build(h);
-			Check(small[0] == 7.0f && small[9] == 7.0f && rg[(3 * n + 3) * 2] == 50.0f && rg[(3 * n + 3) * 2 + 1] == 1.0f,
+			Check(tooSmall[0] == 7.0f && tooSmall[9] == 7.0f && rg[(3 * n + 3) * 2] == 50.0f && rg[(3 * n + 3) * 2 + 1] == 1.0f,
 				"land table bad sizes and an isolated vertex", "output untouched on a wrong size, isolated vertex share " + std::to_string(rg[(3 * n + 3) * 2 + 1]));
 		}
 		// Cost of one build at the plugin's size (FogRenderer runs it per upload): 193 x 193, rolling land, a third unknown.
@@ -542,6 +661,33 @@ namespace
 		Check(okOpts, "fog light ApplyColorOptions (FogColorMatch + ColorSaturation) preserves luminance and defaults",
 			"desat0=(" + std::to_string(optDesat0[0]) + "," + std::to_string(optDesat0[1]) + "," + std::to_string(optDesat0[2]) +
 				"), match=(" + std::to_string(optMatch[0]) + "," + std::to_string(optMatch[1]) + "," + std::to_string(optMatch[2]) + ")");
+		// Regression (2026-12-09 mild-purple / low-gain magenta blind spot + indoor ClampChroma):
+		// Pure magenta (3.5, 0, 3.5) and low-gain purple ambient (0.20, 0.06, 0.24) bypassed kMaxChromaPeak = 3.5;
+		// indoor amb*tint could exceed B/Y = 3.5. Natural twilight (0.22, 0.18, 0.26) stays untouched.
+		float      gMild = 0.0f, gPureM = 0.0f;
+		const auto mildPurp = FogLight::Colour({ 0.20f, 0.06f, 0.24f }, { 0.30f, 0.30f, 0.35f }, 0.0f, 0.15f, &gMild);
+		const auto pureMag = FogLight::Colour({ 0.12f, 0.0f, 0.12f }, { 0.12f, 0.0f, 0.12f }, 0.0f, 0.034176f, &gPureM);
+		const auto twilight = FogLight::Colour({ 0.22f, 0.18f, 0.26f }, sun, 0.0f, 0.194f);
+		const auto indoorPurp = FogLight::ClampChroma({ 0.0064704f, 0.0003635f, 0.0095818f });
+		const auto indoorBad = FogLight::ClampChroma({ 0.08f, 0.005f, 0.10f }, true);
+		auto       magDip = [](const FogLight::Rgb& a_c) {
+			const float y = FogLight::Luminance(a_c);
+			return y > 1e-6f ? (std::min(a_c[0], a_c[2]) - a_c[1]) / y : 0.0f;
+		};
+		const float inY = FogLight::Luminance(indoorPurp);
+		const float inOrigY = FogLight::Luminance({ 0.0064704f, 0.0003635f, 0.0095818f });
+		const float inBadY = FogLight::Luminance({ 0.08f, 0.005f, 0.10f });
+		const bool  okMagenta = std::fabs(FogLight::Luminance(mildPurp) - 0.15f) < 1e-4f && gMild < FogLight::kMaxChromaGain &&
+		                       magDip(mildPurp) <= FogLight::kMaxMagentaDip + 1e-3f && mildPurp[1] > 0.12f &&
+		                       std::fabs(FogLight::Luminance(pureMag) - 0.034176f) < 1e-4f && std::fabs(gPureM - 1.0f) < 1e-2f &&
+		                       magDip(pureMag) <= FogLight::kMaxMagentaDip + 1e-3f && pureMag[1] > 0.025f &&
+		                       std::fabs(FogLight::Luminance(twilight) - 0.194f) < 1e-4f && std::fabs(twilight[0] - 0.22f) < 2e-3f &&
+		                       std::fabs(inY - inOrigY) < 1e-5f && (indoorPurp[2] / inY) <= FogLight::kMaxChromaPeak + 1e-3f &&
+		                       magDip(indoorPurp) <= FogLight::kMaxMagentaDip + 1e-3f &&
+		                       std::fabs(indoorBad[0] - inBadY) < 1e-5f && std::fabs(indoorBad[1] - inBadY) < 1e-5f;
+		Check(okMagenta, "fog light magenta guard blocks low-gain purple & indoor chroma runaway while keeping natural twilight",
+			"mildDip=" + std::to_string(magDip(mildPurp)) + ", pureMagDip=" + std::to_string(magDip(pureMag)) +
+				", indoorB/Y=" + std::to_string(indoorPurp[2] / inY) + ", indoorDip=" + std::to_string(magDip(indoorPurp)));
 	}
 
 	void TestFogConditionsDayGate()
@@ -603,6 +749,55 @@ namespace
 			"onDays/120=" + std::to_string(onDays) + ", flipSmooth=" + std::to_string(flipSmooth) +
 				", midnightCont=" + std::to_string(midnightContinuous) + ", cold@0=" + std::to_string(res0.cold));
 	}
+
+	void TestHandParting()
+	{
+		// 1. 1st-person FOV reprojection matches exact tan(world/2)/tan(fp/2) perpendicular scaling while keeping forward Z.
+		const HandParting::Vec3 cam{ 10.0f, 20.0f, 100.0f };
+		const HandParting::Vec3 fwd{ 0.0f, 1.0f, 0.0f };
+		const HandParting::Vec3 pt{ 20.0f, 50.0f, 94.0f };   // dx=+10, zCam=+30, dz=-6
+		const auto              mapped = HandParting::ReprojectFirstPersonFov(pt, cam, fwd, 65.0f, 80.0f);
+		const float             wantScale = std::tan(40.0f * 3.14159265f / 180.0f) / std::tan(32.5f * 3.14159265f / 180.0f);
+		const bool              fovOk = std::fabs((mapped.x - cam.x) - 10.0f * wantScale) < 1e-3f &&
+		                                std::fabs((mapped.y - cam.y) - 30.0f) < 1e-4f &&
+		                                std::fabs((mapped.z - cam.z) - (-6.0f) * wantScale) < 1e-3f;
+		Check(fovOk, "hand parting: 1st-person FOV reprojection scales lateral offset and preserves forward depth",
+			"dx=" + std::to_string(mapped.x - cam.x) + " want=" + std::to_string(10.0f * wantScale) + " z=" + std::to_string(mapped.y - cam.y));
+
+		// 2. Per-hand live capsules + 300 u/s swipe keeps trails alive over >= 1.0s, expands radius, and clears on root switch / teleport.
+		HandParting::Tracker tr;
+		float                rows[HandParting::kMaxHandSweeps][2][4]{};
+		HandParting::HandInput L{}, R{};
+		L.valid = R.valid = true;
+		L.hasForearm = R.hasForearm = true;
+		L.forearm = { -20.0f, 0.0f, 80.0f }; L.hand = { -15.0f, 20.0f, 85.0f };
+		R.forearm = { 20.0f, 0.0f, 80.0f };  R.hand = { 15.0f, 20.0f, 85.0f };
+		float t = 1.0f;
+		for (int i = 0; i < 36; ++i) {   // 0.60 s at 60 Hz, moving 300 u/s on right hand (blade drawn)
+			t += 1.0f / 60.0f;
+			R.hasTip = true;
+			R.hand.x = 15.0f + 5.0f * static_cast<float>(i);
+			R.tip = { R.hand.x + 25.0f, R.hand.y + 30.0f, R.hand.z };
+			tr.Update(0x1001, t, L, R);
+		}
+		const int nActive = tr.PackRows(t, rows, HandParting::kMaxHandSweeps);
+		const int nLater = tr.PackRows(t + 0.90f, rows, HandParting::kMaxHandSweeps);
+		const int nExpired = tr.PackRows(t + 1.40f, rows, HandParting::kMaxHandSweeps);
+		// Root switch clears all previous trails cleanly
+		tr.Update(0x2002, t + 0.02f, L, R);
+		const int nAfterRoot = tr.PackRows(t + 0.02f, rows, HandParting::kMaxHandSweeps);
+		// Draw/sheathe weapon toggle (hasTip false -> true on stationary hand) must NOT emit a fake trail (Codex #3)
+		R.hasTip = false;
+		tr.Update(0x3003, 5.00f, L, R);
+		R.hasTip = true;
+		tr.Update(0x3003, 5.016f, L, R);
+		const int nAfterDraw = tr.PackRows(5.016f, rows, HandParting::kMaxHandSweeps);
+		Check(nActive >= 4 && nLater >= 2 && nExpired == 0 && nAfterRoot == 2 && nAfterDraw == 2,
+			"hand parting: 300u/s swipe retains trails >0.9s, expires by 1.4s, resets on root switch, and draw/sheathe emits 0 fake trails",
+			"active=" + std::to_string(nActive) + " +0.9s=" + std::to_string(nLater) +
+				" +1.4s=" + std::to_string(nExpired) + " rootReset=" + std::to_string(nAfterRoot) +
+				" afterDraw=" + std::to_string(nAfterDraw));
+	}
 }
 
 int RunWindSimChecks();   // WindSimCheck.cpp, returns failures
@@ -631,12 +826,23 @@ int main(int a_argc, char** a_argv)
 	bool ltexOnly = false;
 	bool raymarchOnly = false;
 	bool cascadeOnly = false;
+	bool lowspecOnly = false;
 	for (int i = 1; i < a_argc; ++i) {
 		if (std::strcmp(a_argv[i], "--indoor-soak") == 0) indoorSoak = true;
 		if (std::strcmp(a_argv[i], "--indoor-only") == 0) indoorOnly = true;
 		if (std::strcmp(a_argv[i], "--ltex-only") == 0) ltexOnly = true;
 		if (std::strcmp(a_argv[i], "--raymarch-only") == 0) raymarchOnly = true;
 		if (std::strcmp(a_argv[i], "--cascade-only") == 0) cascadeOnly = true;
+		if (std::strcmp(a_argv[i], "--lowspec-only") == 0) lowspecOnly = true;
+	}
+	if (lowspecOnly) {
+		TestHandParting();
+		TestFogLight();
+		TestIndoorAlphaCap();
+		TestStylizedTextures();
+		g_fail += RunLowSpecChecks();
+		std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);
+		return g_fail == 0 ? 0 : 1;
 	}
 	if (cascadeOnly) {
 		g_fail += RunCascadeChecks();
@@ -660,8 +866,11 @@ int main(int a_argc, char** a_argv)
 		TestCentreFirstOrder();
 		TestNearestFirst();
 		TestActorBones();
+		TestHandParting();
 		TestCoarseGate();
 		TestFogLight();
+		TestIndoorAlphaCap();
+		TestStylizedTextures();
 		TestFogConditionsDayGate();
 		g_fail += RunWindSimChecks();
 		g_fail += RunRaymarchChecks();

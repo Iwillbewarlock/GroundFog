@@ -56,6 +56,11 @@ namespace FogLight
 	inline constexpr float kMaxChromaGain = 3.0f;
 	inline constexpr float kMaxChromaGainLinear = 5.5f;   // linear lighting (c^2.4) naturally yields ~3.4x on clear days/nights
 	inline constexpr float kMaxChromaPeak = 3.5f;
+	// Non-spectral purple/magenta guard (1.5.97 mild-purple report, 2026-12-09):
+	// In natural sky (B > G > R) and sunlight/sunset (R > G > B), green lies between red and blue, so min(R, B) - G <= 0.
+	// Only purple/magenta hues dip green below both R and B; pure magenta (3.5, 0, 3.5) has Y ~= 1 and peak = 3.5, so it
+	// bypassed kMaxChromaPeak at low gain. Pull chroma toward neutral grey (exact luminance preserved) above kMaxMagentaDip.
+	inline constexpr float kMaxMagentaDip = 0.35f;
 
 	// Direct share of the horizontal irradiance at a sun elevation in degrees (the table above, linear between rows).
 	inline float DirectShare(float a_elevationDeg)
@@ -116,10 +121,27 @@ namespace FogLight
 			const float sGain = a_gain > a_maxGain ? (a_maxGain / a_gain) : 1.0f;
 			const float peak = std::max({ c[0], c[1], c[2] });
 			const float sPeak = peak > kMaxChromaPeak ? ((kMaxChromaPeak - 1.0f) / (peak - 1.0f)) : 1.0f;
-			const float s = std::clamp(std::min(sGain, sPeak), 0.0f, 1.0f);
+			const float magentaDip = std::min(c[0], c[2]) - c[1];
+			const float sMagenta = magentaDip > kMaxMagentaDip ? (kMaxMagentaDip / magentaDip) : 1.0f;
+			const float s = std::clamp(std::min({ sGain, sPeak, sMagenta }), 0.0f, 1.0f);
 			for (std::size_t i = 0; i < 3; ++i) c[i] = 1.0f + (c[i] - 1.0f) * s;
 			return c;
 		}
+	}
+
+	// Clamps chroma peak and non-spectral purple/magenta dip on an already-lit colour (e.g. indoor amb * tint)
+	// while preserving its exact luminance. Invalid/negative inputs fall back to neutral grey at sanitized luminance.
+	inline Rgb ClampChroma(const Rgb& a_color, bool a_bad = false, float a_maxGain = kMaxChromaGain)
+	{
+		bool        bad = a_bad;
+		const Rgb   clean = Sanitize(a_color, &bad);
+		const float lum = Luminance(clean);
+		if (!std::isfinite(lum) || !(lum > 1e-5f)) {
+			return clean;
+		}
+		float     dummyGain = 1.0f;
+		const Rgb c = detail::SafeChroma(clean, lum, bad, lum, a_maxGain, dummyGain);
+		return { lum * c[0], lum * c[1], lum * c[2] };
 	}
 
 	// The fog's colour: the sky's and the sun's chromaticities mixed by a_sunWeight, at luminance a_luminance.

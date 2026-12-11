@@ -380,7 +380,7 @@ namespace WindField
 			return form && form->IsArrow();
 		}
 
-		// Projectile::OnHit-style virtual (index 0xBD on the projectile vtables, signature as used by DTD's
+		// Projectile::AddImpact virtual (SE/AE 0xBD, VR 0xBE; CommonLibSSE-NG), signature as used by DTD's
 		// MagicImpacts.cpp; DTD is GPL, only the facts are taken).
 		template <class T>
 		struct ProjectileHit
@@ -408,7 +408,11 @@ namespace WindField
 			static void Install()
 			{
 				REL::Relocation<std::uintptr_t> table{ T::VTABLE[0] };
+#if defined(EXCLUSIVE_SKYRIM_VR)
+				func = table.write_vfunc(0xBE, thunk);
+#else
 				func = table.write_vfunc(0xBD, thunk);
+#endif
 			}
 		};
 
@@ -712,6 +716,7 @@ namespace WindField
 			if (player) {
 				const float boneClockSec = std::chrono::duration<float>(a_now - boneClockOrigin).count();
 				ActorBones::Collect(player, nearbyActors, boneClockSec, boneMovers);
+				ActorBones::UpdatePlayerHands(player, boneClockSec, Settings::handParting > 0.0f);
 				WindFieldBones::ApplyBoneMoversToSim(a_cb, count, WindShaders::kMaxDrags, boneMovers, Settings::actorPush, a_simCell, a_indoor,
 					[&](float& a_bx, float& a_by, float a_bz) {
 						float      g = 0.0f;
@@ -1301,13 +1306,13 @@ namespace WindField
 	void Install()
 	{
 #if defined(EXCLUSIVE_SKYRIM_VR)
-		// The two vtable slots below (0xBD, 0xA2) are verified for SE/AE only; off by default in VR unless the user
-		// opts in via [Wind] VRProjectileHooks = 1 (or the SKSE menu toggle + restart).
+		// The VR slots (0xBE, 0xA3) follow CommonLibSSE-NG; runtime behavior remains unverified.
+		// Off by default unless the user opts in via [Wind] VRProjectileHooks = 1 (or the menu toggle + restart).
 		if (!Settings::vrProjectileHooks) {
 			logger::warn("wind field: projectile impact and explosion hooks are off in VR (set [Wind] VRProjectileHooks=1 or enable in menu and restart to test)");
 			return;
 		}
-		logger::warn("wind field: installing unverified VR projectile/explosion hooks (0xBD, 0xA2) per VRProjectileHooks=1");
+		logger::warn("wind field: installing unverified VR projectile/explosion hooks (0xBE, 0xA3) per VRProjectileHooks=1");
 #endif
 		ProjectileHit<RE::MissileProjectile>::Install();
 		ProjectileHit<RE::BeamProjectile>::Install();
@@ -1316,7 +1321,11 @@ namespace WindField
 		ProjectileHit<RE::GrenadeProjectile>::Install();
 		ProjectileHit<RE::ArrowProjectile>::Install();   // arrows and bolts: a small hole where they land (ProjectileTrails)
 		REL::Relocation<std::uintptr_t> table{ RE::Explosion::VTABLE[0] };
+#if defined(EXCLUSIVE_SKYRIM_VR)
+		ExplosionInit::func = table.write_vfunc(0xA3, ExplosionInit::thunk);
+#else
 		ExplosionInit::func = table.write_vfunc(0xA2, ExplosionInit::thunk);
+#endif
 		logger::info("wind field: projectile, explosion hooks installed");
 	}
 
@@ -1677,6 +1686,13 @@ namespace WindField
 			++n;
 		}
 		return n;
+	}
+	int HandRows(float (*a_out)[2][4], int a_max)
+	{
+		if (!(Settings::handParting > 0.0f) || !a_out || a_max <= 0) {
+			return 0;
+		}
+		return ActorBones::PackHandRows(a_out, a_max);
 	}
 	bool                      Ready() { return g_sim.Ready() && g_haveGrid && Settings::enableWind; }
 	float                     OriginX() { return g_originX; }

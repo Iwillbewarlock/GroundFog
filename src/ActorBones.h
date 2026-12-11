@@ -224,5 +224,11 @@ namespace ActorBones
 	// keeping each nearby actor's NiPointer alive for the duration of the call. Internal cache access is mutex-guarded.
 	void Collect(RE::Actor* a_player, const std::vector<RE::Actor*>& a_nearbyActors, float a_nowSec, std::vector<BoneMover>& a_out,
 		float a_reach = kBoneReachUnits);
+
+	// Sub-texel 3D player hand / forearm / drawn-blade capsule tracking for HandParting (2026-12-07).
+	// UpdatePlayerHands reads the active player skeleton (1st-person/VR or 3rd-person; remaps 1st-person FOV to world FOV).
+	// PackHandRows packs up to a_max active 3D capsules for RayCB::hands (mutex-guarded, safe from FogRenderer).
+	void UpdatePlayerHands(RE::Actor* a_player, float a_nowSec, bool a_enabled);
+	int  PackHandRows(float (*a_out)[2][4], int a_max);
 #endif
 }

@@ -31,6 +31,7 @@
 #include "IndoorProbe.h"
 #include "IndoorVariation.h"
 #include "InteriorGate.h"
+#include "StylizedTextures.h"
 
 namespace FogRenderer
 {
@@ -123,6 +124,11 @@ namespace FogRenderer
 		ID3D11SamplerState*       g_wrapSampler{ nullptr };
 		ID3D11Texture3D*          g_noiseTex{ nullptr };
 		ID3D11ShaderResourceView* g_noiseSrv{ nullptr };
+		// [Render] (outdoor) and [Interior] (indoor) StylizedMaskStrength / StylizedLutStrength: GroundFogTextures/*.png (t26, t27), loaded on first use and
+		// re-checked (file times) when the ini is re-read; render thread only.
+		StylizedTextures::Set     g_stylized;
+		unsigned                  g_stylizedGen{ 0 };        // Settings::Generation() at the last check
+		bool                      g_stylizedChecked{ false };
 		// [Render] NoiseType, FlowNoise, TopClumps (roxorvic fog-v3 port, 2026-11-27): per noise kind (0 = the value volume in
 		// g_noiseTex, 1 = Perlin-Worley) its statistics and correlation table (NoiseVolume::Stats, NoiseCorr t18) and, for
 		// kind 1, its volume. Built on a worker thread the first time a setting asks for them; render thread only.
@@ -133,6 +139,7 @@ namespace FogRenderer
 			ID3D11Texture2D*          corrTex{ nullptr };
 			ID3D11ShaderResourceView* corrSrv{ nullptr };
 			NoiseVolume::Stats        stats;
+			bool                      hasRGBA{ false };
 			bool                      haveStats{ false };
 			bool                      failed{ false };
 			bool                      corrFailed{ false };
@@ -154,6 +161,11 @@ namespace FogRenderer
 			return (base == 1 && g_noiseKinds[1].srv) ? 1 : 0;
 		}
 		bool BoundNoiseIsOneFetch() { return BoundNoiseKind() >= 2; }
+		bool BoundNoiseHasRGBA()
+		{
+			const int k = BoundNoiseKind();
+			return k > 0 && g_noiseKinds[k].hasRGBA;
+		}
 		ID3D11ShaderResourceView* BoundNoiseSrv()
 		{
 			const int k = BoundNoiseKind();
@@ -161,8 +173,8 @@ namespace FogRenderer
 		}
 		ID3D11ShaderResourceView* BoundNoiseCorr() { return g_noiseKinds[BoundNoiseKind()].corrSrv; }
 		ID3D11VertexShader*       g_rayVs{ nullptr };
-		ID3D11PixelShader*        g_rayMarch{ nullptr };
-		ID3D11PixelShader*        g_rayComposite{ nullptr };
+		ID3D11PixelShader*        g_rayMarch[2]{};   // GF_INDOOR: 0 = outdoor, 1 = indoor
+		ID3D11PixelShader*        g_rayComposite[2]{};   // GF_INDOOR: 0 = outdoor, 1 = indoor
 		ID3D11Buffer*             g_rayCb{ nullptr };
 		ID3D11Texture2D*          g_lowTex{ nullptr };
 		ID3D11RenderTargetView*   g_lowRtv{ nullptr };
@@ -171,7 +183,7 @@ namespace FogRenderer
 		ID3D11PixelShader*        g_rayBlur{ nullptr };
 		bool                      g_rayBlurFailed{ false };
 		// [Render] LocalLightHalfRes: the lights' glow at the march resolution (kGlowPS), made on first use
-		ID3D11PixelShader*        g_rayGlow{ nullptr };
+		ID3D11PixelShader*        g_rayGlow[2]{};   // GF_INDOOR: 0 = outdoor, 1 = indoor
 		// AutoBench's no-match count (kNoMatchPS): the shader, a blend state that writes nothing, and one occlusion query per
 		// slot (0 = the baseline's first A frame, 1 = the B frame of "edge tolerance 0.15"). Created on first use.
 		ID3D11PixelShader*        g_noMatchPs{ nullptr };
@@ -186,9 +198,9 @@ namespace FogRenderer
 		// [Render] CompositeSplit: the light pass (kCompositeSplitAPS), the full pass for the rest (kCompositeSplitBPS), our own
 		// depth-stencil target at the main target's size (its stencil marks the pixels the light pass drew) and the two
 		// stencil states. Made on first use; any failure leaves the one pass for the session (logged once).
-		ID3D11PixelShader*        g_splitPsA{ nullptr };
-		ID3D11PixelShader*        g_splitPsAFar{ nullptr };
-		ID3D11PixelShader*        g_splitPsB{ nullptr };
+		ID3D11PixelShader*        g_splitPsA[2]{};   // GF_INDOOR: 0 = outdoor, 1 = indoor
+		ID3D11PixelShader*        g_splitPsAFar[2]{};   // GF_INDOOR: 0 = outdoor, 1 = indoor
+		ID3D11PixelShader*        g_splitPsB[2]{};   // GF_INDOOR: 0 = outdoor, 1 = indoor
 		ID3D11DepthStencilState*  g_splitMark{ nullptr };   // stencil ALWAYS, REPLACE with 1
 		ID3D11DepthStencilState*  g_splitTest{ nullptr };   // stencil EQUAL 0, no writes
 		ID3D11Texture2D*          g_splitTex{ nullptr };
@@ -549,15 +561,14 @@ namespace FogRenderer
 			}
 		}
 
-		ID3DBlob* Compile(const char* a_body, const char* a_target)
+		ID3DBlob* Compile(const char* a_body, const char* a_target, int a_indoor = -1)
 		{
-			std::string source = RaymarchShaders::kCommon;
-			source += a_body;
+			const std::string source = ShaderJobs::RaymarchSource(a_body, a_indoor);
 			ID3DBlob*  code = nullptr;
 			ID3DBlob*  errors = nullptr;
 			const auto hr = ShaderCache::Compile(source, "main", a_target, "GroundFogRay", &code, &errors);
 			if (FAILED(hr)) {
-				logger::error("raymarch shader {} compile failed (hr {:08X}): {}", a_target, static_cast<std::uint32_t>(hr),
+				logger::error("raymarch shader {} GF_INDOOR={} compile failed (hr {:08X}): {}", a_target, a_indoor, static_cast<std::uint32_t>(hr),
 					errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no message");
 				SafeRelease(errors);
 				SafeRelease(code);
@@ -577,6 +588,8 @@ namespace FogRenderer
 			SafeRelease(g_wrapSampler);
 			SafeRelease(g_noiseSrv);
 			SafeRelease(g_noiseTex);
+			g_stylized.Release();
+			g_stylizedChecked = false;
 			for (auto& k : g_noiseKinds) {
 				if (k.job.valid()) k.job.wait();   // a worker still building: its result is dropped
 				k.job = {};
@@ -592,23 +605,23 @@ namespace FogRenderer
 				k.jobNeedCorr = false;
 			}
 			SafeRelease(g_rayVs);
-			SafeRelease(g_rayMarch);
-			SafeRelease(g_rayComposite);
+			for (auto*& shader : g_rayMarch) SafeRelease(shader);
+			for (auto*& shader : g_rayComposite) SafeRelease(shader);
 			SafeRelease(g_rayCb);
 			SafeRelease(g_lowSrv);
 			SafeRelease(g_lowRtv);
 			SafeRelease(g_lowTex);
 			SafeRelease(g_rayBlur);
 			g_rayBlurFailed = false;
-			SafeRelease(g_rayGlow);
+			for (auto*& shader : g_rayGlow) SafeRelease(shader);
 			g_rayGlowFailed = false;
 			SafeRelease(g_noMatchPs);
 			SafeRelease(g_noWriteBlend);
 			for (auto*& q : g_noMatchQuery) SafeRelease(q);
 			g_noMatchFailed = false;
-			SafeRelease(g_splitPsA);
-			SafeRelease(g_splitPsAFar);
-			SafeRelease(g_splitPsB);
+			for (auto*& shader : g_splitPsA) SafeRelease(shader);
+			for (auto*& shader : g_splitPsAFar) SafeRelease(shader);
+			for (auto*& shader : g_splitPsB) SafeRelease(shader);
 			SafeRelease(g_splitMark);
 			SafeRelease(g_splitTest);
 			SafeRelease(g_splitDsv);
@@ -708,15 +721,17 @@ namespace FogRenderer
 		{
 			{
 				ID3DBlob* vsb = Compile(RaymarchShaders::kVS, "vs_5_0");
-				ID3DBlob* mb = Compile(RaymarchShaders::kMarchPS, "ps_5_0");
-				ID3DBlob* cb = Compile(RaymarchShaders::kCompositePS, "ps_5_0");
-				bool      ok = vsb && mb && cb;
-				ok = ok && SUCCEEDED(a_device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_rayVs));
-				ok = ok && SUCCEEDED(a_device->CreatePixelShader(mb->GetBufferPointer(), mb->GetBufferSize(), nullptr, &g_rayMarch));
-				ok = ok && SUCCEEDED(a_device->CreatePixelShader(cb->GetBufferPointer(), cb->GetBufferSize(), nullptr, &g_rayComposite));
+				bool ok = vsb && SUCCEEDED(a_device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_rayVs));
 				SafeRelease(vsb);
-				SafeRelease(mb);
-				SafeRelease(cb);
+				for (int indoor = 0; indoor < 2 && ok; ++indoor) {
+					ID3DBlob* mb = Compile(RaymarchShaders::kMarchPS, "ps_5_0", indoor);
+					ID3DBlob* cb = Compile(RaymarchShaders::kCompositePS, "ps_5_0", indoor);
+					ok = mb && cb &&
+					     SUCCEEDED(a_device->CreatePixelShader(mb->GetBufferPointer(), mb->GetBufferSize(), nullptr, &g_rayMarch[indoor])) &&
+					     SUCCEEDED(a_device->CreatePixelShader(cb->GetBufferPointer(), cb->GetBufferSize(), nullptr, &g_rayComposite[indoor]));
+					SafeRelease(mb);
+					SafeRelease(cb);
+				}
 				g_stats.shadersCompiled = ok;
 				if (!ok) {
 					logger::error("raymarch shaders are not available; the fog pass is off");
@@ -1101,17 +1116,23 @@ namespace FogRenderer
 			const auto& m = state.directionalAmbientTransform;
 			const RE::NiColor rawDalc{ m.translate.x + 0.3f * m.rotate.entry[0][2], m.translate.y + 0.3f * m.rotate.entry[1][2],
 				m.translate.z + 0.3f * m.rotate.entry[2][2] };
-			RE::NiColor rawAmb = SanitizeColour(rawDalc);
+			bool        badAmb = false;
+			RE::NiColor rawAmb = SanitizeColour(rawDalc, &badAmb);
 			const float dalcLum = FogLight::Luminance({ rawAmb.red, rawAmb.green, rawAmb.blue });
-			if (dalcLum <= 1.0e-5f && a_cell) {
+			if ((badAmb || dalcLum <= 1.0e-5f) && a_cell) {
 				const RE::INTERIOR_DATA* src = a_cell->GetLighting();
 				const auto*              tmpl = a_cell->GetRuntimeData().lightingTemplate;
 				if (src && tmpl && (src->lightingTemplateInheritanceFlags.underlying() & 0x1u) != 0) {
 					src = &tmpl->data;
 				}
 				if (src) {
-					rawAmb = SanitizeColour(RE::NiColor{ static_cast<float>(src->ambient.red) / 255.0f,
-						static_cast<float>(src->ambient.green) / 255.0f, static_cast<float>(src->ambient.blue) / 255.0f });
+					bool        badCell = false;
+					const auto  cellAmb = SanitizeColour(RE::NiColor{ static_cast<float>(src->ambient.red) / 255.0f,
+						static_cast<float>(src->ambient.green) / 255.0f, static_cast<float>(src->ambient.blue) / 255.0f }, &badCell);
+					if (!badCell && FogLight::Luminance({ cellAmb.red, cellAmb.green, cellAmb.blue }) > 1.0e-5f) {
+						rawAmb = cellAmb;
+						badAmb = false;
+					}
 				}
 			}
 			const auto  amb = ToWorking(rawAmb);
@@ -1140,11 +1161,12 @@ namespace FogRenderer
 				}
 			}
 			const float ts = std::clamp(kindP.tintStrength, 0.0f, 1.0f);
-			const RE::NiColor baseCol{
+			const FogLight::Rgb clampedCol = FogLight::ClampChroma({
 				amb.red * (1.0f + (tint.red - 1.0f) * ts),
 				amb.green * (1.0f + (tint.green - 1.0f) * ts),
 				amb.blue * (1.0f + (tint.blue - 1.0f) * ts)
-			};
+			}, badAmb);
+			const RE::NiColor baseCol{ clampedCol[0], clampedCol[1], clampedCol[2] };
 			CopyColour(a_cb.fogColor, baseCol, Settings::interiorBrightness);
 			for (int c = 0; c < 4; ++c) a_cb.fogShade[c] = 0.0f;
 			a_cb.distFog[0] = 1.0e6f;
@@ -1219,17 +1241,20 @@ namespace FogRenderer
 				}
 				return false;
 			}
-			if (!g_splitPsA) {
-				ID3DBlob*  a = Compile(RaymarchShaders::kCompositeSplitAPS, "ps_5_0");
-				ID3DBlob*  af = Compile(RaymarchShaders::kCompositeSplitAFarPS, "ps_5_0");
-				ID3DBlob*  b = Compile(RaymarchShaders::kCompositeSplitBPS, "ps_5_0");
-				const bool ok = a && af && b &&
-				                SUCCEEDED(a_device->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &g_splitPsA)) &&
-				                SUCCEEDED(a_device->CreatePixelShader(af->GetBufferPointer(), af->GetBufferSize(), nullptr, &g_splitPsAFar)) &&
-				                SUCCEEDED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_splitPsB));
-				SafeRelease(a);
-				SafeRelease(af);
-				SafeRelease(b);
+			if (!g_splitPsA[0]) {
+				bool ok = true;
+				for (int indoor = 0; indoor < 2 && ok; ++indoor) {
+					ID3DBlob* a = Compile(RaymarchShaders::kCompositeSplitAPS, "ps_5_0", indoor);
+					ID3DBlob* af = Compile(RaymarchShaders::kCompositeSplitAFarPS, "ps_5_0", indoor);
+					ID3DBlob* b = Compile(RaymarchShaders::kCompositeSplitBPS, "ps_5_0", indoor);
+					ok = a && af && b &&
+					     SUCCEEDED(a_device->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &g_splitPsA[indoor])) &&
+					     SUCCEEDED(a_device->CreatePixelShader(af->GetBufferPointer(), af->GetBufferSize(), nullptr, &g_splitPsAFar[indoor])) &&
+					     SUCCEEDED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_splitPsB[indoor]));
+					SafeRelease(a);
+					SafeRelease(af);
+					SafeRelease(b);
+				}
 				D3D11_DEPTH_STENCIL_DESC d{};
 				d.DepthEnable = FALSE;
 				d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
@@ -1243,9 +1268,9 @@ namespace FogRenderer
 				t.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_EQUAL };
 				t.BackFace = t.FrontFace;
 				if (!ok || FAILED(a_device->CreateDepthStencilState(&d, &g_splitMark)) || FAILED(a_device->CreateDepthStencilState(&t, &g_splitTest))) {
-					SafeRelease(g_splitPsA);
-					SafeRelease(g_splitPsAFar);
-					SafeRelease(g_splitPsB);
+					for (auto*& shader : g_splitPsA) SafeRelease(shader);
+					for (auto*& shader : g_splitPsAFar) SafeRelease(shader);
+					for (auto*& shader : g_splitPsB) SafeRelease(shader);
 					SafeRelease(g_splitMark);
 					SafeRelease(g_splitTest);
 					return fail("its shaders or stencil states could not be made");
@@ -1279,15 +1304,17 @@ namespace FogRenderer
 			if (g_rayGlowFailed) {
 				return false;
 			}
-			if (!g_rayGlow) {
-				ID3DBlob* b = Compile(RaymarchShaders::kGlowPS, "ps_5_0");
-				if (!b || FAILED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_rayGlow))) {
-					SafeRelease(g_rayGlow);
-					g_rayGlowFailed = true;
-					logger::warn("the half-resolution glow shader is not available; the lights' glow is computed in the composite as before");
+			if (!g_rayGlow[0]) {
+				bool ok = true;
+				for (int indoor = 0; indoor < 2 && ok; ++indoor) {
+					ID3DBlob* b = Compile(RaymarchShaders::kGlowPS, "ps_5_0", indoor);
+					ok = b && SUCCEEDED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_rayGlow[indoor]));
+					SafeRelease(b);
 				}
-				SafeRelease(b);
-				if (!g_rayGlow) {
+				if (!ok) {
+					for (auto*& shader : g_rayGlow) SafeRelease(shader);
+					g_rayGlowFailed = true;
+					logger::warn("the half-resolution glow shaders are not available; the lights' glow is computed in the composite");
 					return false;
 				}
 			}
@@ -1322,7 +1349,7 @@ namespace FogRenderer
 				return false;
 			}
 			if (!g_rayFar) {
-				ID3DBlob* b = Compile(RaymarchShaders::kFarFogPS, "ps_5_0");
+				ID3DBlob* b = Compile(RaymarchShaders::kFarFogPS, "ps_5_0", 0);
 				if (!b || FAILED(a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_rayFar))) {
 					SafeRelease(g_rayFar);
 					g_rayFarFailed = true;
@@ -1716,7 +1743,8 @@ namespace FogRenderer
 		// low-res march can be read; the caller's StateGuard restores them, ComputeGuard restores the compute
 		// bindings. Debug only.
 		bool RunProbe(ID3D11DeviceContext* a_ctx, float a_phase, ID3D11ShaderResourceView* a_depthSrv, ID3D11ShaderResourceView* a_sceneSrv,
-			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false, bool a_bindSideBits = false, bool a_bindCarry = false, bool a_bindCascade = false)
+			ID3D11ShaderResourceView* a_landSrv, ID3D11ShaderResourceView* a_marchSrv, bool a_bindLightMask = false, bool a_bindSideBits = false, bool a_bindCarry = false, bool a_bindCascade = false,
+			bool a_bindStylized = false)
 		{
 			const ComputeGuard guard(a_ctx);
 			a_ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1787,7 +1815,18 @@ namespace FogRenderer
 				ID3D11ShaderResourceView* casIn = WindField::CascadeSrv();
 				a_ctx->CSSetShaderResources(25, 1, &casIn);
 			}
+			ID3D11ShaderResourceView* savedStylized[2]{};   // t26 / t27: GroundFogTextures, matching PS (MarchPixel and CompositeOut read them)
+			if (a_bindStylized) {
+				a_ctx->CSGetShaderResources(26, 2, savedStylized);
+				ID3D11ShaderResourceView* styIn[2]{ g_stylized.MaskSrv(), g_stylized.LutSrv() };
+				a_ctx->CSSetShaderResources(26, 2, styIn);
+			}
 			a_ctx->Dispatch(1, 1, 1);
+			if (a_bindStylized) {
+				a_ctx->CSSetShaderResources(26, 2, savedStylized);
+				SafeRelease(savedStylized[0]);
+				SafeRelease(savedStylized[1]);
+			}
 			if (a_bindCascade) {
 				a_ctx->CSSetShaderResources(25, 1, &savedCascade);
 				SafeRelease(savedCascade);
@@ -3160,6 +3199,8 @@ namespace FogRenderer
 			cb.top[0] = a_rc.box[1];
 			cb.top[1] = 4096.0f;   // about 2.5 x the layer's slant length at the lowest slant; beyond that the ray has left the fog
 			cb.top[2] = a_rc.farFog[0] > 0.0f ? 1.0f : 0.0f;   // the columns hold W x the round fade: undo it where the far layer carries the rest (Codex review 2026-11-17)
+			cb.top[3] = a_rc.detail[3];   // StylizedMix: also part of the memcmp cache key below
+			cb.origin[0] = a_rc.fluff[0];   // FluffAmount blends the styled low layer with the plain profile
 			cb.origin[2] = static_cast<float>(kSunScale);
 			cb.origin[3] = a_rc.body[0];
 
@@ -3301,12 +3342,15 @@ namespace FogRenderer
 				}
 				auto& [vol, stats] = built;
 				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - k.started).count();
-				if (k.jobNeedVol && !NoiseVolume::CreateTexture(a_device, vol, k.tex, k.srv)) {
-					k.failed = true;
-					SafeRelease(k.srv);
-					SafeRelease(k.tex);
-					logger::warn("noise kind {}: texture creation failed (volume); staying on fallback", kind);
-					continue;
+				if (k.jobNeedVol) {
+					if (!NoiseVolume::CreateTexture(a_device, vol, k.tex, k.srv)) {
+						k.failed = true;
+						SafeRelease(k.srv);
+						SafeRelease(k.tex);
+						logger::warn("noise kind {}: texture creation failed (volume); staying on fallback", kind);
+						continue;
+					}
+					k.hasRGBA = (vol.channels == 4u);
 				}
 				if (k.jobNeedStats) {
 					k.stats = std::move(stats);
@@ -3332,12 +3376,43 @@ namespace FogRenderer
 			}
 		}
 
+		// GroundFogTextures (t26 mask, t27 tone ramp): read once a strength is above 0, then only when the ini was re-read
+		// (Settings::Generation), so editing a PNG and saving the ini (or the settings page) reloads it; no per-frame I/O.
+		// The textures stay loaded when both strengths go back to 0 (512x512 + 256x96 RGBA8, about 1.1 MB).
+		void UpdateStylizedTextures(ID3D11Device* a_device)
+		{
+			// all four strengths (outdoor [Render] and indoor [Interior]): outdoor 0 / indoor Cartoon still needs the PNGs
+			if (!(Settings::stylizedMaskStrength > 0.0f || Settings::stylizedLutStrength > 0.0f ||
+					Settings::interiorStylizedMaskStrength > 0.0f || Settings::interiorStylizedLutStrength > 0.0f)) return;
+			const unsigned gen = Settings::Generation();
+			if (g_stylizedChecked && gen == g_stylizedGen) return;
+			const bool first = !g_stylizedChecked;   // logged even when nothing was found (a missing folder says so once)
+			g_stylizedChecked = true;
+			g_stylizedGen = gen;
+			static const std::filesystem::path pluginDir = [] {
+				wchar_t     exe[MAX_PATH]{};
+				const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+				return (n > 0 && n < MAX_PATH) ? std::filesystem::path(exe).parent_path() / L"Data" / L"SKSE" / L"Plugins" : std::filesystem::path{};
+			}();
+			if (pluginDir.empty()) return;
+			if (g_stylized.ReloadIfChanged(a_device, pluginDir) || first) {
+				const auto& m = g_stylized.mask;
+				const auto& l = g_stylized.lut;
+				logger::info("GroundFogTextures: stylized_mask.png {} ({}x{}), stylized_lut.png {} ({}x{}) in {}",
+					m.srv ? "loaded" : (m.seen ? "could not be decoded" : "not found"), m.w, m.h,
+					l.srv ? "loaded" : (l.seen ? "could not be decoded" : "not found"), l.w, l.h, PathText(pluginDir / StylizedTextures::kFolder));
+			}
+		}
+
 		bool DrawRaymarchGuarded(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, RE::BSGraphics::RenderTargetData& a_main,
 			RE::BSGraphics::DepthStencilData& a_depth, const FrameParams& a_cb, const D3D11_VIEWPORT& a_vp, const IndoorDrawParams& a_indoor = {}, int a_eye = 0, bool* a_sharedTimer = nullptr,
 			const float* a_lightRefPos = nullptr)
 		{
 			UpdateNoiseKinds(a_device);
-			if (!g_rayVs || !g_rayMarch || !g_rayComposite || !g_rayCb) {
+			UpdateStylizedTextures(a_device);
+			// Select from the same mode that sets rc.body[2], independently of eye/lighting style.
+			const int indoor = a_indoor.active ? 1 : 0;
+			if (!g_rayVs || !g_rayMarch[indoor] || !g_rayComposite[indoor] || !g_rayCb) {
 				LogNoDraw(NoDraw::kResources, "the raymarch shaders or their constant buffer are missing");
 				return false;
 			}
@@ -3406,10 +3481,10 @@ namespace FogRenderer
 				rc.fluff[3] = Settings::edgeTolerance;
 				rc.fluff2[0] = indoorNoiseReady ? (BoundNoiseIsOneFetch() ? 2.0f : 1.0f) : 0.0f;
 				rc.flow[0] = std::clamp(Settings::interiorParticleScale, 0.2f, 20.0f);
-				rc.flow[1] = std::clamp(Settings::interiorFlowSpeed, 0.0f, 20.0f);
+				rc.flow[1] = Settings::flowNoise > 0 ? std::clamp(Settings::interiorFlowSpeed, 0.0f, 20.0f) : 0.0f;
 				rc.flow[2] = std::clamp(Settings::interiorCoarseShare, 0.0f, 1.0f);
 				rc.flow[3] = (indoorNoiseReady && Settings::flowNoise > 0 && WindField::CarrySrv() != nullptr) ? 1.0f : 0.0f;
-				rc.fluff2[1] = (indoorNoiseReady && WindField::VelSrv()) ? (rc.flow[3] < 0.5f && WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
+				rc.fluff2[1] = (indoorNoiseReady && WindField::VelSrv()) ? 1.0f : 0.0f;
 				rc.fluff2[2] = 0.0f;
 				WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
 				const bool indoorCascade = Settings::cliffCascade > 0.0f && WindField::CascadeSrv() != nullptr;
@@ -3417,6 +3492,15 @@ namespace FogRenderer
 				rc.cascade[1] = 80.0f;    // gentler indoor step/balcony vertical fall noise speed (units/s)
 				rc.cascade[2] = 110.0f;   // indoor corridor-scaled XY curtain noise span (units)
 				rc.cascade[3] = 72.0f;    // indoor Z curtain noise span (units)
+				rc.detail[0] = indoorNoiseReady ? Settings::fineDetail : 0.0f;
+				rc.detail[1] = indoorNoiseReady ? Settings::domainWarp : 0.0f;
+				rc.detail[2] = (indoorNoiseReady && BoundNoiseHasRGBA()) ? 1.0f : 0.0f;
+				rc.detail[3] = indoorNoiseReady ? Settings::interiorStylizedMix : 0.0f;   // [Interior] StylizedMix (DarkAlphaCap below reads it)
+				rc.handP[0] = Settings::handParting;
+				rc.handP[1] = (Settings::handParting > 0.0f) ? static_cast<float>(WindField::HandRows(rc.hands, RaymarchShaders::kMaxHandSweeps)) : 0.0f;
+				// GroundFogTextures: the mask is read with LinearWrap (s2), bound with the noise (fluffBound), so it is gated like StylizedMix
+				rc.handP[2] = (indoorNoiseReady && g_stylized.MaskSrv()) ? Settings::interiorStylizedMaskStrength : 0.0f;
+				rc.handP[3] = g_stylized.LutSrv() ? Settings::interiorStylizedLutStrength : 0.0f;
 			} else {
 				rc.box[0] = lo - 1.0f;
 				// CSColumn: the low layer's H <= Thickness, scaled by SurfaceResponse, Banks, Hollow, and Fluff reach (LowLayerTop)
@@ -3446,7 +3530,7 @@ namespace FogRenderer
 					rc.flow2[2] = stats ? nk.stats.q90 : 0.75f;
 					rc.flow2[3] = Settings::billowShade;
 				}
-				rc.fluff2[1] = WindField::VelSrv() ? (rc.flow[0] > 0.5f && rc.flow[0] < 1.5f && WindField::FlowGradSrv() ? 2.0f : 1.0f) : 0.0f;
+				rc.fluff2[1] = WindField::VelSrv() ? 1.0f : 0.0f;
 				rc.fluff2[2] = WindField::FogSrv() ? 1.0f : 0.0f;
 				WindField::ChurnBase(rc.fluff3[0], rc.fluff3[1], rc.fluff3[2]);
 				rc.fluff3[3] = Settings::bankDensity;
@@ -3458,6 +3542,14 @@ namespace FogRenderer
 				rc.cascade[1] = 110.0f;   // vertical cascade noise scroll speed (units/s)
 				rc.cascade[2] = 180.0f;   // XY cascade curtain noise span (units)
 				rc.cascade[3] = 110.0f;   // Z cascade curtain noise span (units)
+				rc.detail[0] = (rc.fluff2[0] > 0.5f) ? Settings::fineDetail : 0.0f;
+				rc.detail[1] = (rc.fluff2[0] > 0.5f) ? Settings::domainWarp : 0.0f;
+				rc.detail[2] = (rc.fluff2[0] > 0.5f && BoundNoiseHasRGBA()) ? 1.0f : 0.0f;
+				rc.detail[3] = (rc.fluff2[0] > 0.5f) ? Settings::stylizedMix : 0.0f;
+				rc.handP[0] = Settings::handParting;
+				rc.handP[1] = (Settings::handParting > 0.0f) ? static_cast<float>(WindField::HandRows(rc.hands, RaymarchShaders::kMaxHandSweeps)) : 0.0f;
+				rc.handP[2] = (rc.fluff2[0] > 0.5f && g_stylized.MaskSrv()) ? Settings::stylizedMaskStrength : 0.0f;
+				rc.handP[3] = g_stylized.LutSrv() ? Settings::stylizedLutStrength : 0.0f;
 				if (CoarseUsable() && g_coarseTop > -1.0e29f) rc.box[1] = std::max(rc.box[1], g_coarseTop + 2.0f);   // wide-valley pool lids
 			}
 			rc.box[2] = a_cb.fluid[2];   // never march further than the field size
@@ -3467,10 +3559,15 @@ namespace FogRenderer
 			rc.body[0] = static_cast<float>(Settings::bodyProfile);
 			if (a_indoor.active) {
 				const auto& styleP = IndoorPresets::ForStyle(Settings::interiorStyle);
-				const float tDark = std::clamp(a_indoor.ambLum / IndoorPresets::kDarkAmbThreshold, 0.0f, 1.0f);
-				const float effDarkFloor = Settings::interiorDarkAlphaFloor >= 0.0f ? Settings::interiorDarkAlphaFloor : IndoorPresets::kDarkAlphaFloor;
-				const float effOpacityCap = Settings::interiorOpacityCap >= 0.0f ? std::max(Settings::interiorOpacityCap, effDarkFloor) : std::max(styleP.opacityCap, effDarkFloor);
-				const float darkAlphaCap = effDarkFloor + (effOpacityCap - effDarkFloor) * tDark;
+				const float rawStyle = std::clamp(rc.detail[3], 0.0f, 2.0f);
+				const float sBase = std::clamp(rawStyle, 0.0f, 1.0f);
+				const float sOver = std::max(rawStyle - 1.0f, 0.0f);
+				// Match outdoor StylizedMix effective per-metre density boost (outdoor 5.60x@1.0, 10.71x@2.0 vs indoor shader 2.57x@1.0, 4.47x@2.0).
+				if (rawStyle > 0.0f) {
+					rc.fog[0] *= (1.0f + 1.18f * sBase + 0.22f * sOver);
+				}
+				const float darkAlphaCap = IndoorPresets::DarkAlphaCap(styleP, Settings::interiorOpacityCap,
+					Settings::interiorDarkAlphaFloor, rawStyle, a_indoor.ambLum);
 				const float floorWork = ToWorking(styleP.floorFloorSrgb);
 				rc.body[2] = 1.0f;
 				rc.body[3] = darkAlphaCap;
@@ -3737,7 +3834,7 @@ namespace FogRenderer
 			}
 			rc.lightInfo[3] = g_glowThisFrame ? 1.0f : 0.0f;
 			// FarFogHalfRes: far layer + far pools at march resolution (edges/sky mismatches stay full resolution in Split B or single pass)
-			const bool farWanted = Settings::farFogHalfRes != 0 && (rc.farFog[0] > 0.0f || rc.poolFar[0] > 0.0f);
+			const bool farWanted = !a_indoor.active && Settings::farFogHalfRes != 0 && (rc.farFog[0] > 0.0f || rc.poolFar[0] > 0.0f);
 			g_farThisFrame = farWanted && !glowBlocked && !(Settings::debugView == 2 || Settings::debugView == 3) && EnsureFarFog(a_device, lowW, lowH);
 			if (farWanted && (glowBlocked || g_rayFarFailed) && !g_farOffLogged) {
 				g_farOffLogged = true;
@@ -3838,6 +3935,15 @@ namespace FogRenderer
 				ID3D11ShaderResourceView* casIn = WindField::CascadeSrv();
 				a_ctx->PSSetShaderResources(25, 1, &casIn);
 			}
+			// t26 (StylizedMaskTex) / t27 (StylizedLutTex), saved/restored outside StateGuard like t25: bound for every pass from
+			// the march to the composite (CompositeM's own-ray taps march too), only while a strength is in use.
+			ID3D11ShaderResourceView* savedStylized[2]{};
+			const bool stylizedBound = rc.handP[2] > 0.0f || rc.handP[3] > 0.0f;
+			if (stylizedBound) {
+				a_ctx->PSGetShaderResources(26, 2, savedStylized);
+				ID3D11ShaderResourceView* styIn[2]{ g_stylized.MaskSrv(), g_stylized.LutSrv() };
+				a_ctx->PSSetShaderResources(26, 2, styIn);
+			}
 
 			// AutoBench: each pass timed on its own while a cycle runs (in VR, eye 0 only so each frame yields one per-pass sample)
 			const bool passTimed = timed && g_benchActive && eyeIdx == 0;
@@ -3855,7 +3961,7 @@ namespace FogRenderer
 			a_ctx->HSSetShader(nullptr, nullptr, 0);
 			a_ctx->DSSetShader(nullptr, nullptr, 0);
 			a_ctx->VSSetShader(g_rayVs, nullptr, 0);
-			a_ctx->PSSetShader(g_rayMarch, nullptr, 0);
+			a_ctx->PSSetShader(g_rayMarch[indoor], nullptr, 0);
 			a_ctx->PSSetConstantBuffers(0, 1, &g_rayCb);
 			// The game's D3D objects are typed as CommonLib's REX::W32 mirrors of the D3D11 interfaces (the same COM objects).
 			auto* const depthSrv = reinterpret_cast<ID3D11ShaderResourceView*>(a_depth.depthSRV);
@@ -3886,7 +3992,6 @@ namespace FogRenderer
 				a_ctx->Draw(3, 0);
 				a_ctx->PSSetShaderResources(0, 3, none);
 				a_ctx->PSSetShaderResources(3, 1, none);
-				a_ctx->OMSetRenderTargets(1, &g_lowRtv, nullptr);   // unbind the history target before it is read
 				g_histLast[eyeIdx] = next;
 				g_histValid[eyeIdx] = true;
 				g_histFrame[eyeIdx] = g_frame;
@@ -3898,6 +4003,8 @@ namespace FogRenderer
 				g_passTimer[1].End(a_ctx);
 				g_passTimer[2].Begin(a_ctx, g_benchTag);
 			}
+			// Each following pass binds its own output before reading the preceding output as an SRV.
+			// No intermediate g_lowRtv rebind is needed (RunProbe also unbinds OM first).
 			// 1b. [Render] FogBlurRadius: blur the march result into its own target; the composite reads that one
 			const bool blurred = BlurRadiusInUse() > 0 && EnsureBlur(a_device, lowW, lowH);
 			if (blurred) {
@@ -3906,7 +4013,6 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(2, 1, &marchOut);
 				a_ctx->Draw(3, 0);
 				a_ctx->PSSetShaderResources(2, 1, none);
-				a_ctx->OMSetRenderTargets(1, &g_lowRtv, nullptr);
 				marchOut = g_blurSrv;
 			}
 			if (passTimed) {
@@ -3917,14 +4023,13 @@ namespace FogRenderer
 			if (g_glowThisFrame) {
 				++g_glowFrames;
 				a_ctx->OMSetRenderTargets(1, &g_glowRtv, nullptr);
-				a_ctx->PSSetShader(g_rayGlow, nullptr, 0);
+				a_ctx->PSSetShader(g_rayGlow[indoor], nullptr, 0);
 				ID3D11ShaderResourceView* glowIn[3]{ depthSrv, WindField::ColumnSrv(), marchOut };
 				a_ctx->PSSetShaderResources(0, 3, glowIn);
 				a_ctx->PSSetShaderResources(4, 1, &upperIn);
 				a_ctx->Draw(3, 0);
 				a_ctx->PSSetShaderResources(0, 3, none);
 				a_ctx->PSSetShaderResources(4, 1, none);
-				a_ctx->OMSetRenderTargets(1, &g_lowRtv, nullptr);   // unbind the glow target before the composite reads it
 			}
 			if (passTimed) {
 				g_passTimer[4].End(a_ctx);
@@ -3942,8 +4047,6 @@ namespace FogRenderer
 				a_ctx->Draw(3, 0);
 				a_ctx->PSSetShaderResources(0, 1, none);
 				a_ctx->PSSetShaderResources(5, 2, none);
-				ID3D11RenderTargetView* unbindFar[2]{ g_lowRtv, nullptr };
-				a_ctx->OMSetRenderTargets(2, unbindFar, nullptr);   // unbind both MRT slots before composite reads t19..t20
 			}
 			if (passTimed) g_passTimer[5].End(a_ctx);
 			if (cover) {
@@ -3963,7 +4066,7 @@ namespace FogRenderer
 			}
 			bool probeOk = false;
 			if (probeSlot >= 0) {
-				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound, cascadeBound);   // the march the composite reads
+				probeOk = RunProbe(a_ctx, 0.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound, cascadeBound, stylizedBound);   // the march the composite reads
 			}
 
 			// 2. composite onto the scene at full resolution
@@ -3984,7 +4087,7 @@ namespace FogRenderer
 			}
 			a_ctx->OMSetBlendState(g_blend, blendFactor, 0xFFFFFFFF);
 			a_ctx->RSSetViewports(1, &a_vp);
-			a_ctx->PSSetShader(split ? (g_farThisFrame ? g_splitPsAFar : g_splitPsA) : g_rayComposite, nullptr, 0);
+			a_ctx->PSSetShader(split ? (g_farThisFrame ? g_splitPsAFar[indoor] : g_splitPsA[indoor]) : g_rayComposite[indoor], nullptr, 0);
 			ID3D11ShaderResourceView* compIn[3]{ depthSrv, WindField::ColumnSrv(), marchOut };
 			// t4 tall layer, t5 far pools, t6 land table, t7 relief (CompositeOut; read only with ReliefGain > 0)
 			ID3D11ShaderResourceView* compUpper[4]{ upperIn, rc.poolFar[0] > 0.0f ? g_coarseSrv : nullptr, landSrv, WindField::ReliefSrv() };
@@ -4013,7 +4116,7 @@ namespace FogRenderer
 				++g_splitFrames;
 				// the full pass, only where the light pass left the stencil at 0 (no tap matched)
 				a_ctx->OMSetDepthStencilState(g_splitTest, 0);
-				a_ctx->PSSetShader(g_splitPsB, nullptr, 0);
+				a_ctx->PSSetShader(g_splitPsB[indoor], nullptr, 0);
 				a_ctx->Draw(3, 0);
 				a_ctx->OMSetRenderTargets(1, &mainRtv, nullptr);   // the count below, and anything after, without our target
 				a_ctx->OMSetDepthStencilState(g_depthOff, 0);
@@ -4095,7 +4198,12 @@ namespace FogRenderer
 				a_ctx->PSSetShaderResources(25, 1, &savedCascade);
 				SafeRelease(savedCascade);
 			}
-			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound, cascadeBound)) {
+			if (stylizedBound) {
+				a_ctx->PSSetShaderResources(26, 2, savedStylized);
+				SafeRelease(savedStylized[0]);
+				SafeRelease(savedStylized[1]);
+			}
+			if (probeSlot >= 0 && probeOk && RunProbe(a_ctx, 1.0f, depthSrv, mainSrv, landSrv, marchOut, lightMaskBound, sideBitsBound, carryBound, cascadeBound, stylizedBound)) {
 				a_ctx->CopyResource(g_probeStaging[probeSlot], g_probeBuf);
 				if (g_probeMeta[probeSlot].sweepStep >= 0) {
 					g_sweep.probed = true;   // this step's probe is submitted
@@ -4608,6 +4716,7 @@ namespace FogRenderer
 			}
 		}
 
+		WeatherFog::WatchCsSettings();   // throttled internally; refresh CS compatibility indoors and with OutdoorEnable=0 too
 		auto* cell = player->GetParentCell();
 		auto* space = player->GetWorldspace();
 		const bool isInterior = cell && cell->IsInteriorCell();

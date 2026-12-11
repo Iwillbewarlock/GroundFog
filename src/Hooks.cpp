@@ -266,8 +266,14 @@ namespace Hooks
 		const bool usesEffects = Settings::drawStage != Settings::DrawStage::kAfterWaterEffects;
 		const auto& chosen = usesEffects ? g_effects : g_water;
 		if (!chosen.written) {
-			logger::error("the chosen draw stage '{}' could not be hooked: no fog will be drawn. Try DrawStage={} in GroundFog.ini",
-				chosen.name, usesEffects ? 1 : 2);
+			// Only the effects stage has a fallback: without the water-effects call no frame is counted (above), so
+			// pointing at DrawStage=2 would not help.
+			if (usesEffects && g_water.written) {
+				logger::error("the chosen draw stage '{}' could not be hooked: no fog will be drawn. Try DrawStage=1 in GroundFog.ini",
+					chosen.name);
+			} else {
+				logger::error("the chosen draw stage '{}' could not be hooked: no fog will be drawn", chosen.name);
+			}
 		}
 	}
 

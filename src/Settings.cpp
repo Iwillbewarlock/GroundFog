@@ -131,7 +131,11 @@ namespace Settings
 			const auto key = Lower(SKSE::stl::utf16_to_utf8(a_section).value_or("")) + "|" +
 			                 Lower(SKSE::stl::utf16_to_utf8(a_key).value_or(""));
 			const auto it = g_values.find(key);
-			return it == g_values.end() ? std::wstring{} : SKSE::stl::utf8_to_utf16(it->second).value_or(L"");
+			if (it != g_values.end() && !it->second.empty()) {
+				return SKSE::stl::utf8_to_utf16(it->second).value_or(L"");
+			}
+			const auto sh = g_shipped.find(key);
+			return (sh == g_shipped.end() || sh->second.empty()) ? std::wstring{} : SKSE::stl::utf8_to_utf16(sh->second).value_or(L"");
 		}
 
 		void ReadFloat(const wchar_t* a_section, const wchar_t* a_key, float& a_out, float a_min, float a_max)
@@ -213,13 +217,16 @@ namespace Settings
 		ReadFloat(L"Interior", L"RandomVariation", interiorRandomVariation, 0.0f, 1.0f);
 		ReadFloat(L"Interior", L"WeatherCoupling", interiorWeatherCoupling, 0.0f, 1.0f);
 		ReadFloat(L"Interior", L"BankAmount", interiorBankAmount, 0.0f, 1.0f);
-		ReadFloat(L"Interior", L"OpacityCap", interiorOpacityCap, -1.0f, 0.95f);
-		ReadFloat(L"Interior", L"DarkAlphaFloor", interiorDarkAlphaFloor, -1.0f, 0.60f);
+		ReadFloat(L"Interior", L"OpacityCap", interiorOpacityCap, -1.0f, 0.98f);
+		ReadFloat(L"Interior", L"DarkAlphaFloor", interiorDarkAlphaFloor, -1.0f, 0.95f);
 		ReadFloat(L"Interior", L"Steepness", interiorSteepness, 0.2f, 4.0f);
 		ReadFloat(L"Interior", L"SurfaceResponse", interiorSurfaceResponse, 0.0f, 1.0f);
 		ReadFloat(L"Interior", L"ParticleScale", interiorParticleScale, 0.2f, 20.0f);
 		ReadFloat(L"Interior", L"FlowSpeed", interiorFlowSpeed, 0.0f, 20.0f);
 		ReadFloat(L"Interior", L"CoarseShare", interiorCoarseShare, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"StylizedMix", interiorStylizedMix, 0.0f, 2.0f);
+		ReadFloat(L"Interior", L"StylizedMaskStrength", interiorStylizedMaskStrength, 0.0f, 1.0f);
+		ReadFloat(L"Interior", L"StylizedLutStrength", interiorStylizedLutStrength, 0.0f, 1.0f);
 		ReadInt(L"Gameplay", L"FogSight", fogSight, 0, 1);
 		ReadFloat(L"Gameplay", L"FogSightStrength", fogSightStrength, 0.0f, 1.0f);
 		int stage = static_cast<int>(drawStage);
@@ -274,6 +281,12 @@ namespace Settings
 		ReadFloat(L"Render", L"FlowNoiseSpeed", flowNoiseSpeed, 0.0f, 8.0f);
 		ReadFloat(L"Render", L"ParticleScale", particleScale, 0.2f, 20.0f);
 		ReadFloat(L"Render", L"CoarseShare", coarseShare, 0.0f, 1.0f);
+		ReadFloat(L"Render", L"FineDetail", fineDetail, 0.0f, 2.0f);
+		ReadFloat(L"Render", L"DomainWarp", domainWarp, 0.0f, 2.0f);
+		ReadFloat(L"Render", L"HandParting", handParting, 0.0f, 2.0f);
+		ReadFloat(L"Render", L"StylizedMix", stylizedMix, 0.0f, 2.0f);
+		ReadFloat(L"Render", L"StylizedMaskStrength", stylizedMaskStrength, 0.0f, 1.0f);
+		ReadFloat(L"Render", L"StylizedLutStrength", stylizedLutStrength, 0.0f, 1.0f);
 		ReadBool(L"Render", L"OutdoorEnable", outdoorEnable);
 		ReadFloat(L"Render", L"BillowShade", billowShade, 0.0f, 1.0f);
 		ReadInt(L"Render", L"TopClumps", topClumps, 0, 2);
@@ -454,6 +467,20 @@ namespace Settings
 		bool                                  g_haveWrite{ false };
 		std::chrono::steady_clock::time_point g_lastCheck{};
 		constexpr auto                        kCheckInterval = std::chrono::seconds(2);
+		// Write in place (not temp+MoveFileExW) so MO2 USVFS updates the existing GroundFog.ini in its mod folder
+		// instead of spawning a shadowing copy in Overwrite; guard against empty payloads and verify flush+close.
+		bool WriteFileAtomic(const std::filesystem::path& a_path, const std::string& a_text)
+		{
+			if (a_text.empty()) {
+				return false;
+			}
+			std::ofstream file{ a_path, std::ios::binary | std::ios::trunc };
+			if (!file || !(file << a_text) || !file.flush()) {
+				return false;
+			}
+			file.close();
+			return !file.fail();
+		}
 	}
 
 	bool ResetToDefaults()
@@ -474,8 +501,7 @@ namespace Settings
 		const std::string text = IniEdit::SetValue(IniEdit::SetValue(std::string(reinterpret_cast<const char*>(kDefaultIni), sizeof(kDefaultIni)), "General",
 														"MenuLanguage", std::to_string(menuLanguage)),
 			"General", "LowSpec", std::to_string(lowSpec));
-		std::ofstream file{ path, std::ios::binary | std::ios::trunc };
-		if (!file || !(file << text)) {
+		if (!WriteFileAtomic(path, text)) {
 			logger::warn("menu: reset to defaults: {} could not be written (the old ini is in {})", PathText(path), PathText(backup));
 			return false;
 		}
@@ -496,12 +522,37 @@ namespace Settings
 			text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 		}
 		const std::string out = IniEdit::SetValue(text, a_section, a_key, a_value);
-		std::ofstream     file{ path, std::ios::binary | std::ios::trunc };
-		if (!file || !(file << out)) {
+		if (!WriteFileAtomic(path, out)) {
 			logger::warn("menu: {} could not be written; [{}] {} = {} not saved", PathText(path), a_section, a_key, a_value);
 			return false;
 		}
 		logger::info("menu: [{}] {} = {}", a_section, a_key, a_value);
+		return true;
+	}
+
+	bool WriteValues(const std::vector<KeyValueEdit>& a_edits, const char* a_label)
+	{
+		if (a_edits.empty()) {
+			return true;
+		}
+		const std::filesystem::path path{ IniPath() };
+		std::string                 text;
+		{
+			std::ifstream in{ path, std::ios::binary };
+			if (!in) {
+				logger::warn("menu: {} could not be read; batch ({}) not saved", PathText(path), a_label ? a_label : "preset");
+				return false;
+			}
+			text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+		}
+		for (const auto& e : a_edits) {
+			text = IniEdit::SetValue(text, e.section, e.key, e.value);
+		}
+		if (!WriteFileAtomic(path, text)) {
+			logger::warn("menu: {} could not be written; batch ({}) not saved", PathText(path), a_label ? a_label : "preset");
+			return false;
+		}
+		logger::info("menu: applied {} ({} keys)", a_label ? a_label : "preset", a_edits.size());
 		return true;
 	}
 
@@ -578,12 +629,13 @@ namespace Settings
 			const std::scoped_lock lock(g_snapshotLock);
 			listed = g_interiorSnapshot.cells.size();
 		}
-		logger::info("settings: Interior Enable={} Style={} ResidentialFog={} WorldSize={:.0f} DensityScale={:.2f} HeightScale={:.2f} Brightness={:.2f} VanillaMist={} VanillaMistScope={} BaseFloorScale={:.2f} VanillaMistBoost={:.2f} VanillaMistSuppression={:.2f} WispStrength={:.2f} RandomVariation={:.2f} WeatherCoupling={:.2f} BankAmount={:.2f} OpacityCap={:.2f} DarkAlphaFloor={:.2f} Steepness={:.2f} SurfaceResponse={:.2f} ParticleScale={:.2f} FlowSpeed={:.2f} CoarseShare={:.2f}; InteriorCells {} listed",
+		logger::info("settings: Interior Enable={} Style={} ResidentialFog={} WorldSize={:.0f} DensityScale={:.2f} HeightScale={:.2f} Brightness={:.2f} VanillaMist={} VanillaMistScope={} BaseFloorScale={:.2f} VanillaMistBoost={:.2f} VanillaMistSuppression={:.2f} WispStrength={:.2f} RandomVariation={:.2f} WeatherCoupling={:.2f} BankAmount={:.2f} OpacityCap={:.2f} DarkAlphaFloor={:.2f} Steepness={:.2f} SurfaceResponse={:.2f} ParticleScale={:.2f} FlowSpeed={:.2f} CoarseShare={:.2f} StylizedMix={:.2f} StylizedMaskStrength={:.2f} StylizedLutStrength={:.2f}; InteriorCells {} listed",
 			interiorEnable, interiorStyle, interiorResidentialFog, interiorWorldSize, interiorDensityScale, interiorHeightScale, interiorBrightness, interiorVanillaMist, interiorVanillaMistScope,
 			interiorBaseFloorScale, interiorVanillaMistBoost, interiorVanillaMistSuppression, interiorWispStrength, interiorRandomVariation, interiorWeatherCoupling, interiorBankAmount,
-			interiorOpacityCap, interiorDarkAlphaFloor, interiorSteepness, interiorSurfaceResponse, interiorParticleScale, interiorFlowSpeed, interiorCoarseShare, listed);
-		logger::info("settings: Render OutdoorEnable={} FlowNoise={} FlowNoiseSpeed={} ParticleScale={:.2f} CoarseShare={:.2f} BillowShade={} TopClumps={} NoiseType={} NoiseOneFetch={} BodyProfile={}",
-			outdoorEnable, flowNoise, flowNoiseSpeed, particleScale, coarseShare, billowShade, topClumps,
+			interiorOpacityCap, interiorDarkAlphaFloor, interiorSteepness, interiorSurfaceResponse, interiorParticleScale, interiorFlowSpeed, interiorCoarseShare,
+			interiorStylizedMix, interiorStylizedMaskStrength, interiorStylizedLutStrength, listed);
+		logger::info("settings: Render OutdoorEnable={} FlowNoise={} FlowNoiseSpeed={} ParticleScale={:.2f} CoarseShare={:.2f} FineDetail={:.2f} DomainWarp={:.2f} HandParting={:.2f} StylizedMix={:.2f} StylizedMaskStrength={:.2f} StylizedLutStrength={:.2f} BillowShade={} TopClumps={} NoiseType={} NoiseOneFetch={} BodyProfile={}",
+			outdoorEnable, flowNoise, flowNoiseSpeed, particleScale, coarseShare, fineDetail, domainWarp, handParting, stylizedMix, stylizedMaskStrength, stylizedLutStrength, billowShade, topClumps,
 			noiseType, noiseOneFetch, bodyProfile);
 		logger::info("settings: HeightResolution={} RecenterDistance={} HeightRetriesPerFrame={}",
 			heightResolution, recenterDistance, heightRetriesPerFrame);

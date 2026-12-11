@@ -291,10 +291,9 @@ namespace ShaderCache
 		return hr;
 	}
 
-	// Starts compiling in the background (once), on up to 4 threads at a time (half the hardware threads): the jobs do
-	// not depend on one another. False if the job could not start; the first use then compiles on the render thread,
-	// as without the cache.
-	inline bool StartPrecompile(std::vector<Job> a_jobs)
+	// Starts compiling in the background (once), on up to 4 threads at a time by default (half the hardware threads) so
+	// runtime startup stays gentle; offline tools (ShaderPack) may pass a higher a_maxThreads to use all cores.
+	inline bool StartPrecompile(std::vector<Job> a_jobs, std::size_t a_maxThreads = 0)
 	{
 		auto&                 s = detail::Get();
 		const std::lock_guard guard(s.lock);
@@ -303,7 +302,7 @@ namespace ShaderCache
 		const auto dir = s.disk;
 		const auto ship = s.ship;
 		try {
-			s.job = std::async(std::launch::async, [jobs = std::move(a_jobs), dir, ship]() {
+			s.job = std::async(std::launch::async, [jobs = std::move(a_jobs), dir, ship, a_maxThreads]() {
 				auto&                    state = detail::Get();
 				const auto               start = std::chrono::steady_clock::now();
 				std::atomic<std::size_t> next{ 0 };
@@ -326,7 +325,8 @@ namespace ShaderCache
 					}
 				};
 				const std::size_t        hw = std::max(1u, std::thread::hardware_concurrency());
-				const std::size_t        threads = std::min({ std::size_t{ 4 }, std::max<std::size_t>(1, hw / 2), std::max<std::size_t>(1, jobs.size()) });
+				const std::size_t        limit = a_maxThreads > 0 ? a_maxThreads : std::min<std::size_t>(4, std::max<std::size_t>(1, hw / 2));
+				const std::size_t        threads = std::min(limit, std::max<std::size_t>(1, jobs.size()));
 				std::vector<std::thread> pool;
 				try {
 					for (std::size_t t = 1; t < threads; ++t) pool.emplace_back(work);

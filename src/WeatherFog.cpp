@@ -315,8 +315,11 @@ namespace WeatherFog
 			}
 			// Fallbacks are CS's struct defaults (ExponentialHeightFog.h; boot list: not disabled).
 			using CsLinearRules::CsValue;
+			// CS 2.0's Feature::Load also requires this Data/Shaders/Features manifest, including bundled features.
+			// Match Linear Lighting: a failed filesystem query is unknown, not proof that the feature is absent.
+			const bool   ehfInstalled = CsFeatureIni(L"ExponentialHeightFog.ini") != CsLinearRules::File::kMissing;
 			const bool   ehfDisabledAtBoot = CsValue(def, user, "Disable at Boot", "ExponentialHeightFog", 0.0) != 0.0;
-			const bool   ehfOn = !ehfDisabledAtBoot && CsValue(def, user, "Exponential Height Fog", "enabled", 0.0) != 0.0;
+			const bool   ehfOn = ehfInstalled && !ehfDisabledAtBoot && CsValue(def, user, "Exponential Height Fog", "enabled", 0.0) != 0.0;
 			const double density = CsValue(def, user, "Exponential Height Fog", "fogDensity", 0.005);
 			const double noVanilla = CsValue(def, user, "Exponential Height Fog", "disableVanillaFog", 1.0);
 			const bool   useVanilla = CsValue(def, user, "Exponential Height Fog", "useVanillaFogSettings", 1.0) != 0.0;
@@ -467,7 +470,7 @@ namespace WeatherFog
 	// CS settings changed on disk (CS menu save, or the file created or removed): rebuild. Runs even with the weather
 	// link off, because the automatic colour space comes from the same file. Limit: CS's in-memory per-weather
 	// values are not followed.
-	static void WatchCsSettings()
+	void WatchCsSettings()
 	{
 		const auto t = std::chrono::steady_clock::now();
 		if (g_renderer.load() != Renderer::kCommunityShaders || t - g_lastCsCheck <= std::chrono::seconds(5)) {
@@ -491,7 +494,6 @@ namespace WeatherFog
 
 	float CurrentFactor()
 	{
-		WatchCsSettings();
 		if (!Settings::weatherFog) {
 			return 1.0f;
 		}

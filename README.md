@@ -1,8 +1,9 @@
 # GroundFog
 
-An SKSE plugin for Skyrim Special Edition that draws a thin layer of fog on the ground outdoors, moved by a small
-real-time wind simulation around the player. One DLL, one ini and a folder of compiled shaders; no ESP, nothing stored in saves, no shader files of
-other mods changed.
+An SKSE plugin for Skyrim Special Edition that draws a thin layer of fog on the ground outdoors and, since 0.5.0,
+indoors, moved by a small real-time wind simulation around the player. One DLL, one ini, three preset inis, a folder
+of compiled shaders and an optional stylized texture folder (`GroundFogTextures`); no ESP, nothing stored in saves,
+no shader files of other mods changed.
 
 Mod page: https://www.nexusmods.com/skyrimspecialedition/mods/198571
 
@@ -17,6 +18,9 @@ Mod page: https://www.nexusmods.com/skyrimspecialedition/mods/198571
   (the game's own sun shadows), and torches, fires and spells held ready light the fog around them.
 - Since 0.4.0 the layer has a shape in depth: a billowing top, clumps and wisps that drift with the wind and rise where
   the air is stirred. Arrows and spell projectiles cut a groove into it and push the air aside as they fly.
+- Since 0.5.0 also indoors (`[Interior]`, styles 1 to 3, optionally replacing the game's own floor mist), with
+  independent outdoor (`[Render]`) and indoor (`[Interior]`) stylized look controls (`StylizedMix`, optional 2D brush
+  mask `StylizedMaskStrength`, and luminance-preserving 3-band tone ramp `StylizedLutStrength`).
 - Optional, off by default (`[Gameplay] FogSight`): an actor seen through the fog is seen in less light, by the fog
   on the line between the two, so fog helps sneaking as darkness does. Hearing, movement and the line of sight stay the
   game's own.
@@ -26,12 +30,17 @@ Settings are in `dist/SKSE/Plugins/GroundFog.ini`, each with a comment. The ini 
 With SKSE Menu Framework installed there is a settings page in game (English and Korean), with a button that puts
 the shipped ini back (the old one is kept as `GroundFog.ini.bak`).
 
+Three presets ship in `dist/SKSE/Plugins/presets`: `GroundFog_1_SkyrimVanilla.ini` (the shipped default),
+`GroundFog_2_RealisticNature.ini` and `GroundFog_3_Cartoon.ini`. They are for copying over `GroundFog.ini` by hand; on
+the SKSE Menu Framework page you can also mix them independently for outdoor and indoor fog (e.g. outdoor Realistic
+Nature + indoor Cartoon).
+
 ## Requirements
 
 - SKSE64 and Address Library for SKSE Plugins.
-- Runtimes: built for Skyrim SE and AE through CommonLibSSE-NG (run by the author on 1.6.1170; 1.7.104 loaded and
-  drew fog in a short test). Skyrim VR is built from the same source with the `release-vr` preset (verified offline;
-  not yet tested on a VR headset by the author).
+- Runtimes: built for Skyrim SE and AE through CommonLibSSE-NG. Run by the author on 1.6.1170; 1.7.104 loaded and
+  drew fog in a short test. Skyrim VR is built separately from the same source with `build-vr.cmd` (preset
+  `release-vr`).
 - Optional: powerofthree's Tweaks, for region and worldspace names in the log and for EditorID keys in the ini.
 - Optional: SKSE Menu Framework 3, for the in-game settings page.
 - `[Gameplay] FogSight` was read from and run on 1.6.1170 only. On other runtimes it looks for the same calls and
@@ -68,7 +77,7 @@ Offline tools in `tools/offline` (none of them needs the game):
   columns; `RaymarchShaders.h` is the march and the composite; `PlacementRules.h`, `RegionRules.h`,
   `WorldspaceRules.h`, `WeatherRules.h` and `FogConditions.h` decide where and when fog forms; `Hooks.cpp` and
   `CallScan.cpp` find the draw points.
-- `dist/` the ini and the compiled shaders (`GroundFogShaders`, 49 files) as shipped.
+- `dist/` the ini, the three preset inis (`presets`), the compiled shaders (`GroundFogShaders`, 57 files) and the optional stylized textures (`GroundFogTextures`) as shipped.
 - `extern/CommonLibSSE-NG` submodule (alandtse/CommonLibVR, v16.1.0).
 
 ## License
@@ -102,5 +111,4 @@ as well. Version 0.1.0 of the mod was built against the older MIT-licensed Commo
 - powerofthree: the `GetFormEditorID` export of po3 Tweaks, called for names when it is installed; and Enhanced
   Invisibility and Papyrus Extender (both GPL-3.0), which showed where the game computes detection: `FogSight` hooks
   the perk entry point call inside that function.
-- paweljarosz, `zelda-fog-defold` (MIT): inspiration for outdoor alternating wake eddies behind moving actors (`ActorEddies`).
 - CommonLibSSE-NG contributors.

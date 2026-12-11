@@ -2,7 +2,8 @@
 //   every preset key exists in the shipped ini, on one line (counted in the text) and once in the preset; a full copy of
 //   the shipped ini with LowSpec 1 and 2; a minimal user ini; a value the user changed is kept; a number written
 //   differently counts as the shipped value; LowSpec 0 changes nothing; the two grid sizes go together (either one the
-//   user's keeps both) and stay whole multiples (Settings.cpp's rule).
+//   user's keeps both) and stay whole multiples (Settings.cpp's rule); the 0.5.0 keys (indoor StylizedMix, CliffCascade,
+//   FlowNoise) are in the level-1 set.
 
 #include "DefaultIni.h"
 #include "LowSpec.h"
@@ -184,6 +185,30 @@ int RunLowSpecChecks()
 		const auto r = LowSpec::Apply(v, shipped, 1);
 		Check(Get(v, "render|raymarchsteps") == "18" && Get(v, "wind|singlestepfps") == "20" && r.kept.empty(), "low-spec 1 with a minimal user ini",
 			"steps " + Get(v, "render|raymarchsteps") + ", one step down to " + Get(v, "wind|singlestepfps") + " fps");
+	}
+	{
+		// 0.5.0 keys (18 entries: 17 at level 1, far fog at level 2): the indoor StylizedMix split from [Render], CliffCascade
+		// and FlowNoise 0 (their compute passes and march reads off) are set at level 1 under a minimal user ini, and a preset
+		// that moves CliffCascade off the shipped value (2. Realistic Nature 0.90) keeps it.
+		constexpr const char* kNew[] = { "interior|stylizedmix", "wind|cliffcascade", "render|flownoise" };
+		int                   level1 = 0;
+		for (const auto& e : LowSpec::kEntries) {
+			level1 += e.level == 1 ? 1 : 0;
+		}
+		Map         v = Merged(shipped, "[General]\nLowSpec = 1\n");
+		const auto  r = LowSpec::Apply(v, shipped, 1);
+		bool        allZero = true;
+		std::string got;
+		for (const auto* k : kNew) {
+			allZero = allZero && LowSpecPresetValue(k, 1) == "0" && LowSpecPresetValue(k, 0).empty() && Get(v, k) == "0";
+			got += std::string(k) + "=" + Get(v, k) + " ";
+		}
+		Map        nature = Merged(shipped, shippedText + "\n[Wind]\nCliffCascade = 0.90\n");
+		const auto rn = LowSpec::Apply(nature, shipped, 1);
+		Check(std::size(LowSpec::kEntries) == 18 && level1 == 17 && allZero && r.kept.empty() && Get(nature, "wind|cliffcascade") == "0.90" && rn.kept.size() == 1,
+			"low-spec 0.5.0 keys: indoor stylized mix, cliff cascade and swirl flow off at level 1",
+			std::to_string(std::size(LowSpec::kEntries)) + " entries (" + std::to_string(level1) + " at level 1); " + got + "; after a 0.90 CliffCascade " +
+				Get(nature, "wind|cliffcascade") + " (kept " + std::to_string(rn.kept.size()) + ")");
 	}
 	{
 		// A value the user changed is theirs; a number written differently (0.50 for 0.5) is still the shipped value.

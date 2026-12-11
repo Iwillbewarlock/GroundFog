@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 
 // Screen-space raymarch of the ground fog (idea from yomotsu ground-fog 2: a thin 2D field inflated in height,
 // marched per pixel against the scene depth; code written fresh). Two pixel passes on a fullscreen triangle:
@@ -66,9 +67,14 @@ namespace RaymarchShaders
 		float indoor[4];        // indoor 1a (DESIGN-indoor-1a-draw.md section 4): x = floorFloor working-space (>0 Style 3 lower 35%, <0 Style 2 full layer, 0 Style 1), y = indoorRes (N), z = 1 if IndoorLightMask (t21) bound, w = indoorFade (0..1)
 		float stereo[4];        // x = eyeX (left pixel of the scene area in the target: 0 on SE/AE and VR left eye, eye width on VR right eye), y = 1 if IndoorSideBits (t23) bound, z = indoor upper haze active (Style 2) OR outdoor ParticleScale (0 = 1.0), w = indoor wisp strength OR outdoor CoarseShare encoded as 2 + share (0 = exact 0.6/0.4)
 		float cascade[4];       // cliff/ledge spillover curtain (2026-12-06): x = strength (0 = off / unbound), y = vertical fall noise speed (units/s), z = XY noise span (units), w = Z noise span (units)
+		float detail[4];        // near-field fine detail & analytic curl warp (2026-12-07): x = FineDetail (0 = off), y = DomainWarp (0 = off), z = 1 if NoiseVol is 4-channel RGBA8, w = StylizedMix (0 = realistic, 1 = Zelda silk mist, up to 2 = strong)
+		float handP[4];         // sub-texel 3D hand/forearm/blade parting (2026-12-07): x = HandParting strength (0 = off), y = active capsule count (0..8),
+		                        // z = StylizedMaskStrength (0..1; 0 = off or t26 unbound), w = StylizedLutStrength (0..1; 0 = off or t27 unbound)
+		float hands[8][2][4];   // kMaxHandSweeps x 2: [0] = start xyz + radius, [1] = end xyz + strength (0..1)
 	};
 	inline constexpr int kMaxTubes = 24;   // = Streaks::kMaxRows and MAX_TUBES in the shader
-	static_assert(sizeof(RayCB) == 16 * (86 + 2 * kMaxTubes));
+	inline constexpr int kMaxHandSweeps = 8;   // = HandParting::kMaxHandSweeps and MAX_HAND_SWEEPS in the shader
+	static_assert(sizeof(RayCB) == 16 * (88 + 2 * kMaxTubes + 2 * kMaxHandSweeps));
 	inline constexpr int kMaxLocalLights = 16;
 
 	inline constexpr float kUpperSteepnessCpp = 1.0f;   // the HLSL kUpperSteepness (the tall layer's profile)
@@ -121,6 +127,9 @@ cbuffer RayCB : register(b0)
 	float4 IndoorP;        // indoor 1a: x = floorFloor (>0 lower 35%, <0 full layer), y = indoorRes, z = IndoorLightMask bound, w = indoorFade
 	float4 Stereo;         // x = eyeX (target X offset of this eye's scene area; 0 on SE/AE and VR left eye), y = 1 if IndoorSideBits (t23) bound, z = indoor upper haze OR outdoor ParticleScale, w = indoor wisp strength OR outdoor CoarseShare (2+share)
 	float4 CascadeP;       // cliff/ledge spillover curtain: x = strength (0 = off / unbound), y = fall noise speed (units/s), z = XY noise span, w = Z noise span
+	float4 DetailP;        // near-field fine detail & analytic warp: x = FineDetail (0 = off), y = DomainWarp (0 = off), z = 1 if NoiseVol has RGBA8 fine channels, w = StylizedMix (0 = off, 1 = standard layered silk, up to 2 = strong)
+	float4 HandP;          // x = hand parting strength (0 = off), y = active count (0..8), z = StylizedMaskStrength (t26; 0 = off), w = StylizedLutStrength (t27; 0 = off)
+	float4 Hands[16];      // MAX_HAND_SWEEPS x 2: start xyz + radius, end xyz + strength
 };
 
 static const float kUnitsPerMetre = 70.0;
@@ -261,13 +270,32 @@ float ProfileDensity(float h, float H, float a, float a_shape)
 )"
 
 	// Shared by both passes: march one full-resolution pixel's ray to its scene depth.
+// Shared by the march and the cached sun kernel; no RayCB dependency.
+#define GROUNDFOG_STYLIZED_COLUMN R"(
+void StylizedColParams(float a_H, float a_W, bool a_indoor, float a_mix, out float a_effH, out float a_effW)
+{
+	const float rawMix = clamp(a_mix, 0.0, 2.0);
+	if (rawMix > 0.0) {
+		const float sBase = saturate(rawMix);
+		const float sOver = max(rawMix - 1.0, 0.0);
+		const float hScale = a_indoor ? lerp(1.0, lerp(0.72, 0.60, sOver), sBase) : lerp(1.0, lerp(0.42, 0.34, sOver), sBase);
+		const float wScale = a_indoor ? (lerp(1.0, 1.85, sBase) * (1.0 + 0.45 * sOver)) : (lerp(1.0, 2.35, sBase) * (1.0 + 0.55 * sOver));
+		a_effH = max(a_H * hScale, min(a_H, 12.0));
+		a_effW = a_W * wScale;
+	} else {
+		a_effH = a_H;
+		a_effW = a_W;
+	}
+}
+)"
+
 #define GROUNDFOG_MARCH_CORE R"(
 Texture2D<float>  SceneDepth : register(t0);
 Texture2D<float4> Columns    : register(t1);   // H, W, ground z * known, known
 Texture2D<float2> UpperCols  : register(t4);   // the tall layer (steam, pooled fog): H x known, W x known; unbound = none
 Texture2D<float4> SunCols    : register(t12);  // SunShadow: optical depth toward the sun at 0, 1/3, 2/3, 1 of the cell's top (kSunColsCS)
 Texture2DArray<float> SunShadowMap : register(t13);   // the game's sun shadow map array (depthStencils[kSHADOWMAPS]); read only while ShadowUse.x = 1
-Texture3D<float2> NoiseVol   : register(t14);  // 32^3 R8G8_UNORM: R = ClumpNoise (4 cells), G = Noise (8 cells); read when Fluff2.x > 0.5
+Texture3D<float4> NoiseVol   : register(t14);  // 32^3 R8G8 or 64^3 R8G8B8A8_UNORM: R = Clump (4 cells), G = Detail (8 cells), B/A = pre-warped fine wisps (16/12 cells); read when Fluff2.x > 0.5
 Texture2D<float2> VelCols    : register(t15);  // wind velocity (units/s) for churn lift; read when Fluff2.y > 0.5
 Texture2D<float2> FogField   : register(t16);  // simulated fog (x = rho, y = delta) for settled-depth self-shadow; read when Fluff2.z > 0.5
 Texture2D<float2> NoiseCorr  : register(t18);  // FlowNoise: the bound volume's clump (R) and detail (G) correlation with itself shifted by
@@ -277,17 +305,48 @@ Texture2D<float>  FlowGrad        : register(t22);   // precomputed 2D FlowGradi
 Texture2D<uint>   IndoorSideBits  : register(t23);   // indoor 1a: N x N R8_UINT 4-bit face block (0=E, 1=N, 2=W, 3=S; read when Body.z > 0.5 && Stereo.y > 0.5)
 Texture2D<float2> CarryCols       : register(t24);   // indoor/outdoor cumulative origin - position displacement (world units)
 Texture2D<float4> CascadeCols     : register(t25);   // conservative cliff/ledge spillover curtain: (topZ*m, botZ*m, m, phase); read when CascadeP.x > 0
+Texture2D<float4> StylizedMaskTex : register(t26);   // GroundFogTextures/stylized_mask.png (RGBA8 seamless: ribbons, swirls, wisp tips, crevices); read when HandP.z > 0
+Texture2D<float4> StylizedLutTex  : register(t27);   // GroundFogTextures/stylized_lut.png (256x96 sRGB, 3 bands: day, dungeon, dusk); read when HandP.w > 0
 SamplerState      LinearClamp : register(s0);
 SamplerComparisonState ShadowCmp : register(s1);      // less-equal comparison, linear
 SamplerState      LinearWrap  : register(s2);  // wrapping linear sampler for NoiseVol
 static const float kUpperSteepness = 1.0;      // gentler than the low layer: pooled fog and steam keep more density up high
 static const float kIndoorZJump    = 24.0;     // matches IndoorFieldMath::kMaxStepUnits (guards against floorZ water jumps across open SideBits)
 
-bool IsIndoor() { return Body.z > 0.5; }
+bool IsIndoor()
+{
+#ifdef GF_INDOOR
+	return (GF_INDOOR != 0);
+#else
+	// IndoorP.x is a signed lighting lift. Offline tools use the existing Body.z flag.
+	return Body.z > 0.5;
+#endif
+}
+// These features are zeroed by FogRenderer for indoor draws. Leave the macro-less
+// offline shaders untouched, including diagnostic combinations of constant-buffer fields.
+#if defined(GF_INDOOR) && GF_INDOOR
+#define GF_OUTDOOR_ONLY 0
+#else
+#define GF_OUTDOOR_ONLY 1
+#endif
 bool IndoorSideBitsOn() { return Stereo.y > 0.5; }
 bool IndoorUpperOn() { return Stereo.z > 0.5; }
 float IndoorWispStrength() { return clamp(Stereo.w, 0.0, 20.0); }
 float OutdoorParticleScale() { return Stereo.z > 0.01 ? Stereo.z : 1.0; }
+// The composite's depth test for one low-res upsampling tap (CompositeM and kNoMatchPS share it, so the light/full split
+// and AutoBench's count stay identical). True if the tap is taken; a_rel = its relative depth gap, a_tol = the tolerance
+// its weight (1 - a_rel / a_tol) fades over. Outdoors a_tol = a_edgeTol (as before). Indoors a tap farther than this
+// pixel (fog or a lamp's glow behind a foreground silhouette) gets half the tolerance and none past 48 units: that one-way
+// bleed drew bright halos around dark objects (2026-12-10). The !(<=) test also skips NaN.
+bool UpsampleTapPass(float a_tapDist, float a_myDist, float a_edgeTol, out float a_rel, out float a_tol)
+{
+	a_rel = abs(a_tapDist - a_myDist) / max(a_myDist, 1.0);
+	const bool indoorFgBleed = IsIndoor() && (a_tapDist > a_myDist);
+	a_tol = indoorFgBleed ? (a_edgeTol * 0.5) : a_edgeTol;
+	if (indoorFgBleed && (a_tapDist - a_myDist) > 48.0) return false;
+	return a_rel <= a_tol;
+}
+)" R"(
 int2 IndoorCoord(float2 a_cuv)
 {
 	const int n = max((int)IndoorP.y, 1);
@@ -520,6 +579,7 @@ static const float  kCorrTexels = 32.0;   // NoiseVolume::kCorrSize
 static const float  kDetailScale = 2.3;   // FluffNoiseAt's detail read (NoiseVolume::kDetailScale)
 static const float2 kFluffClumpFade  = float2(260.0, 680.0);   // march step lengths over which FluffNoise fades the clumps ...
 static const float2 kFluffDetailFade = float2(160.0, 400.0);   // ... and the detail toward 0.5 (no far shimmer)
+static const float2 kFluffFineFade   = float2(120.0, 320.0);   // ... and RGBA fine wisps (B/A) + analytic curl warp toward 0 (Nyquist-safe)
 
 // The mix's correlation with itself shifted horizontally by a_shift (units), with the clump and detail reads faded as
 // FluffNoiseAt fades them: each channel's correlation (NoiseCorr) weighed by its share of the mix's variance.
@@ -549,27 +609,98 @@ float FlowCorrelation(float2 a_shift, float a_clumpFade, float a_detailFade)
 	return (vc * rc + vd * rd) / max(vc + vd, 1e-8);
 }
 
-// The two-scale noise (clumps wC + fine detail wD; default 0.6 / 0.4) at volume position a_p, the detail and then the clumps faded toward
-// 0.5 for long march steps (no far shimmer). Fluff2.x > 1.5 uses roxorvic NOISE_ONE_FETCH (1 3D read for both channels).
-float FluffNoiseAt(float3 a_p, float a_clumpFade, float a_detailFade)
+// Zero-fetch analytic 3D wind-shear curl/roll warp in noise UV space (DomainWarp, DetailP.y).
+// Uses 3 sin + cross-product 2nd-harmonic twist (half the SFU cost of 6 trig calls) and fades before far march steps.
+float3 NearCurlWarp(float3 a_p, float a_stepLen, float a_pScale, float a_up)
+{
+	const float scaleF = max(a_pScale, 0.85);
+	const float warpFade = 1.0 - smoothstep(140.0 * scaleF, 380.0 * scaleF, a_stepLen);
+	if (!(warpFade > 0.0)) return float3(0.0, 0.0, 0.0);
+	const float3 q = a_p * 6.2831853;
+	const float  t = Misc.w * 0.22;
+	const float3 s = sin(float3(q.y + q.z * 0.8 + t, q.z - q.x * 0.8 - t * 0.85, q.x + q.y + t * 0.6));
+	const float3 w = float3(
+		s.x + 0.38 * s.y * s.z,
+		s.y - 0.38 * s.z * s.x,
+		0.65 * (s.z + 0.32 * s.x * s.y));
+	const float amp = 0.085 * min(DetailP.y, 2.0) * warpFade * lerp(0.55, 1.15, saturate(a_up));
+	return w * amp;
+}
+
+// Zelda-style layered silk mist helpers (StylizedMix, DetailP.w; 0 = bit-exact realistic, 0..1 = full layered silk):
+// C-infinity smooth layer-banded parallax shear (no floor discontinuities, bounded in time, smooth zero-velocity gain).
+float3 StylizedLayerShear(float a_up, float a_layers, float2 a_dir, float a_spanXY, float a_styleMix)
+{
+	const float  u = saturate(a_up);
+	const float  softStep = u + (0.42 / (6.2831853 * a_layers)) * sin(6.2831853 * a_layers * u);
+	const float  dLen = length(a_dir);
+	const float2 baseDir = float2(0.832, 0.555);
+	const float  dirGain = smoothstep(0.0, 12.0, dLen);
+	const float2 dirN = dLen > 1e-4 ? (a_dir / dLen) : baseDir;
+	const float2 shearDir = baseDir * 36.0 + dirN * (48.0 * dirGain);
+	const float2 perp = float2(-baseDir.y, baseDir.x);
+	const float2 shiftXY = (shearDir + perp * (26.0 * sin(softStep * 6.2831853 + Misc.w * 0.30))) * (softStep - 0.5);
+	return float3(shiftXY / max(a_spanXY, 1.0), 0.16 * softStep) * a_styleMix;
+}
+
+// Analytic box-filtered cos(2*pi*N*u + phi) with Gaussian side-lobe suppression clipped to body [0, a_top] in plain height a_H.
+// Phase u = h / a_H is unclamped above H so billowing crests [H, top] continue oscillating instead of clamping to cos(phi) > 0.
+// Integer N gives zero uniform-weight mean over [0, 1] for fixed phi (approximate with non-uniform BodyProfile; LocalGlowFog stays smooth).
+float StylizedSheetWave(float a_ha, float a_hb, float a_H, float a_top, float a_noise, float3 a_world, float a_layers)
+{
+	const float invH = 1.0 / max(a_H, 1.0);
+	const float topClamped = max(a_top, 1.0);
+	if (max(a_ha, a_hb) < 0.0 || min(a_ha, a_hb) > topClamped) return 0.0;
+	const float lo = max(min(a_ha, a_hb), 0.0);
+	const float hi = min(max(a_ha, a_hb), topClamped);
+	const float uA = lo * invH;
+	const float uB = hi * invH;
+	const float du = uB - uA;
+	const float uMid = 0.5 * (uA + uB);
+	const float theta = 6.2831853 * a_layers;
+	const float phi = (a_noise - 0.5) * 1.65 + 0.35 * sin(Misc.w * 0.45 + (a_world.x + a_world.y) * 0.004);
+	const float halfSpan = 0.5 * theta * du;
+	const float sinc = halfSpan > 1e-3 ? (sin(halfSpan) / halfSpan) : 1.0;
+	const float aa = sinc * exp(-0.45 * halfSpan * halfSpan);
+	return cos(theta * uMid + phi) * aa;
+}
+
+// Single source of truth for StylizedMix (0..2) low-height compression and density concentration across march, TubeCut, SkySelfShade, and LocalGlowFog.
+)" GROUNDFOG_STYLIZED_COLUMN R"(
+void StylizedColParams(float a_H, float a_W, bool a_indoor, out float a_effH, out float a_effW)
+{
+	StylizedColParams(a_H, a_W, a_indoor, DetailP.w, a_effH, a_effW);
+}
+
+// The two-scale noise (clumps wC + fine detail wD; default 0.6 / 0.4) plus zero-extra-fetch RGBA fine wisps (B/A)
+// packed into the same 64^3 3D volume read. Returns float2(baseRG, fineBA); fineBA is 0.5 when off or faded out.
+float2 FluffNoiseAtEx(float3 a_p, float a_clumpFade, float a_detailFade, float a_fineFade)
 {
 	const bool  detailOn = a_detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);
+	const bool  fineOn = DetailP.x > 0.0 && DetailP.z > 0.5 && a_fineFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);
 	const bool  customShare = Stereo.w > 1.5;
 	const float wC = customShare ? saturate(Stereo.w - 2.0) : 0.6;
 	const float wD = customShare ? (1.0 - wC) : 0.4;
 	[branch] if (Fluff2.x > 1.5) {
-		if (a_clumpFade <= 0.0 && !detailOn) return 0.5;
-		const float2 ng = NoiseVol.SampleLevel(LinearWrap, a_p, 0).rg;
-		const float  c = a_clumpFade > 0.0 ? lerp(0.5, ng.r, a_clumpFade) : 0.5;
-		const float  d = detailOn ? lerp(0.5, ng.g, a_detailFade) : 0.5;
-		return c * wC + d * wD;
+		if (a_clumpFade <= 0.0 && !detailOn && !fineOn) return float2(0.5, 0.5);
+		const float4 n4 = NoiseVol.SampleLevel(LinearWrap, a_p, 0);
+		const float  c = a_clumpFade > 0.0 ? lerp(0.5, n4.r, a_clumpFade) : 0.5;
+		const float  d = detailOn ? lerp(0.5, n4.g, a_detailFade) : 0.5;
+		const float  rawFine = saturate(0.5 + (0.58 * n4.b + 0.42 * n4.a - 0.5) * 1.38);
+		const float  f = fineOn ? lerp(0.5, rawFine, a_fineFade) : 0.5;
+		return float2(c * wC + d * wD, f);
 	}
 	float c = 0.5;
 	[branch] if (a_clumpFade > 0.0) c = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p, 0).r, a_clumpFade);
 	// AutoBench "detail noise off" (Tune2.w bit 1): what the second volume read costs
 	float d = 0.5;
 	[branch] if (detailOn) d = lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p * kDetailScale + 0.13, 0).g, a_detailFade);
-	return c * wC + d * wD;
+	return float2(c * wC + d * wD, 0.5);
+}
+
+float FluffNoiseAt(float3 a_p, float a_clumpFade, float a_detailFade)
+{
+	return FluffNoiseAtEx(a_p, a_clumpFade, a_detailFade, 0.0).x;
 }
 
 )" R"(
@@ -608,22 +739,38 @@ float FlowGradient(float2 a_cuv, float2 a_vel)
 	return 0.5 * (gx + gy);
 }
 
-float FluffNoise(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float a_up)
+float2 FluffNoiseEx(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float a_up, float3 a_handWarp,
+	out float2 a_carry, out bool a_haveCarry)
 {
-	if (!(Fluff2.x > 0.5)) return 0.5;
+	a_carry = float2(0.0, 0.0);
+	a_haveCarry = false;
+	if (!(Fluff2.x > 0.5)) return float2(0.5, 0.5);
 	const float clumpFade = 1.0 - smoothstep(kFluffClumpFade.x, kFluffClumpFade.y, a_stepLen);
 	const float detailFade = 1.0 - smoothstep(kFluffDetailFade.x, kFluffDetailFade.y, a_stepLen);
-	if (clumpFade <= 0.0 && detailFade <= 0.0) return 0.5;
-	const float  pScale = OutdoorParticleScale();
-	const float  spanXY = kFluffSpanXY * pScale;
-	const float  spanZ  = kFluffSpanZ * pScale;
-	const float3 p = float3(a_world.xy - FarN.xy, a_world.z - Misc.w * kFluffRise) / float3(spanXY, spanXY, spanZ);
+	const float pScale = OutdoorParticleScale();
+	const float fineScale = max(pScale, 0.85);
+	const float fineFade = (DetailP.x > 0.0 && DetailP.z > 0.5 && a_stepLen > 1e-3)
+		? (1.0 - smoothstep(kFluffFineFade.x * fineScale, kFluffFineFade.y * fineScale, a_stepLen)) : 0.0;
+	if (clumpFade <= 0.0 && detailFade <= 0.0 && fineFade <= 0.0) return float2(0.5, 0.5);
+	const float spanXY = kFluffSpanXY * pScale;
+	const float spanZ  = kFluffSpanZ * pScale;
+	float3      p = float3(a_world.xy - FarN.xy, a_world.z - Misc.w * kFluffRise) / float3(spanXY, spanXY, spanZ);
+	[branch] if (DetailP.y > 0.0 && a_stepLen > 1e-3) {
+		p += NearCurlWarp(p, a_stepLen, pScale, a_up);
+	}
+	[branch] if (DetailP.w > 0.0 && a_stepLen > 1e-3) {
+		p += StylizedLayerShear(a_up, 3.0, Fluff3.xy + a_vel * 0.35, spanXY, clamp(DetailP.w, 0.0, 2.0));
+	}
+	if (HandP.x > 0.0) p -= a_handWarp;
 	[branch] if (Flow.x > 1.5) {
 		// Outdoor wind-relative 2-pass MacCormack Carry: single 3D noise fetch (cuts 2-phase noise cost in half,
 		// preserves Flow.x == 0 bit-exact FNV-1a and Flow.x == 1 RunFlowNoiseChecks).
-		float2 carry = CarryCols.SampleLevel(LinearClamp, a_cuv, 0) * (lerp(0.65, 1.35, saturate(a_up)) * Flow.y);
+		a_carry = CarryCols.SampleLevel(LinearClamp, a_cuv, 0);
+		a_haveCarry = true;
+		// Share the raw texel, retaining each caller's original multiply/clamp order.
+		float2 carry = a_carry * (lerp(0.65, 1.35, saturate(a_up)) * Flow.y);
 		carry *= min(1.0, 260.0 / max(length(carry), 1e-3));
-		return FluffNoiseAt(p + float3(carry / spanXY, 0.0), clumpFade, detailFade);
+		return FluffNoiseAtEx(p + float3(carry / spanXY, 0.0), clumpFade, detailFade, fineFade);
 	}
 	[branch] if (Flow.x > 0.5) {
 		float2      rel = a_vel * (lerp(kFlowShear.x, kFlowShear.y, saturate(a_up)) * Flow.y) - Fluff3.xy;
@@ -632,13 +779,29 @@ float FluffNoise(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, fl
 		const float2 flow = rel * kFlowPeriod;
 		const float  time = Misc.w / kFlowPeriod;
 		const float  phaseA = frac(time), phaseB = frac(time + 0.5);
-		const float  nA = FluffNoiseAt(p - float3(flow * (phaseA / spanXY), 0.0), clumpFade, detailFade);
-		const float  nB = FluffNoiseAt(p - float3(flow * (phaseB / spanXY), 0.0), clumpFade, detailFade);
+		const float2 nA = FluffNoiseAtEx(p - float3(flow * (phaseA / spanXY), 0.0), clumpFade, detailFade, fineFade);
+		const float2 nB = FluffNoiseAtEx(p - float3(flow * (phaseB / spanXY), 0.0), clumpFade, detailFade, fineFade);
 		const float  w = abs(phaseA * 2.0 - 1.0);
 		const float  rho = FlowCorrelation(0.5 * flow, clumpFade, detailFade);
-		return saturate(0.5 + (lerp(nA, nB, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rho, 1e-3)));
+		const float  baseN = saturate(0.5 + (lerp(nA.x, nB.x, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rho, 1e-3)));
+		const float  rhoFine = lerp(1.0, 0.0, smoothstep(0.0, 0.08 * spanXY, length(flow)));
+		const float  fineN = (fineFade > 0.0) ? saturate(0.5 + (lerp(nA.y, nB.y, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rhoFine, 0.5))) : 0.5;
+		return float2(baseN, fineN);
 	}
-	return FluffNoiseAt(p, clumpFade, detailFade);
+	return FluffNoiseAtEx(p, clumpFade, detailFade, fineFade);
+}
+
+// Keep the original helper signature for point-density and offline callers.
+float2 FluffNoiseEx(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float a_up, float3 a_handWarp)
+{
+	float2 carry;
+	bool haveCarry;
+	return FluffNoiseEx(a_world, a_stepLen, a_cuv, a_vel, a_up, a_handWarp, carry, haveCarry);
+}
+
+float FluffNoise(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float a_up)
+{
+	return FluffNoiseEx(a_world, a_stepLen, a_cuv, a_vel, a_up, float3(0.0, 0.0, 0.0)).x;
 }
 
 // Plain 3D fluff noise without FlowNoise (used by GlowSigmaAt so kGlowPS stays free of FlowGradient's 4-tap VelCols reads
@@ -802,42 +965,55 @@ float IndoorFlowGrad(float2 a_cuv, float2 a_vel)
 	return FlowGradient(a_cuv, a_vel);
 }
 
-float IndoorFluffNoiseAt(float3 a_p, float a_clumpFade, float a_detailFade, bool a_detailOn, float a_coarseW)
+float2 IndoorFluffNoiseAtEx(float3 a_p, float a_clumpFade, float a_detailFade, bool a_detailOn, float a_coarseW, float a_fineFade)
 {
+	const bool fineOn = DetailP.x > 0.0 && DetailP.z > 0.5 && a_fineFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);
 	[branch] if (Fluff2.x > 1.5) {
-		const float2 ng = NoiseVol.SampleLevel(LinearWrap, a_p, 0).rg;
-		const float  c = a_clumpFade > 0.0 ? lerp(0.5, ng.r, a_clumpFade) : 0.5;
-		const float  d = a_detailOn ? lerp(0.5, ng.g, a_detailFade) : 0.5;
-		return lerp(d, c, a_coarseW);
+		const float4 n4 = NoiseVol.SampleLevel(LinearWrap, a_p, 0);
+		const float  c = a_clumpFade > 0.0 ? lerp(0.5, n4.r, a_clumpFade) : 0.5;
+		const float  d = a_detailOn ? lerp(0.5, n4.g, a_detailFade) : 0.5;
+		const float  rawFine = saturate(0.5 + (0.58 * n4.b + 0.42 * n4.a - 0.5) * 1.38);
+		const float  f = fineOn ? lerp(0.5, rawFine, a_fineFade) : 0.5;
+		return float2(lerp(d, c, a_coarseW), f);
 	}
 	const float c = a_clumpFade > 0.0 ? lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p, 0).r, a_clumpFade) : 0.5;
 	const float d = a_detailOn ? lerp(0.5, NoiseVol.SampleLevel(LinearWrap, a_p * kDetailScale + 0.13, 0).g, a_detailFade) : 0.5;
-	return lerp(d, c, a_coarseW);
+	return float2(lerp(d, c, a_coarseW), 0.5);
 }
 
-float IndoorFluffNoiseFlow(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float2 a_carry, float a_up)
+float2 IndoorFluffNoiseFlowEx(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float2 a_carry, float a_up, float3 a_handWarp)
 {
-	if (!(Fluff2.x > 0.5)) return 0.5;
+	if (!(Fluff2.x > 0.5)) return float2(0.5, 0.5);
 	const float clumpFade = 1.0 - smoothstep(kFluffClumpFade.x, kFluffClumpFade.y, a_stepLen);
 	const float detailFade = 1.0 - smoothstep(kFluffDetailFade.x, kFluffDetailFade.y, a_stepLen);
 	const bool  detailOn = detailFade > 0.0 && !(fmod(Tune2.w, 2.0) > 0.5);
-	if (clumpFade <= 0.0 && !detailOn) return 0.5;
 	// Indoors reuses Flow.xyz for live-tunable [Interior] ParticleScale, FlowSpeed, CoarseShare (fallback defaults if zero).
 	const float pScale = Flow.x > 0.05 ? clamp(Flow.x, 0.2, 20.0) : 1.8;
+	const float fineScale = max(pScale * (kIndoorFluffSpanXY / kFluffSpanXY), 0.35);
+	const float fineFade = (DetailP.x > 0.0 && DetailP.z > 0.5 && a_stepLen > 1e-3)
+		? (1.0 - smoothstep(kFluffFineFade.x * fineScale, kFluffFineFade.y * fineScale, a_stepLen)) : 0.0;
+	if (clumpFade <= 0.0 && !detailOn && fineFade <= 0.0) return float2(0.5, 0.5);
 	const float fSpd = Flow.x > 0.05 ? clamp(Flow.y, 0.0, 20.0) : 2.0;
 	const float coarseW = Flow.x > 0.05 ? saturate(Flow.z) : 0.62;
 	const float spanXY = kIndoorFluffSpanXY * pScale;
 	const float spanZ = kIndoorFluffSpanZ * pScale;
-	const float3 p = float3(a_world.xy - Misc.w * float2(3.5, 1.8), a_world.z - Misc.w * kIndoorFluffRise) /
-	                 float3(spanXY, spanXY, spanZ);
+	float3      p = float3(a_world.xy - Misc.w * float2(3.5, 1.8), a_world.z - Misc.w * kIndoorFluffRise) /
+	                float3(spanXY, spanXY, spanZ);
+	[branch] if (DetailP.y > 0.0 && a_stepLen > 1e-3) {
+		p += NearCurlWarp(p, a_stepLen, fineScale, a_up);
+	}
+	[branch] if (DetailP.w > 0.0 && a_stepLen > 1e-3) {
+		p += StylizedLayerShear(a_up, 2.0, float2(3.5, 1.8) + a_vel * 0.35, spanXY, clamp(DetailP.w, 0.0, 2.0));
+	}
+	if (HandP.x > 0.0) p -= a_handWarp * 1.35;
 	[branch] if (Fluff2.y > 0.5 && !(Tune2.w > 3.5) && Flow.w > 0.5 && fSpd > 1e-3) {
 		float2 carry = a_carry * clamp(fSpd * 0.55, 0.0, 2.5);
 		carry *= min(1.0, 260.0 / max(length(carry), 1e-3));
 		const float churnZ = clamp(FluffChurn(a_vel) * 0.28 * min(fSpd, 6.0), 0.0, 120.0);
 		// carry = origin - x: sampling x + carry transports noise features WITH the velocity.
-		return IndoorFluffNoiseAt(p + float3(carry / spanXY, -churnZ / spanZ), clumpFade, detailFade, detailOn, coarseW);
+		return IndoorFluffNoiseAtEx(p + float3(carry / spanXY, -churnZ / spanZ), clumpFade, detailFade, detailOn, coarseW, fineFade);
 	}
-	const float  v2 = dot(a_vel, a_vel);
+	const float v2 = dot(a_vel, a_vel);
 	[branch] if (Fluff2.y > 0.5 && v2 > 1.0 && fSpd > 1e-3) {
 		const float shear = lerp(0.75, 1.45, saturate(a_up));
 		float2      rel = a_vel * (shear * fSpd);
@@ -849,13 +1025,21 @@ float IndoorFluffNoiseFlow(float3 a_world, float a_stepLen, float2 a_cuv, float2
 		const float  time = Misc.w / kIndoorFlowPeriod;
 		const float  phaseA = frac(time);
 		const float  phaseB = frac(time + 0.5);
-		const float  nA = IndoorFluffNoiseAt(p - stepUV * phaseA, clumpFade, detailFade, detailOn, coarseW);
-		const float  nB = IndoorFluffNoiseAt(p - stepUV * phaseB, clumpFade, detailFade, detailOn, coarseW);
+		const float2 nA = IndoorFluffNoiseAtEx(p - stepUV * phaseA, clumpFade, detailFade, detailOn, coarseW, fineFade);
+		const float2 nB = IndoorFluffNoiseAtEx(p - stepUV * phaseB, clumpFade, detailFade, detailOn, coarseW, fineFade);
 		const float  w = abs(phaseA * 2.0 - 1.0);
 		const float  rho = lerp(1.0, 0.35, smoothstep(0.0, 36.0 * pScale, length(flow3)));
-		return saturate(0.5 + (lerp(nA, nB, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rho, 0.25)));
+		const float  baseN = saturate(0.5 + (lerp(nA.x, nB.x, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rho, 0.25)));
+		const float  rhoFine = lerp(1.0, 0.0, smoothstep(0.0, 0.08 * spanXY, length(flow3)));
+		const float  fineN = (fineFade > 0.0) ? saturate(0.5 + (lerp(nA.y, nB.y, w) - 0.5) * rsqrt(max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * rhoFine, 0.5))) : 0.5;
+		return float2(baseN, fineN);
 	}
-	return IndoorFluffNoiseAt(p, clumpFade, detailFade, detailOn, coarseW);
+	return IndoorFluffNoiseAtEx(p, clumpFade, detailFade, detailOn, coarseW, fineFade);
+}
+
+float IndoorFluffNoiseFlow(float3 a_world, float a_stepLen, float2 a_cuv, float2 a_vel, float2 a_carry, float a_up)
+{
+	return IndoorFluffNoiseFlowEx(a_world, a_stepLen, a_cuv, a_vel, a_carry, a_up, float3(0.0, 0.0, 0.0)).x;
 }
 
 float IndoorFluffClumps(float a_up, float a_noise, float a_churnF)
@@ -966,9 +1150,10 @@ float BillowShadeSpan(float a_hBillow, float a_billowTop, float a_H, float a_a, 
 	return a_billowTop > hB ? ProfileSpan(hB, a_billowTop, a_billowTop, a_a, a_shape) : 0.0;
 }
 
-// Optical depth of a cliff/ledge spillover curtain (CascadeCols t25: pre-multiplied topZ*m, botZ*m, m, phase) over the
-// world-Z span [a_za, a_zb] of a ray step. Conserves total optical mass across arbitrary drop heights (meanRho = W / span)
-// and scrolls 3D noise downward (-Z) so the curtain visibly cascades over cliff edges without altering the OFF path.
+// Optical depth of a cliff/ledge spillover curtain (CascadeCols t25: pre-multiplied topZ*m, botZ*m, m, phase) over a
+// ray step. Outdoors evaluates density at the jittered sample height a_world.z so E_J[dt * rho(ray(t))] matches the true
+// integral along steep cliffs without frozen-column [a_za, a_zb] staircase slicing; indoors keeps vertical interval
+// overlap for thin steps. Conserves optical mass across drop heights and scrolls 3D noise downward (-Z).
 float CascadeLayerTau(float3 a_world, float4 a_cas, float a_za, float a_zb, float a_stepLen, float a_dz, out float a_bright)
 {
 	a_bright = 0.7;
@@ -976,25 +1161,38 @@ float CascadeLayerTau(float3 a_world, float4 a_cas, float a_za, float a_zb, floa
 	const float topZ = a_cas.x / a_cas.z;
 	const float botZ = a_cas.y / a_cas.z;
 	const float span = max(topZ - botZ, 12.0);
-	float       ovFrac = 0.0;
-	float       zMid = 0.5 * (a_za + a_zb);
-	if (abs(a_dz) > 1e-3) {
-		const float ovLo = max(min(a_za, a_zb), botZ);
-		const float ovHi = min(max(a_za, a_zb), topZ);
-		if (!(ovHi > ovLo)) return 0.0;
-		ovFrac = saturate((ovHi - ovLo) / abs(a_dz));
-		zMid = 0.5 * (ovLo + ovHi);
+	float       ovFrac = 1.0;
+	float       uH = 0.5;
+	float       edgeFade = 1.0;
+	if (!IsIndoor()) {
+		if (a_world.z < botZ || a_world.z > topZ) return 0.0;
+		uH = saturate((a_world.z - botZ) / span);
+		edgeFade = smoothstep(0.0, 0.22, uH) * (1.0 - smoothstep(0.78, 1.0, uH));
 	} else {
-		if (zMid < botZ || zMid > topZ) return 0.0;
-		ovFrac = 1.0;
+		float zMid = 0.5 * (a_za + a_zb);
+		if (abs(a_dz) > 1e-3) {
+			const float ovLo = max(min(a_za, a_zb), botZ);
+			const float ovHi = min(max(a_za, a_zb), topZ);
+			if (!(ovHi > ovLo)) return 0.0;
+			ovFrac = saturate((ovHi - ovLo) / abs(a_dz));
+			zMid = 0.5 * (ovLo + ovHi);
+		} else {
+			if (zMid < botZ || zMid > topZ) return 0.0;
+		}
+		uH = saturate((zMid - botZ) / span);
+		edgeFade = lerp(0.55, 1.0, smoothstep(0.0, 0.16, uH)) * (1.0 - smoothstep(0.84, 1.0, uH));
 	}
-	const float uH = saturate((zMid - botZ) / span);
-	const float edgeFade = lerp(0.55, 1.0, smoothstep(0.0, 0.16, uH)) * (1.0 - smoothstep(0.84, 1.0, uH));
-	float       nMul = 1.0;
+	float nMul = 1.0;
 	[branch] if (Fluff2.x > 0.5) {
 		const float3 nw = float3(a_world.xy / max(CascadeP.z, 16.0), (a_world.z + FarN.z * CascadeP.y) / max(CascadeP.w, 16.0));
-		const float2 cn = NoiseVol.SampleLevel(LinearWrap, nw, 0);
-		nMul = lerp(0.45, 1.65, 0.65 * cn.x + 0.35 * cn.y);
+		const float4 cn4 = NoiseVol.SampleLevel(LinearWrap, nw, 0);
+		float        cMix = 0.65 * cn4.x + 0.35 * cn4.y;
+		[branch] if (DetailP.x > 0.0 && DetailP.z > 0.5 && a_stepLen > 1e-3) {
+			const float fineFade = 1.0 - smoothstep(kFluffFineFade.x, kFluffFineFade.y, a_stepLen);
+			const float f = 0.58 * cn4.z + 0.42 * cn4.w;
+			cMix = saturate(cMix + (f - 0.5) * 0.45 * min(DetailP.x, 2.0) * fineFade);
+		}
+		nMul = lerp(0.45, 1.65, cMix);
 	}
 	const float wEq = a_cas.z * (max(Fluff.z, 32.0) / kUnitsPerMetre) * min(CascadeP.x, 3.0);
 	const float meanRho = wEq / max(span / kUnitsPerMetre, 0.5);
@@ -1016,6 +1214,21 @@ float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_
 	const float rho = a_W / (a_H / kUnitsPerMetre) * ProfileDensity(a_h, a_H, a_a, a_shape);
 	return FogP.x * a_k * rho * (a_stepLen / kUnitsPerMetre);
 }
+
+// Stylized brush mask (t26 StylizedMaskTex, HandP.z): one seamless RGBA tap. a_xy: the step's position, already moved with
+// the base drift; a_drift (world units, carry or velocity) and the height a_h shear it so it neither repeats nor stretches
+// straight up; a_span: the noise's XY span. Faded out over the step length (a_scale x 140..420 units) so far steps do not
+// sparkle. Returns the envelope (0 = no effect; a_sm is then 0.5 everywhere, which is neutral).
+float StylizedMaskTap(float2 a_xy, float2 a_drift, float a_h, float a_span, float a_scale, float a_stepLen, out float4 a_sm)
+{
+	a_sm = float4(0.5, 0.5, 0.5, 0.5);
+	const float mEnv = saturate(HandP.z) * (1.0 - smoothstep(140.0 * a_scale, 420.0 * a_scale, a_stepLen));
+	[branch] if (mEnv > 0.0) {
+		const float2 uv = (a_xy + a_drift * 0.45 + float2(a_h * 0.35, -a_h * 0.25)) / (a_span * 1.45);
+		a_sm = StylizedMaskTex.SampleLevel(LinearWrap, uv, 0);
+	}
+	return mEnv;
+}
 )" R"(
 // 3D volumetric profile optical depth for a low-layer column (after roxorvic's FogAt; GPL-3.0, used with permission):
 // the body over [0, top] (FluffTop: billowing with the noise, lifted where the air is stirred) is LayerTau's exact
@@ -1023,69 +1236,363 @@ float LayerTau(float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_
 // FluffClumps at the step's height; the wisps over the top are returned apart (a_wisp; their own midpoint over the
 // part of the step in their band). Returns the body. a_billowTop: the top without the churn lift (BillowShade).
 float FluffLayerTau(float3 a_world, float2 a_cuv, IndoorTap a_tap, float a_ground, float a_ha, float a_hb, float a_h, float a_H, float a_W, float a_k,
-	float a_stepLen, float a_dz, out float a_top, out float a_wisp, out float a_plainTop, out float a_billowTop)
+	float a_stepLen, float a_dz, float3 a_handWarp, float a_handRim, out float a_top, out float a_wisp, out float a_plainTop, out float a_billowTop, out float a_detailRim)
 {
 	a_top = a_H;
 	a_wisp = 0.0;
 	a_plainTop = 0.0;
 	a_billowTop = a_H;
+	a_detailRim = 0.0;
 	float body = 0.0;
 	[branch] if (IsIndoor()) {
 		if (a_H >= 1.0 && a_W > 0.0 && max(a_ha, a_hb) > 0.0 && min(a_ha, a_hb) < a_H * kIndoorFluffReachMax) {
+			const float  rawMix = clamp(DetailP.w, 0.0, 2.0);
+			const float  sBase = saturate(rawMix);
+			const float  sOver = max(rawMix - 1.0, 0.0);
+			float        effH, effW;
+			StylizedColParams(a_H, a_W, true, effH, effW);
 			float2 vel, carry;
 			IndoorSampleFlowFieldsFromTap(a_tap, a_cuv, vel, carry);
-			const float  noise = IndoorFluffNoiseFlow(a_world, a_stepLen, a_cuv, vel, carry, saturate(a_h / a_H));
+			const float2 nf = IndoorFluffNoiseFlowEx(a_world, a_stepLen, a_cuv, vel, carry, saturate(a_h / effH), a_handWarp);
+			const float  noise = nf.x;
+			const float  fineN = nf.y;
 			const float  churnF = saturate(FluffChurn(vel) / kIndoorFluffLiftSpd);
-			const float  puff = saturate(a_H / max(Fluff.z, 1.0));
-			const float  billow = FluffBillow(noise, a_stepLen);
-			const float  top = clamp(a_H * (1.0 + kIndoorFluffBillow * puff * billow + kIndoorFluffLift * churnF), 1.0, max(Box.y - a_ground, a_H));
+			const float  puff = saturate(effH / max(Fluff.z, 1.0));
+			float        billow = FluffBillow(noise, a_stepLen);
+			const bool   fineActive = DetailP.x > 0.0 && DetailP.z > 0.5 && a_stepLen > 1e-3;
+			const float  pScaleIn = Flow.x > 0.05 ? clamp(Flow.x, 0.2, 20.0) : 1.8;
+			const float  fineScaleIn = max(pScaleIn * (kIndoorFluffSpanXY / kFluffSpanXY), 0.35);
+			const float  fineFadeIn = fineActive ? (1.0 - smoothstep(kFluffFineFade.x * fineScaleIn, kFluffFineFade.y * fineScaleIn, a_stepLen)) : 0.0;
+			const float  fineEff = fineActive ? (min(DetailP.x, 2.0) * fineFadeIn) : 0.0;
+			// yomotsu SwirlDetail: sharpen fine tendrils in disturbed swirl cores & hand-parted rims (fades cleanly to neutral with fineEff).
+			const float  stir = fineEff > 0.0 ? saturate(churnF * 1.15 + a_handRim * 1.40) : 0.0;
+			const float  sharpFine = fineEff > 0.0 ? lerp(fineN, smoothstep(0.18, 0.82, fineN), 0.75 * stir) : 0.5;
+			float        fineDelta = fineEff > 0.0 ? ((sharpFine - 0.5) * 2.0) : 0.0;
+			[branch] if (sBase > 0.0 && fineEff > 0.0) {
+				fineDelta = lerp(fineDelta, sin(fineDelta * 1.5707963) * 0.72, 0.65 * sBase);
+			}
+			[branch] if (fineEff > 0.0) {
+				billow = clamp(billow + 0.22 * fineEff * fineDelta, -1.35, 1.35);
+			}
+			const float  top = clamp(effH * (1.0 + kIndoorFluffBillow * puff * billow + kIndoorFluffLift * churnF), 1.0, max(Box.y - a_ground, effH));
 			a_top = top;
 			a_billowTop = top;
-			a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
+			if (sBase > 0.0) {
+				const float tauOrig = LayerTau(a_ha, a_hb, a_h, top, effW, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
+				const float tauCap = LayerTau(a_ha, a_hb, a_h, top, effW, a_k, lerp(FogP.y, 0.35, sBase), a_stepLen, a_dz, 0.0);
+				a_plainTop = lerp(tauOrig, tauCap, sBase);
+			} else {
+				a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
+			}
 			const bool  sloped = abs(a_dz) > 1e-3 * top;
 			const float hB = sloped ? clamp(0.5 * (a_ha + a_hb), 0.0, top) : a_h;
-			body = a_plainTop * IndoorFluffClumps(saturate(hB / top), noise, churnF);
-			const float wTop = max(min(top * (1.0 + kIndoorFluffWispReach), a_H * kIndoorFluffReachMax), top + 1.0);
+			const float upB = saturate(hB / top);
+			body = a_plainTop * IndoorFluffClumps(upB, noise, churnF);
+			[branch] if (fineEff > 0.0) {
+				const float edgeBand = smoothstep(0.15, 0.85, upB);
+				// PA_CreamPlume dual-zone sculpting (dense billow fold core + soft translucent outer veil, mean ~1.0; gated by fineEff).
+				const float mixN = saturate(noise + fineDelta * 0.22 * fineEff);
+				const float veil = smoothstep(0.05, 0.48, mixN);
+				const float core = smoothstep(0.42, 0.82, mixN);
+				const float dual = 0.32 * veil + 1.05 * core + 0.44;
+				const float dualW = saturate(0.42 * fineEff) * (0.35 + 0.65 * edgeBand);
+				body *= clamp((1.0 + fineEff * (0.85 * edgeBand + 0.28) * fineDelta) * lerp(1.0, dual, dualW), 0.10, 2.25);
+				// CS-free analytic crevice darkening + silver-lined crest & hand-parted rim sheen (weighted by absorbed in MarchPixel).
+				// Indoors (2026-12-10 edge glow): the positive crest/rim terms are cut to about a third (they burned the layer's top
+				// and outer rim white over a dark room); the crevice darkening keeps its outdoor weight.
+				a_detailRim = fineEff * (0.03 * max(fineDelta, 0.0) * upB - 0.07 * max(-fineDelta, 0.0) * (1.0 - 0.5 * upB)) + 0.06 * a_handRim;
+			} else if (a_handRim > 0.0) {
+				a_detailRim = 0.06 * a_handRim;
+			}
+			[branch] if (rawMix > 0.0 && a_stepLen > 1e-3) {
+				const float sheetFade = 1.0 - smoothstep(160.0 * fineScaleIn, 480.0 * fineScaleIn, a_stepLen);
+				const float coherence = 1.0 - 0.60 * saturate(churnF + a_handRim);
+				const float sheetEnv = sBase * coherence * sheetFade;
+				// No surfCap density boost indoors (2026-12-10): over a dark room it packed the layer's top into a bright band.
+				[branch] if (sheetEnv > 1e-3) {
+					const float cAvg = StylizedSheetWave(a_ha, a_hb, effH, top, noise, a_world, 2.0);
+					const float silkBand = pow(saturate(0.5 + 0.5 * cAvg), 1.85 + 0.75 * sOver) * (2.05 + 0.45 * sOver) + (0.14 - 0.06 * sOver);
+					const float ribbon = smoothstep(0.22, 0.78, saturate(noise * 0.68 + fineN * 0.32));
+					body *= lerp(1.0, silkBand, saturate(sheetEnv * (1.0 + 0.25 * sOver)))
+						* lerp(1.0, 0.28 + 1.48 * ribbon, saturate((0.55 * sBase + 0.28 * sOver) * sheetFade));
+					a_detailRim += sheetEnv * ((0.08 + 0.03 * sOver) * max(cAvg, 0.0) * (0.35 + 0.65 * upB) - (0.20 + 0.06 * sOver) * max(-cAvg, 0.0) * (1.0 - 0.50 * upB));
+				}
+				a_detailRim += (0.05 * sBase + 0.03 * sOver) * smoothstep(0.45, 0.95, upB)
+					- (0.16 * sBase + 0.08 * sOver) * (1.0 - smoothstep(0.0, 0.45, upB))
+					+ (0.06 * sBase + 0.04 * sOver) * a_handRim;
+			}
+			float maskWisp = 1.0;
+			[branch] if (HandP.z > 0.0 && a_stepLen > 1e-3) {
+				float4      sm;
+				const float mEnv = StylizedMaskTap(a_world.xy - Misc.w * float2(3.5, 1.8), carry, a_h, kIndoorFluffSpanXY * pScaleIn, fineScaleIn, a_stepLen, sm);
+				body *= clamp(1.0 + mEnv * (lerp(sm.r, sm.g, 0.38) - 0.5) * 1.35, 0.25, 1.85);
+				// Crevice shade only indoors: a positive rim term relit the layer's top and edge over a dark room (2026-12-10 edge glow).
+				a_detailRim -= mEnv * max(0.5 - sm.a, 0.0) * 0.12;
+				maskWisp = clamp(1.0 + mEnv * (sm.b - 0.5) * 1.25, 0.30, 1.80);
+			}
+			const float wTop = max(min(top * (1.0 + kIndoorFluffWispReach), effH * kIndoorFluffReachMax), top + 1.0);
 			const float wLo = max(min(a_ha, a_hb), top);
 			const float wHi = min(max(a_ha, a_hb), wTop);
 			if (sloped ? (wHi > wLo) : (a_h >= top && a_h < wTop)) {
 				const float hW = sloped ? 0.5 * (wLo + wHi) : a_h;
-				const float meanSigma = FogP.x * a_k * (a_W / (a_H / kUnitsPerMetre));
+				const float meanSigma = FogP.x * a_k * (effW / (effH / kUnitsPerMetre));
 				const float lenW = sloped ? a_stepLen * ((wHi - wLo) / abs(a_dz)) : a_stepLen;
 				float       w = (kIndoorFluffWispDens * IndoorWispStrength()) * (puff + 1.2 * churnF) * saturate(noise * 4.0 - 2.5) * (1.0 - smoothstep(top, wTop, hW));
-				[branch] if (BodyShape() > 0.5) w *= smoothstep(top, lerp(top, wTop, 0.25), hW);
+				[branch] if (BodyShape() > 0.5) w *= lerp(smoothstep(top, lerp(top, wTop, 0.25), hW), 1.0, sBase);
+				[branch] if (fineEff > 0.0) {
+					w *= clamp((1.0 + fineEff * 1.15 * fineDelta) * (1.0 + 0.45 * stir * saturate(fineEff)), 0.10, 2.65);
+				}
+				[branch] if (sBase > 0.0) {
+					w *= lerp(1.0, 0.85 + 0.45 * smoothstep(0.25, 0.85, noise), sBase);
+				}
+				[branch] if (maskWisp != 1.0) w *= maskWisp;
 				a_wisp = meanSigma * w * (lenW / kUnitsPerMetre);
 			}
 		}
 		return body;
 	}
 	if (a_H >= 1.0 && a_W > 0.0 && max(a_ha, a_hb) > 0.0 && min(a_ha, a_hb) < a_H * kFluffReachMax) {
+		const float  rawMix = clamp(DetailP.w, 0.0, 2.0);
+		const float  sBase = saturate(rawMix);
+		const float  sOver = max(rawMix - 1.0, 0.0);
+		float        effH, effW;
+		StylizedColParams(a_H, a_W, false, effH, effW);
 		const float2 vel = FluffVelocity(a_cuv);
-		const float noise = FluffNoise(a_world, a_stepLen, a_cuv, vel, saturate(a_h / a_H));
-		const float churnF = saturate(FluffChurn(vel) / kFluffLiftSpd);
-		const float puff = saturate(a_H / max(Fluff.z, 1.0));
-		const float billow = FluffBillow(noise, a_stepLen);
-		const float top = FluffTopFromBillow(a_H, a_ground, billow, puff, churnF);
+		float2 carrySample;
+		bool haveCarry;
+		const float2 nf = FluffNoiseEx(a_world, a_stepLen, a_cuv, vel, saturate(a_h / effH), a_handWarp, carrySample, haveCarry);
+		const float  noise = nf.x;
+		const float  fineN = nf.y;
+		const float  churnF = saturate(FluffChurn(vel) / kFluffLiftSpd);
+		const float  puff = saturate(effH / max(Fluff.z, 1.0));
+		float        billow = FluffBillow(noise, a_stepLen);
+		const bool   fineActive = DetailP.x > 0.0 && DetailP.z > 0.5 && a_stepLen > 1e-3;
+		const float  fineScaleOut = max(OutdoorParticleScale(), 0.85);
+		const float  fineFadeOut = fineActive ? (1.0 - smoothstep(kFluffFineFade.x * fineScaleOut, kFluffFineFade.y * fineScaleOut, a_stepLen)) : 0.0;
+		const float  fineEff = fineActive ? (min(DetailP.x, 2.0) * fineFadeOut) : 0.0;
+		const float  stir = fineEff > 0.0 ? saturate(churnF * 1.15 + a_handRim * 1.40) : 0.0;
+		const float  sharpFine = fineEff > 0.0 ? lerp(fineN, smoothstep(0.18, 0.82, fineN), 0.75 * stir) : 0.5;
+		float        fineDelta = fineEff > 0.0 ? ((sharpFine - 0.5) * 2.0) : 0.0;
+		[branch] if (sBase > 0.0 && fineEff > 0.0) {
+			fineDelta = lerp(fineDelta, sin(fineDelta * 1.5707963) * 0.72, 0.65 * sBase);
+		}
+		[branch] if (fineEff > 0.0) {
+			billow = clamp(billow + 0.24 * fineEff * fineDelta, -1.35, 1.35);
+		}
+		const float  top = FluffTopFromBillow(effH, a_ground, billow, puff, churnF);
 		a_top = top;
 		a_billowTop = top;
 		[branch] if (Flow2.w > 0.0 && Fluff.y > 0.0) {
-			a_billowTop = min(FluffTopFromBillow(a_H, a_ground, billow, puff, 0.0), top);
+			a_billowTop = min(FluffTopFromBillow(effH, a_ground, billow, puff, 0.0), top);
 		}
-		a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
+		if (sBase > 0.0) {
+			const float tauOrig = LayerTau(a_ha, a_hb, a_h, top, effW, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
+			const float tauCap = LayerTau(a_ha, a_hb, a_h, top, effW, a_k, lerp(FogP.y, 0.35, sBase), a_stepLen, a_dz, 0.0);
+			a_plainTop = lerp(tauOrig, tauCap, sBase);
+		} else {
+			a_plainTop = LayerTau(a_ha, a_hb, a_h, top, a_W, a_k, FogP.y, a_stepLen, a_dz, BodyShape());
+		}
 		const bool  sloped = abs(a_dz) > 1e-3 * top;
 		const float hB = sloped ? clamp(0.5 * (a_ha + a_hb), 0.0, top) : a_h;
-		body = a_plainTop * FluffClumps(saturate(hB / top), noise);
-		const float wTop = FluffWispTop(top, a_H);
+		const float upB = saturate(hB / top);
+		body = a_plainTop * FluffClumps(upB, noise);
+		[branch] if (fineEff > 0.0) {
+			const float edgeBand = smoothstep(0.18, 0.88, upB);
+			const float mixN = saturate(noise + fineDelta * 0.22 * fineEff);
+			const float veil = smoothstep(0.05, 0.48, mixN);
+			const float core = smoothstep(0.42, 0.82, mixN);
+			const float dual = 0.32 * veil + 1.05 * core + 0.44;
+			const float dualW = saturate(0.45 * fineEff) * (0.35 + 0.65 * edgeBand);
+			body *= clamp((1.0 + fineEff * (0.85 * edgeBand + 0.30) * fineDelta) * lerp(1.0, dual, dualW), 0.10, 2.25);
+			a_detailRim = fineEff * (0.11 * max(fineDelta, 0.0) * upB - 0.08 * max(-fineDelta, 0.0) * (1.0 - 0.5 * upB)) + 0.14 * a_handRim;
+		} else if (a_handRim > 0.0) {
+			a_detailRim = 0.14 * a_handRim;
+		}
+		[branch] if (rawMix > 0.0 && a_stepLen > 1e-3) {
+			const float sheetFade = 1.0 - smoothstep(160.0 * fineScaleOut, 480.0 * fineScaleOut, a_stepLen);
+			const float coherence = 1.0 - 0.60 * saturate(churnF + a_handRim);
+			const float sheetEnv = sBase * coherence * sheetFade;
+			const float surfCap = smoothstep(0.58, 0.94, upB);
+			body *= 1.0 + (0.40 * sBase + 0.28 * sOver) * surfCap;
+			[branch] if (sheetEnv > 1e-3) {
+				const float cAvg = StylizedSheetWave(a_ha, a_hb, effH, top, noise, a_world, 3.0);
+				const float silkBand = pow(saturate(0.5 + 0.5 * cAvg), 1.85 + 0.75 * sOver) * (2.05 + 0.45 * sOver) + (0.14 - 0.06 * sOver);
+				const float ribbon = smoothstep(0.22, 0.78, saturate(noise * 0.68 + fineN * 0.32));
+				body *= lerp(1.0, silkBand, saturate(sheetEnv * (1.0 + 0.25 * sOver)))
+					* lerp(1.0, 0.28 + 1.48 * ribbon, saturate((0.55 * sBase + 0.28 * sOver) * sheetFade));
+				a_detailRim += sheetEnv * ((0.28 + 0.10 * sOver) * max(cAvg, 0.0) * (0.35 + 0.65 * upB) - (0.20 + 0.06 * sOver) * max(-cAvg, 0.0) * (1.0 - 0.50 * upB));
+			}
+			a_detailRim += (0.24 * sBase + 0.14 * sOver) * smoothstep(0.45, 0.95, upB)
+				- (0.16 * sBase + 0.08 * sOver) * (1.0 - smoothstep(0.0, 0.45, upB))
+				+ (0.20 * sBase + 0.12 * sOver) * a_handRim;
+		}
+		float maskWisp = 1.0;
+		[branch] if (HandP.z > 0.0 && a_stepLen > 1e-3) {
+			// Reuse FluffNoiseEx's raw carry sample; it may have returned before sampling.
+			float2 mDrift = vel * 0.35;
+			[branch] if (Flow.x > 1.5) {
+				[branch] if (!haveCarry) carrySample = CarryCols.SampleLevel(LinearClamp, a_cuv, 0);
+				mDrift = carrySample * Flow.y;
+				mDrift *= min(1.0, 260.0 / max(length(mDrift), 1e-3));
+			}
+			float4      sm;
+			const float mEnv = StylizedMaskTap(a_world.xy - FarN.xy, mDrift, a_h, kFluffSpanXY * OutdoorParticleScale(), OutdoorParticleScale(), a_stepLen, sm);
+			body *= clamp(1.0 + mEnv * (lerp(sm.r, sm.g, 0.38) - 0.5) * 1.35, 0.25, 1.85);
+			a_detailRim += mEnv * (sm.a - 0.5) * 0.14;
+			maskWisp = clamp(1.0 + mEnv * (sm.b - 0.5) * 1.25, 0.30, 1.80);
+		}
+		const float wTop = FluffWispTop(top, effH);
 		const float wLo = max(min(a_ha, a_hb), top);
 		const float wHi = min(max(a_ha, a_hb), wTop);
 		if (sloped ? (wHi > wLo) : (a_h >= top && a_h < wTop)) {
 			const float hW = sloped ? 0.5 * (wLo + wHi) : a_h;
-			const float meanSigma = FogP.x * a_k * (a_W / (a_H / kUnitsPerMetre));
+			const float meanSigma = FogP.x * a_k * (effW / (effH / kUnitsPerMetre));
 			const float lenW = sloped ? a_stepLen * ((wHi - wLo) / abs(a_dz)) : a_stepLen;
-			a_wisp = meanSigma * FluffWisp(hW, top, wTop, noise, puff, churnF) * (lenW / kUnitsPerMetre);
+			float       w = FluffWisp(hW, top, wTop, noise, puff, churnF);
+			[branch] if (fineEff > 0.0) {
+				w *= clamp((1.0 + fineEff * 1.15 * fineDelta) * (1.0 + 0.50 * stir * saturate(fineEff)), 0.10, 2.65);
+			}
+			[branch] if (sBase > 0.0) {
+				w *= lerp(1.0, 0.85 + 0.45 * smoothstep(0.25, 0.85, noise), sBase);
+			}
+			[branch] if (maskWisp != 1.0) w *= maskWisp;
+			a_wisp = meanSigma * w * (lenW / kUnitsPerMetre);
 		}
 	}
 	return body;
+}
+)" R"(
+// Sub-texel 3D player hand / forearm / blade mist parting & singularity-free toroidal curl wake (HandParting, 2026-12-07).
+// Per-ray tight capsule culling (gHandMask) keeps ~85-95% of pixels at zero loop cost even in 1st-person;
+// EvalHandSpan runs 2-point sub-step quadrature when a ray step > 16u crosses an active hand capsule without disturbing
+// outer march step boundaries or noise fades (Codex 2026-12-07 design review #1 & #4).
+#define MAX_HAND_SWEEPS 8
+static uint  gHandMask = 0u;
+static float gHandLo = 1e9;
+static float gHandHi = 0.0;
+
+void HandSetup(float3 a_origin, float3 a_dir, float a_tEnter, float a_tExit)
+{
+	gHandMask = 0u;
+	gHandLo = 1e9;
+	gHandHi = 0.0;
+	[branch] if (!(HandP.x > 0.0) || !(HandP.y > 0.5)) return;
+	const int n = min((int)HandP.y, MAX_HAND_SWEEPS);
+	[loop] for (int i = 0; i < n; ++i) {
+		const float4 r0 = Hands[i * 2];
+		const float4 r1 = Hands[i * 2 + 1];
+		const float3 ab = r1.xyz - r0.xyz;
+		const float3 mid = 0.5 * (r0.xyz + r1.xyz);
+		const float  R = 0.5 * length(ab) + max(r0.w, 1.0) * 2.28;
+		const float3 oc = a_origin - mid;
+		const float  b = dot(oc, a_dir);
+		const float  c = dot(oc, oc) - R * R;
+		const float  disc = b * b - c;
+		if (disc > 0.0) {
+			const float root = sqrt(disc);
+			const float t0 = max(a_tEnter, -b - root);
+			const float t1 = min(a_tExit, -b + root);
+			if (t1 > t0) {
+				gHandMask |= (1u << (uint)i);
+				gHandLo = min(gHandLo, t0);
+				gHandHi = max(gHandHi, t1);
+			}
+		}
+	}
+}
+
+void EvalHandPoint(float3 a_world, out float a_cut, out float a_rim, out float3 a_warp)
+{
+	float  keep = 1.0;
+	float  rim = 0.0;
+	float3 warp = float3(0.0, 0.0, 0.0);
+	const float strengthMul = min(HandP.x, 2.0);
+	const int   n = min((int)HandP.y, MAX_HAND_SWEEPS);
+	[loop] for (int i = 0; i < n; ++i) {
+		if (((gHandMask >> (uint)i) & 1u) == 0u) continue;
+		const float4 r0 = Hands[i * 2];
+		const float4 r1 = Hands[i * 2 + 1];
+		const float3 ab = r1.xyz - r0.xyz;
+		const float  ab2 = dot(ab, ab);
+		const float  h = ab2 > 1e-4 ? saturate(dot(a_world - r0.xyz, ab) / ab2) : 0.0;
+		const float3 d = a_world - (r0.xyz + ab * h);
+		const float  rad = max(r0.w, 1.0);
+		const float3 s = d / rad;
+		const float  u2 = dot(s, s);
+		if (u2 >= 5.2) continue;
+		const float str = r1.w * strengthMul;
+		const float core = exp(-u2 * 1.65) * saturate(1.0 - u2 * 0.22);
+		keep *= (1.0 - saturate(core * str * 0.96));
+		const float du = sqrt(u2) - 1.15;
+		rim = max(rim, exp(-du * du * 3.2) * str);
+		// C^inf toroidal smoke-ring curl: vanishes smoothly at s=0 (zero axis singularity) and past u=2.28.
+		const float  env = exp(-u2 * 0.85);
+		const float3 segDir = ab2 > 1e-4 ? ab * rsqrt(ab2) : float3(0.0, 0.0, 0.0);
+		warp += (s * env + segDir * ((0.55 * u2 - 0.85) * env)) * (0.14 * str);
+	}
+	a_cut = saturate(1.0 - keep);
+	a_rim = saturate(rim);
+	a_warp = warp;
+}
+
+// Clips ray step [a_ta, a_tb] (height span a_ha -> a_hb) to the height band [a_bandLo, a_bandHi], then intersects
+// with the ray's hand-capsule envelope [gHandLo, gHandHi] and integrates EvalHandPoint with 3 quadrature samples across
+// that tight overlap only (scaled by the layer-overlap share). Guarantees: (1) hands waving in clear air above floor fog
+// never erase floor fog below (Codex #1), and (2) long march steps never miss a thin capsule (Codex #2).
+void EvalHandBand(float3 a_origin, float3 a_dir, float a_ta, float a_tb, float a_ha, float a_hb, float a_bandLo, float a_bandHi,
+	out float a_cut, out float a_rim, out float3 a_warp)
+{
+	a_cut = 0.0;
+	a_rim = 0.0;
+	a_warp = float3(0.0, 0.0, 0.0);
+	float lA = a_ta, lB = a_tb;
+	const float dh = a_hb - a_ha;
+	if (abs(dh) > 1e-3) {
+		const float f0 = saturate((a_bandLo - a_ha) / dh);
+		const float f1 = saturate((a_bandHi - a_ha) / dh);
+		lA = a_ta + min(f0, f1) * (a_tb - a_ta);
+		lB = a_ta + max(f0, f1) * (a_tb - a_ta);
+	} else if (a_ha < a_bandLo || a_ha > a_bandHi) {
+		return;
+	}
+	const float layerLen = lB - lA;
+	if (!(layerLen > 1e-3)) return;
+	const float oLo = max(lA, gHandLo);
+	const float oHi = min(lB, gHandHi);
+	if (!(oHi > oLo)) return;
+	const float oLen = oHi - oLo;
+	const float share = saturate(oLen / layerLen);
+	float  cSum = 0.0, rSum = 0.0;
+	float3 wSum = float3(0.0, 0.0, 0.0);
+	if (oLen > 12.0) {
+		float  c0, r0, c1, r1, c2, r2;
+		float3 w0, w1, w2;
+		EvalHandPoint(a_origin + a_dir * (oLo + 0.17 * oLen), c0, r0, w0);
+		EvalHandPoint(a_origin + a_dir * (oLo + 0.50 * oLen), c1, r1, w1);
+		EvalHandPoint(a_origin + a_dir * (oLo + 0.83 * oLen), c2, r2, w2);
+		cSum = (c0 + c1 + c2) * (1.0 / 3.0);
+		rSum = (r0 + r1 + r2) * (1.0 / 3.0);
+		wSum = (w0 + w1 + w2) * (1.0 / 3.0);
+	} else {
+		EvalHandPoint(a_origin + a_dir * (0.5 * (oLo + oHi)), cSum, rSum, wSum);
+	}
+	a_cut = cSum * share;
+	a_rim = rSum * share;
+	a_warp = wSum * share;
+}
+
+// Low-layer attenuation/rim shared by the march's separate density bands and point-sampled glow.
+float HandLowKeep(float a_cut, float a_rim, float a_ha, float a_hb, float a_top)
+{
+	[branch] if (DetailP.w > 0.0) {
+		const float rawM = clamp(DetailP.w, 0.0, 2.0);
+		const float sBase = saturate(rawM);
+		const float sOver = max(rawM - 1.0, 0.0);
+		const float uLow = clamp(0.5 * (a_ha + a_hb), 0.0, max(a_top, 1.0)) / max(a_top, 1.0);
+		const float floorResidual = 0.06 * sBase * (1.0 - smoothstep(0.0, 0.22, uLow));
+		return (1.0 - a_cut * (1.0 - floorResidual)) * (1.0 + (lerp(0.35, 0.75, sBase) + 0.35 * sOver) * a_rim);
+	}
+	return (1.0 - a_cut) * (1.0 + 0.35 * a_rim);
 }
 
 // Tunnel mode ([Wind] ProjectileTunnel 1; DESIGN-projectile-trails.md design v4): projectile flights as round tubes
@@ -1143,6 +1650,7 @@ void TubeSetup(float3 a_origin, float3 a_dir)
 	gTubeN = 0;
 	gTubeO = a_origin;
 	gTubeD = a_dir;
+#if GF_OUTDOOR_ONLY
 	const int n = min((int)Misc.y, MAX_TUBES);
 	[loop] for (int i = 0; i < n; ++i) {
 		const float4 A = Tubes[i * 2];
@@ -1203,6 +1711,7 @@ void TubeSetup(float3 a_origin, float3 a_dir)
 			TubeAdd(max(lo, tB), hi, rMax);
 		}
 	}
+#endif
 }
 
 // Tube edge noise ([Wind] ProjectileTunnelNoise = Misc.z, 0 = off: the clean cut, unchanged). The tunnel's wall is ragged
@@ -1318,6 +1827,40 @@ float TubeLenShare(float a_ta, float a_tb)
 }
 
 )" R"(
+// CascadeLayerTau uses a sampled curtain density, not LayerTau's column profile. Remove only
+// the tube share of its actual height-band overlap, keeping the sampled edge/noise multiplier.
+float CascadeTubeCut(float a_tau, float a_ta, float a_tb, float a_za, float a_zb, float a_bot, float a_top)
+{
+	float cA = a_ta, cB = a_tb;
+	const float dz = a_zb - a_za;
+	if (abs(dz) > 1e-3) {
+		const float f0 = saturate((a_bot - a_za) / dz);
+		const float f1 = saturate((a_top - a_za) / dz);
+		cA = lerp(a_ta, a_tb, min(f0, f1));
+		cB = lerp(a_ta, a_tb, max(f0, f1));
+	} else if (a_za < a_bot || a_za > a_top) {
+		return 0.0;
+	}
+	if (!(cB > cA)) return 0.0;
+	[branch] if (!(Misc.z > 0.0)) return a_tau * TubeLenShare(cA, cB);
+	float inside = 0.0;
+	[loop] for (int i = 0; i < gTubeN; ++i) {
+		const float u0 = max(cA, gTube[i].x);
+		const float u1 = min(cB, gTube[i].y);
+		if (!(u1 > u0)) continue;
+		const float wallDepth = max(min(0.5 * (gTube[i].y - gTube[i].x), gTube[i].z), 1.0);
+		const float partLen = (u1 - u0) / kTubeMaxParts;
+		const float detail = 1.0 - saturate((partLen - kTubePartLen) / (2.0 * kTubePartLen));
+		[loop] for (int j = 0; j < kTubeMaxParts; ++j) {
+			const float tm = u0 + (j + 0.5) * partLen;
+			const float fromIn = gTube[i].w > 0.5 ? 1e9 : tm - gTube[i].x;
+			const float e = saturate(min(fromIn, gTube[i].y - tm) / wallDepth);
+			inside += partLen * TubeEdgeShare(gTubeO + gTubeD * tm, e, Misc.z, detail);
+		}
+	}
+	return a_tau * saturate(inside / max(cB - cA, 1e-3));
+}
+
 // SunShadow (ini [Render] SunShadow = SunShadowP.x; 0 = off and every caller keeps its old expression, bit for bit):
 // the direct sun reaching a fog point is exp(-strength x the optical depth between it and the sun). The march's
 // brightness then carries that sunlit share instead of the height fraction (blended by SunShadowP.y, 0 at night and
@@ -1416,7 +1959,7 @@ static const float kSceneShadowKeep = 0.45;   // brightness a fully shadowed spo
 float SceneShadowFactor(float3 rel)
 {
 	float f = 1.0;   // one return (an early one drew fxc X4000)
-	[branch] if (ShadowUse.w > 0.0 && ShadowUse.x > 0.5 && SunShadowP.y > 0.0) {
+	[branch] if (GF_OUTDOOR_ONLY && ShadowUse.w > 0.0 && ShadowUse.x > 0.5 && SunShadowP.y > 0.0) {
 		const float vis = SceneSunVisibility(rel, ViewDepth(rel));
 		f = lerp(1.0, lerp(kSceneShadowKeep, 1.0, vis), saturate(SunShadowP.y * ShadowUse.w));
 	}
@@ -1500,10 +2043,17 @@ float FogSigmaAt(float3 a_w)
 	if (h < -1.0) return 0.0;   // under the ground
 	float s = 0.0;
 	if (col.x >= 1.0 && col.y > 0.0) {
-		const float baseSigma = col.w * col.y / (col.x / kUnitsPerMetre);
-		const float plainS = baseSigma * ProfileDensity(h, col.x, FogP.y, BodyShape());
+		float4 gCol = col;
+		[branch] if (DetailP.w > 0.0 && Fluff.x > 0.0) {
+			float eH, eW;
+			StylizedColParams(col.x, col.y, IsIndoor(), eH, eW);
+			gCol.x = lerp(col.x, eH, Fluff.x);
+			gCol.y = lerp(col.y, eW, Fluff.x);
+		}
+		const float baseSigma = gCol.w * gCol.y / (gCol.x / kUnitsPerMetre);
+		const float plainS = baseSigma * ProfileDensity(h, gCol.x, FogP.y, BodyShape());
 		[branch] if (Fluff.x > 0.0) {
-			s += lerp(plainS, LowFluffSigma(a_w, cuv, tap, col, ground, h, baseSigma), Fluff.x);
+			s += lerp(plainS, LowFluffSigma(a_w, cuv, tap, gCol, ground, h, baseSigma), Fluff.x);
 		} else {
 			s += plainS;
 		}
@@ -1524,49 +2074,65 @@ float FogSigmaAt(float3 a_w)
 // low layer (col.x < 1 or no W) or under the ground there is no blend and no fluff read (review 2 of 52e5f0b).
 static const float kGlowBlendBand = 0.25;
 
-float GlowSigmaFromCol(float3 a_w, float2 a_cuv, IndoorTap a_tap, float4 a_col, float2 a_up)
+float GlowSigmaFromCol(float3 a_w, float2 a_cuv, IndoorTap a_tap, float4 a_col, float2 a_up, bool handActive)
 {
 	float s = 0.0;
 	if (a_col.w >= (IsIndoor() ? 1e-4 : 0.05)) {
 		const float ground = a_col.z / a_col.w;
 		const float h = a_w.z - ground;
 		[branch] if (h >= -1.0) {
+			float4 gCol = a_col;
+			[branch] if (DetailP.w > 0.0 && Fluff.x > 0.0 && gCol.x >= 1.0 && gCol.y > 0.0) {
+				float eH, eW;
+				StylizedColParams(gCol.x, gCol.y, IsIndoor(), eH, eW);
+				gCol.x = lerp(gCol.x, eH, Fluff.x);
+				gCol.y = lerp(gCol.y, eW, Fluff.x);
+			}
 			[branch] if (IsIndoor()) {
-				if (a_col.x >= 1.0 && a_col.y > 0.0 && h < a_col.x * kIndoorFluffReachMax) {
-					const float baseSigma = a_col.w * a_col.y / (a_col.x / kUnitsPerMetre);
-					const float band = smoothstep(a_col.x * (1.0 - kGlowBlendBand), a_col.x, h);
+				if (gCol.x >= 1.0 && gCol.y > 0.0 && h < gCol.x * kIndoorFluffReachMax) {
+					const float baseSigma = gCol.w * gCol.y / (gCol.x / kUnitsPerMetre);
+					const float band = smoothstep(gCol.x * (1.0 - kGlowBlendBand), gCol.x, h);
 					const float full = Fluff.x > 0.0 ? lerp(0.45, 1.0, band) : 0.0;
-					const float plainS = baseSigma * ProfileDensity(h, a_col.x, FogP.y, BodyShape());
+					const float plainS = baseSigma * ProfileDensity(h, gCol.x, FogP.y, BodyShape());
 					float       low = plainS;
 					[branch] if (full > 0.0) {
-						const float f = lerp(plainS, IndoorLowFluffSigma(a_w, a_cuv, a_tap, a_col, ground, h, baseSigma), Fluff.x);
+						const float f = lerp(plainS, IndoorLowFluffSigma(a_w, a_cuv, a_tap, gCol, ground, h, baseSigma), Fluff.x);
 						low = full >= 1.0 ? f : lerp(plainS, f, full);
 					}
 					s += low;
 				}
-			} else if (a_col.x >= 1.0 && a_col.y > 0.0 && h < a_col.x * kFluffReachMax) {
-				const float baseSigma = a_col.w * a_col.y / (a_col.x / kUnitsPerMetre);
+			} else if (gCol.x >= 1.0 && gCol.y > 0.0 && h < gCol.x * kFluffReachMax) {
+				const float baseSigma = gCol.w * gCol.y / (gCol.x / kUnitsPerMetre);
 				// 0 under the band, 1 from the plain top up (smoothstep's own ends; col.x >= 1, so the band is not empty)
-				const float full = Fluff.x > 0.0 ? smoothstep(a_col.x * (1.0 - kGlowBlendBand), a_col.x, h) : 0.0;
-				const float plainS = baseSigma * ProfileDensity(h, a_col.x, FogP.y, BodyShape());
+				const float full = Fluff.x > 0.0 ? smoothstep(gCol.x * (1.0 - kGlowBlendBand), gCol.x, h) : 0.0;
+				const float plainS = baseSigma * ProfileDensity(h, gCol.x, FogP.y, BodyShape());
 				float       low = plainS;
 				// over the plain top the fluff still has fog (its billows, wisps): the low layer's plain fluff read
 				// (without FlowNoise so kGlowPS stays light; bit-for-bit equal to FogSigmaAt when FlowNoise is 0);
 				// under it, in the band, the blend
 				[branch] if (full > 0.0) {
-					const float f = lerp(plainS, LowFluffSigmaPlain(a_w, a_cuv, a_tap, a_col, ground, h, baseSigma), Fluff.x);
+					const float f = lerp(plainS, LowFluffSigmaPlain(a_w, a_cuv, a_tap, gCol, ground, h, baseSigma), Fluff.x);
 					low = full >= 1.0 ? f : lerp(plainS, f, full);
 				}
 				s += low;
 			}
 			const float upH = a_up.x / a_col.w;
-			if (upH >= 1.0 && a_up.y > 0.0) s += a_up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness, 0.0);
+			float upper = 0.0;
+			if (upH >= 1.0 && a_up.y > 0.0) upper = a_up.y / (upH / kUnitsPerMetre) * ProfileDensity(h, upH, kUpperSteepness, 0.0);
+			[branch] if (handActive) {
+				float cut, rim;
+				float3 warp;
+				EvalHandPoint(a_w, cut, rim, warp);
+				s *= HandLowKeep(cut, rim, h, h, gCol.x);
+				upper *= 1.0 - cut * 0.90;
+			}
+			s += upper;
 		}
 	}
 	return FogP.x * s;
 }
 
-float GlowSigmaAt(float3 a_w)
+float GlowSigmaAt(float3 a_w, bool handActive)
 {
 	const float2 cuv = (a_w.xy - Field.xy) / Field.z;
 	float        s = 0.0;
@@ -1575,9 +2141,15 @@ float GlowSigmaAt(float3 a_w)
 		float2    up;
 		IndoorTap tap;
 		ReadColumnsPair(cuv, col, up, tap);
-		s = GlowSigmaFromCol(a_w, cuv, tap, col, up);
+		s = GlowSigmaFromCol(a_w, cuv, tap, col, up, handActive);
 	}
 	return s;
+}
+
+// Offline profile probes sample density without a camera ray or hand-culling state.
+float GlowSigmaAt(float3 a_w)
+{
+	return GlowSigmaAt(a_w, false);
 }
 )" R"(
 
@@ -1636,6 +2208,7 @@ float3 LocalGlowFog(float3 eye, float3 dir, float dist, float aF)
 	const float logClear = log(max(1.0 - aF, 1e-4));                 // ln T over the march's part of the ray
 	const float span = max(min(tB, tA + Box.z) - tA, 1.0);
 	bool tubesSet = false;
+	bool handActive = false;
 	[loop] for (int i = 0; i < lights; ++i) {
 		const float  R = max(LightPos[i].w * LightInfo.z, 1.0);
 		const float3 d = LightPos[i].xyz - eye;
@@ -1657,6 +2230,11 @@ float3 LocalGlowFog(float3 eye, float3 dir, float dist, float aF)
 			tubesSet = true;
 			gTubeN = 0;
 			if (Misc.y > 0.5) TubeSetup(origin, dir);
+			// Both full-res and kGlowPS initialize their own ray state; no dependency on MarchPixel.
+			[branch] if (HandP.x > 0.0 && HandP.y > 0.5) {
+				HandSetup(origin, dir, tA, tB);
+				handActive = gHandMask != 0u;
+			}
 		}
 		const float A = R * R / kHaloCore;
 		const float aa = sqrt(A + h2);
@@ -1668,6 +2246,8 @@ float3 LocalGlowFog(float3 eye, float3 dir, float dist, float aF)
 			const float  t = tc + aa * tan(th0 + (j + 0.5) * dth);
 			const float3 sampleW = origin + dir * t;
 			float        sigma = 0.0;
+			bool sampleNearHand = false;
+			[branch] if (handActive) sampleNearHand = t >= gHandLo && t <= gHandHi;
 			[branch] if (IsIndoor()) {
 				const float2 scuv = (sampleW.xy - Field.xy) / Field.z;
 				if (all(scuv >= 0.0) && all(scuv <= 1.0)) {
@@ -1720,14 +2300,14 @@ float3 LocalGlowFog(float3 eye, float3 dir, float dist, float aF)
 								}
 								[branch] if (vis > 1e-4) {
 									const float2 up = IndoorUpperOn() ? SampleIndoorUpper(tap) : float2(0.0, 0.0);
-									sigma = vis * GlowSigmaFromCol(sampleW, scuv, tap, tap.col, up) * (1.0 - InTubeAt(t));
+									sigma = vis * GlowSigmaFromCol(sampleW, scuv, tap, tap.col, up, sampleNearHand) * (1.0 - InTubeAt(t));
 								}
 							}
 						}
 					}
 				}
 			} else {
-				sigma = GlowSigmaAt(sampleW) * (1.0 - InTubeAt(t));
+				sigma = GlowSigmaAt(sampleW, sampleNearHand) * (1.0 - InTubeAt(t));
 			}
 			acc += sigma * exp(logClear * saturate((t - tA) / span));
 		}
@@ -1769,6 +2349,7 @@ void SinkPixelRay(int2 px, float3 eye, out float3 dir, out float sceneDist)
 #define PixelRay SinkPixelRay
 #endif
 
+)" R"(
 // Returns fog, brightness, mean fog distance, scene distance.
 float4 MarchPixel(int2 px, float2 noisePos, int steps)
 {
@@ -1823,13 +2404,14 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 	const float  shape = BodyShape();
 	const float3 origin = PosAdjust.xyz + eye;
 	const bool   fluffOn = Fluff.x > 0.0;
-	const bool   skyShadeOn = Fluff.y > 0.0;
+	const bool   skyShadeOn = GF_OUTDOOR_ONLY && Fluff.y > 0.0;
 	const bool   cascadeOn = CascadeP.x > 0.0;
 	float transmit = 1.0;
 	float sumWeight = 0.0;
 	float sumBright = 0.0;
 	float sumDist = 0.0;
 	TubeSetup(origin, dir);   // tunnel mode: this ray's intervals inside the tubes
+	HandSetup(origin, dir, tEnter, tExit);   // sub-texel 3D hand/forearm/blade parting capsules
 	[loop] for (int s = 0; s < steps; ++s) {
 		float ta, tb;
 		if (fluffOn) {
@@ -1863,20 +2445,44 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 		const float hb = ha + dz;
 		const float h = world.z - ground;
 		// Low layer and tall layer marched as two columns over the same ground, their optical depths added.
+		const bool stepNearHand = (gHandMask != 0u && tb > gHandLo && ta < gHandHi);
+		float  handCut = 0.0;
+		float  handRim = 0.0;
+		float3 handWarp = float3(0.0, 0.0, 0.0);
+		[branch] if (stepNearHand && hasCol && col.x >= 1.0 && col.y > 0.0) {
+			// Pre-warp/rim only: never use the conservative fluff reach to cut density.
+			float warpTop = col.x, warpW = col.y;
+			if (fluffOn) StylizedColParams(col.x, col.y, IsIndoor(), warpTop, warpW);
+			EvalHandBand(origin, dir, ta, tb, ha, hb, 0.0, warpTop, handCut, handRim, handWarp);
+		}
 		float       lowTop = hasCol ? col.x : 1.0;
 		float       billowTop = lowTop;   // BillowShade: the fluff top without the churn lift
 		float       tauLow = 0.0;
+		float       detailRim = 0.0;
 		float       upH = 0.0;
 		float       tauUp = 0.0;
 		if (hasCol) {
 			if (fluffOn) {
 				float       wispT, bodyPlain;
-				float       tauB = FluffLayerTau(world, cuv, tap, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, lowTop, wispT, bodyPlain, billowTop);
+				float       tauB = FluffLayerTau(world, cuv, tap, ground, ha, hb, h, col.x, col.y, col.w, stepLen, dz, handWarp, handRim, lowTop, wispT, bodyPlain, billowTop, detailRim);
 				[branch] if (gTubeN > 0) {
-					// the body cut by its own (stretched) profile, the wisps by the share of the step inside the tubes
-					if (bodyPlain > 1e-6) tauB *= 1.0 - saturate(TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen, shape) / bodyPlain);
+					// the body cut by its own (stretched) profile, matching StylizedMix effH/effW/cap blend when active
+					float tEffH, tEffW;
+					StylizedColParams(col.x, col.y, IsIndoor(), tEffH, tEffW);
+					const float tBase = saturate(DetailP.w);
+					if (bodyPlain > 1e-6) {
+						float cutB;
+						if (tBase > 0.0) {
+							const float cOrig = TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, tEffW, col.w, a, stepLen, shape);
+							const float cCap = TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, tEffW, col.w, lerp(a, 0.35, tBase), stepLen, 0.0);
+							cutB = lerp(cOrig, cCap, tBase);
+						} else {
+							cutB = TubeCut(bodyPlain, ta, tb, ha, hb, lowTop, col.y, col.w, a, stepLen, shape);
+						}
+						tauB *= 1.0 - saturate(cutB / bodyPlain);
+					}
 					// the share of the wisps' own part of the step (their height band as a span of t) inside the tubes
-					const float wTopB = FluffWispTop(lowTop, col.x);
+					const float wTopB = IsIndoor() ? max(min(lowTop * (1.0 + kIndoorFluffWispReach), tEffH * kIndoorFluffReachMax), lowTop + 1.0) : FluffWispTop(lowTop, tEffH);
 					float       wa = ta, wb = tb;
 					if (abs(hb - ha) > 1e-3) {
 						const float f0 = saturate((lowTop - ha) / (hb - ha)), f1 = saturate((wTopB - ha) / (hb - ha));
@@ -1885,10 +2491,31 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 					}
 					wispT *= 1.0 - TubeLenShare(wa, max(wb, wa + 1e-3));
 				}
+				[branch] if (stepNearHand) {
+					float cut, rim;
+					float3 warp;
+					if (tauB > 0.0) {
+						EvalHandBand(origin, dir, ta, tb, ha, hb, 0.0, lowTop, cut, rim, warp);
+						tauB *= HandLowKeep(cut, rim, ha, hb, lowTop);
+					}
+					if (wispT > 0.0) {
+						float effH, effW;
+						StylizedColParams(col.x, col.y, IsIndoor(), effH, effW);
+						const float wTop = IsIndoor() ? max(min(lowTop * (1.0 + kIndoorFluffWispReach), effH * kIndoorFluffReachMax), lowTop + 1.0) : FluffWispTop(lowTop, effH);
+						EvalHandBand(origin, dir, ta, tb, ha, hb, lowTop, wTop, cut, rim, warp);
+						wispT *= HandLowKeep(cut, rim, ha, hb, lowTop);
+					}
+				}
 				const float tauF = tauB + wispT;
 				if (Fluff.x < 1.0) {
 					float tauP = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
 					tauP -= TubeCut(tauP, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
+					[branch] if (stepNearHand && tauP > 0.0) {
+						float cut, rim;
+						float3 warp;
+						EvalHandBand(origin, dir, ta, tb, ha, hb, 0.0, col.x, cut, rim, warp);
+						tauP *= HandLowKeep(cut, rim, ha, hb, col.x);
+					}
 					tauLow = lerp(tauP, tauF, Fluff.x);
 				} else {
 					tauLow = tauF;
@@ -1896,16 +2523,38 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			} else {
 				tauLow = LayerTau(ha, hb, h, col.x, col.y, col.w, a, stepLen, dz, shape);
 				tauLow -= TubeCut(tauLow, ta, tb, ha, hb, col.x, col.y, col.w, a, stepLen, shape);
+				[branch] if (stepNearHand && tauLow > 0.0) {
+					// No fluff: the pre-warp evaluation already used exactly [0, col.x].
+					tauLow *= HandLowKeep(handCut, handRim, ha, hb, col.x);
+				}
+				if (handRim > 0.0) detailRim = 0.14 * handRim;
 			}
 			upH = up.x / col.w;   // H was stored x known, as the ground
 			tauUp = LayerTau(ha, hb, h, upH, up.y, 1.0, kUpperSteepness, stepLen, dz, 0.0);
 			tauUp -= TubeCut(tauUp, ta, tb, ha, hb, upH, up.y, 1.0, kUpperSteepness, stepLen, 0.0);
+			if (stepNearHand && tauUp > 0.0 && upH >= 1.0) {
+				float uCut, uRim;
+				float3 uWarp;
+				EvalHandBand(origin, dir, ta, tb, ha, hb, 0.0, upH, uCut, uRim, uWarp);
+				if (uCut > 0.0) tauUp *= (1.0 - uCut * 0.90);
+			}
 		}
 		float brightCas = 0.7;
 		float tauCas = 0.0;
 		[branch] if (hasCas) {
 			const float za = origin.z + dir.z * ta;
 			tauCas = CascadeLayerTau(world, cas, za, za + dz, stepLen, dz, brightCas);
+			const float cTop = cas.x / cas.z;
+			const float cBot = cas.y / cas.z;
+			[branch] if (gTubeN > 0 && tauCas > 0.0) {
+				tauCas -= CascadeTubeCut(tauCas, ta, tb, za, za + dz, cBot, cTop);
+			}
+			if (stepNearHand && tauCas > 0.0) {
+				float cCut, cRim;
+				float3 cWarp;
+				EvalHandBand(origin, dir, ta, tb, za, za + dz, cBot, cTop, cCut, cRim, cWarp);
+				if (cCut > 0.0) tauCas *= (1.0 - cCut * 0.90);
+			}
 		}
 		const float tau = tauLow + tauUp + tauCas;
 		if (tau <= 0.0) continue;
@@ -1916,32 +2565,46 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 		float       skyShade = 1.0;
 		[branch] if (skyShadeOn && hasCol) {
 			// Sky self-shadowing using undisturbed (settled) depth so wakes stay shaded like surrounding fog (roxorvic 4c).
-			const float hRep = SunRepHeight(ha, hb, max(col.x, upH));
-			const float wSettled = col.y * SettledRatio(cuv);
+			const float fluffStyle = (fluffOn && DetailP.w > 0.0) ? Fluff.x : 0.0;
+			const float sBase = fluffStyle > 0.0 ? saturate(DetailP.w) : 0.0;
+			float       skyColH = col.x;
+			const float settled = SettledRatio(cuv);
+			float       wSettled = col.y * settled;
+			if (fluffStyle > 0.0) {
+				float eH, eW;
+				StylizedColParams(col.x, col.y, IsIndoor(), eH, eW);
+				skyColH = lerp(col.x, eH, fluffStyle);
+				wSettled = lerp(wSettled, eW * settled, fluffStyle);
+			}
+			const float hRep = SunRepHeight(ha, hb, max(skyColH, upH));
 			float       tauAbove = 0.0;
-			if (col.x >= 1.0 && wSettled > 0.0) tauAbove += FogP.x * col.w * wSettled * ProfileSpan(hRep, col.x, col.x, a, shape);
+			if (skyColH >= 1.0 && wSettled > 0.0) {
+				float lowSpan = ProfileSpan(hRep, skyColH, skyColH, a, shape);
+				if (sBase > 0.0) {
+					const float capSpan = ProfileSpan(hRep, skyColH, skyColH, lerp(a, 0.35, sBase), 0.0);
+					lowSpan = lerp(lowSpan, capSpan, sBase * fluffStyle);
+				}
+				tauAbove += FogP.x * col.w * wSettled * lowSpan;
+			}
 			if (upH >= 1.0 && up.y > 0.0) tauAbove += FogP.x * up.y * ProfileSpan(hRep, upH, upH, kUpperSteepness, 0.0);
-			// BillowShade (after roxorvic (Victor), skyrim-community-shaders fluid-field/fog-v3, GroundFogCS.hlsl 4x5
-			// BILLOW_SHADE, GPL-3.0, used with permission): the billow over the plain column above this point (not the churn
-			// lift: stirred fog stays as lit, his 4c), at the settled column's mean density W / H, shades it too, scaled by
-			// FluffAmount like the fluff's optical depth. Its own height, not hRep (clamped to the column: the billow's top
-			// came out as shaded as its underside; Neon plan review 2026-11-27). BodyProfile 1 and 2: the stretched profile's
-			// own share of W over the billow (review of 52e5f0b: their body thins out toward the top, which the mean density
-			// over-counted); profile 0 keeps the mean density, its 0.4.1 output.
-			[branch] if (Flow2.w > 0.0 && Fluff.x > 0.0 && col.x >= 1.0 && wSettled > 0.0) {
+			[branch] if (Flow2.w > 0.0 && Fluff.x > 0.0 && skyColH >= 1.0 && wSettled > 0.0) {
 				const float hBillow = clamp(0.5 * (ha + hb), 0.0, lowTop);
 				[branch] if (shape > 0.5) {
-					tauAbove += Flow2.w * Fluff.x * FogP.x * col.w * wSettled * BillowShadeSpan(hBillow, billowTop, col.x, a, shape);
+					tauAbove += Flow2.w * Fluff.x * FogP.x * col.w * wSettled * BillowShadeSpan(hBillow, billowTop, skyColH, a, shape);
 				} else {
-					tauAbove += Flow2.w * Fluff.x * FogP.x * col.w * wSettled * max(billowTop - max(hBillow, col.x), 0.0) / col.x;
+					tauAbove += Flow2.w * Fluff.x * FogP.x * col.w * wSettled * max(billowTop - max(hBillow, skyColH), 0.0) / skyColH;
 				}
 			}
-			skyShade = exp(-Fluff.y * tauAbove);
+			skyShade = exp(-Fluff.y * (sBase > 0.0 ? lerp(1.0, 0.45, sBase * fluffStyle) : 1.0) * tauAbove);
 			baseBright = (tauLow + tauUp) > 0.0 ? ((tauLow + tauUp) * skyShade + tauCas * brightCas) / tau : brightCas;
 		}
-		const float absorbed = transmit * (1.0 - exp(-tau));
+		if (detailRim != 0.0) {
+			baseBright = clamp(baseBright + detailRim * (tauLow / tau), 0.0, IsIndoor() ? 1.0 : (DetailP.w > 0.0 ? 1.38 : 1.25));
+		}
+		const float stepTransmit = exp(-tau);
+		const float absorbed = transmit * (1.0 - stepTransmit);
 		sumWeight += absorbed;
-		[branch] if (SunShadowP.x > 0.0 && hasCol) {
+		[branch] if (GF_OUTDOOR_ONLY && SunShadowP.x > 0.0 && hasCol) {
 			const float sunB = SunFieldBright(baseBright, cuv, ha, hb, max(col.x, upH));
 			sumBright += absorbed * sunB;   // with SkySelfShade, baseBright (the unlit share) is already the sky shade: not again
 			                                  // (it was x lerp(0.6, 1, skyShade) as well: twice; reviewer 2026-11-21)
@@ -1949,7 +2612,7 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			sumBright += absorbed * baseBright;   // brighter toward each layer's top (or sky-shaded depths)
 		}
 		sumDist += absorbed * t;
-		transmit *= exp(-tau);
+		transmit *= stepTransmit;
 		// The rest of the ray is behind fog that already hides all but kStopTransmit of it: stop (2026-11-21; the march
 		// model, at 2 %, put 0-8 % of the steps there in thin fog, up to 38 % in dense fog). AutoBench "early stop off" = Tune2.w bit 2.
 		// The fog value stays a real transmittance (LocalGlowFog takes log(1 - fog), CoverTap and the sink multiply it on:
@@ -2102,11 +2765,12 @@ float4 MarchPixel(int2 px, float2 noisePos, int steps)
 			if (tau > 0.0) {
 				const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
 				const float brightUp = clamp(0.5 * (ha + hb), 0.0, max(upH, 1.0)) / max(upH, 1.0);
-				const float absorbed = transmit * (1.0 - exp(-tau));
-				[branch] if (SunShadowP.x > 0.0) sumBright += absorbed * SunFieldBright((tauLow * brightLow + tauUp * brightUp) / tau, cuv, ha, hb, max(col.x, upH));
+				const float stepTransmit = exp(-tau);
+				const float absorbed = transmit * (1.0 - stepTransmit);
+				[branch] if (GF_OUTDOOR_ONLY && SunShadowP.x > 0.0) sumBright += absorbed * SunFieldBright((tauLow * brightLow + tauUp * brightUp) / tau, cuv, ha, hb, max(col.x, upH));
 				else sumBright += absorbed * (tauLow * brightLow + tauUp * brightUp) / tau;
 				sumDist += absorbed * t;
-				transmit *= exp(-tau);
+				transmit *= stepTransmit;
 			}
 		}
 		if (hb <= 0.0) {
@@ -2307,11 +2971,12 @@ float4 CoverMarch(int2 px, float2 noisePos)
 			if (tau > 0.0) {
 				const float brightLow = clamp(0.5 * (ha + hb), 0.0, max(col.x, 1.0)) / max(col.x, 1.0);
 				const float brightUp = clamp(0.5 * (ha + hb), 0.0, max(upH, 1.0)) / max(upH, 1.0);
-				const float absorbed = transmit * (1.0 - exp(-tau));
-				[branch] if (SunShadowP.x > 0.0) sumBright += absorbed * SunFieldBright((tauLow * brightLow + tauUp * brightUp) / tau, cuv, ha, hb, max(col.x, upH));
+				const float stepTransmit = exp(-tau);
+				const float absorbed = transmit * (1.0 - stepTransmit);
+				[branch] if (GF_OUTDOOR_ONLY && SunShadowP.x > 0.0) sumBright += absorbed * SunFieldBright((tauLow * brightLow + tauUp * brightUp) / tau, cuv, ha, hb, max(col.x, upH));
 				else sumBright += absorbed * (tauLow * brightLow + tauUp * brightUp) / tau;
 				sumDist += absorbed * t;
-				transmit *= exp(-tau);
+				transmit *= stepTransmit;
 			}
 		}
 		if (hb <= 0.0) {
@@ -2654,7 +3319,7 @@ float4 CompositeM(int2 full, float2 noisePos)
 	// Thin low things (ThinShare): a share k takes the fog of the taps at the surface behind, weighted as the loop
 	// below weights the taps at this pixel's own distance. Skipped whole while ThinFogStart is 0.
 	const bool glowTex = LightInfo.x > 0.5 && LightInfo.w > 0.5;
-	const bool farTex = Body.y > 0.5;
+	const bool farTex = GF_OUTDOOR_ONLY && Body.y > 0.5;
 	// Match SkyPixel(full) exactly (raw depth clear value, not dist >= 1e8, so finite far planes never mix sky and land).
 	const float myDepthRaw = ReadSceneDepth(full);
 	const bool  mySky = DepthP.y < 0.0 ? myDepthRaw >= 1.0 - 1e-7 : myDepthRaw <= 1e-7;
@@ -2669,7 +3334,7 @@ float4 CompositeM(int2 full, float2 noisePos)
 	float  wB = 0.0;
 	float  wfB = 0.0;
 #if GROUNDFOG_SPLIT_PASS == 0   // CompositeSplit runs only when ThinFogStart is 0 (FogRenderer.cpp)
-	if (LowRes.w > 0.0 && myDist < 1e8) {
+	if (GF_OUTDOOR_ONLY && LowRes.w > 0.0 && myDist < 1e8) {
 		k = ThinShare(full, myDist, base, dBehind);
 		if (k > 0.0) {
 			[unroll] for (int jb = 0; jb < 9; ++jb) {
@@ -2705,12 +3370,12 @@ float4 CompositeM(int2 full, float2 noisePos)
 		[unroll] for (int x = -1; x <= 1; ++x) {
 			const int2   c = clamp(wbase + int2(x, y), int2(0, 0), int2(LowRes.xy) - 1);
 			const float4 mm = MarchTex.Load(int3(c, 0));
-			const float  rel = abs(mm.w - myDist) / max(myDist, 1.0);
-			if (!(rel <= edgeTol)) continue;
+			float        rel, effTol;
+			if (!UpsampleTapPass(mm.w, myDist, edgeTol, rel, effTol)) continue;
 			const float2 off = float2(c) - lowPos;
 			const float2 tw = saturate(1.0 - abs(float2(wbase + int2(x, y)) - lowPos) / 1.5);
 			const float  spatial = tent ? (tw.x * tw.y) : 1.0 / (1.0 + dot(off, off));
-			const float  w = (1.0 - rel / edgeTol) * spatial;
+			const float  w = (1.0 - rel / effTol) * spatial;
 			sumFog += mm.x * w;
 			[branch] if (glowTex) sumG += GlowTex.Load(int3(c, 0)).rgb * w;   // by w, not by fog: the glow is light added, not a property of the fog amount
 			[branch] if (farTex) {
@@ -2734,38 +3399,55 @@ float4 CompositeM(int2 full, float2 noisePos)
 		}
 	}
 	float  ownGlow = 0.0;
-	float4 m;
+	float4 m = float4(0.0, 0.0, myDist, myDist);
+#if GROUNDFOG_SPLIT_PASS == 0
+	// Unify the 3 mutually-exclusive MarchPixel call sites (OwnRayTaps, no-match fallback, DebugView 2/3) into 1
+	// inline copy so FXC doesn't triple kCompositePS bytecode (~906 KB -> ~650 KB) or thrash GPU instruction cache.
+	const bool debugFullMarch = (FogP.w > 1.5 && FogP.w < 3.5);
+	float      ownShare = 0.0;
+	bool       needMarch = debugFullMarch;
+	int        marchSteps = (FogP.w > 2.5) ? (int)Box.w : 64;
+	if (!debugFullMarch) {
+		if (wsum > 1e-5) {
+			if (Tune.x > 0.0 && k < 0.999) {
+				const float nEff = wsum * wsum / max(wsq, 1e-12);
+				ownShare = 1.0 - smoothstep(Tune.x - 1.0, Tune.x, nEff);
+				if (ownShare > 0.0) {
+					needMarch = true;
+					marchSteps = (int)Box.w;
+				}
+			}
+		} else if (k < 0.999) {
+			needMarch = true;
+			marchSteps = (int)Box.w;
+		}
+	}
+	float4 ownMarch = float4(0.0, 0.0, myDist, myDist);
+	[branch] if (needMarch) {
+		ownMarch = MarchPixel(full, noisePos, marchSteps);
+	}
+#endif
 	if (wsum > 1e-5) {
 		m.x = sumFog / wsum;
 		m.yz = wfog > 1e-6 ? sumYZ / wfog : float2(0.0, myDist);
 		m.w = myDist;
-		// Few-tap pixels (ini [Render] OwnRayTaps = Tune.x, 0 = off, skipped whole; 2026-11-16 bush flicker): where the
-		// taps that match this pixel's distance amount to fewer than about Tune.x equal ones (N_eff = (sum w)^2 / sum w^2),
-		// one low-res texel's value shows as a 4x4 block and jumps with it from frame to frame. Such pixels take their own
-		// full-resolution ray, faded in over N_eff from Tune.x down to Tune.x - 1 so the switch itself does not flicker.
-#if GROUNDFOG_SPLIT_PASS == 0   // the split runs with OwnRayTaps 0 only
-		if (Tune.x > 0.0 && k < 0.999) {
-			const float nEff = wsum * wsum / max(wsq, 1e-12);
-			const float own = 1.0 - smoothstep(Tune.x - 1.0, Tune.x, nEff);
-			if (own > 0.0) {
-				const float4 o = MarchPixel(full, noisePos, (int)Box.w);
-				ownGlow = own;   // the fog here is partly the pixel's own ray: so is its glow, by the same share (Neon, reviewer 2026-11-22)
-				const float  wu = (1.0 - own) * m.x;   // brightness and fog distance weighted by fog amount, as in the loop
-				const float  wo = own * o.x;
-				m.yz = wu + wo > 1e-6 ? (m.yz * wu + o.yz * wo) / (wu + wo) : m.yz;
-				m.x = lerp(m.x, o.x, own);
-			}
+#if GROUNDFOG_SPLIT_PASS == 0
+		if (!debugFullMarch && ownShare > 0.0) {
+			ownGlow = ownShare;   // the fog here is partly the pixel's own ray: so is its glow, by the same share (Neon, reviewer 2026-11-22)
+			const float wu = (1.0 - ownShare) * m.x;   // brightness and fog distance weighted by fog amount, as in the loop
+			const float wo = ownShare * ownMarch.x;
+			m.yz = wu + wo > 1e-6 ? (m.yz * wu + ownMarch.yz * wo) / (wu + wo) : m.yz;
+			m.x = lerp(m.x, ownMarch.x, ownShare);
 		}
 #endif
 	} else if (k < 0.999) {
 #if GROUNDFOG_SPLIT_PASS == 1
 		gSplitNoMatch = true;   // CompositeSplit: main discards it, left unmarked in the stencil, so the full pass draws it
-		m = float4(0.0, 0.0, myDist, myDist);
+#elif GROUNDFOG_SPLIT_PASS == 0
+		if (!debugFullMarch) m = ownMarch;
 #else
 		m = MarchPixel(full, noisePos, (int)Box.w);
 #endif
-	} else {
-		m = float4(0.0, 0.0, myDist, myDist);   // all of it comes from behind: its own march would not show
 	}
 	gGlowOwn = wsum > 1e-5 ? ownGlow : 1.0;   // where the fog takes the pixel's own ray (no tap matched, or OwnRayTaps' share), so does the glow
 	gGlowUp = wsum > 1e-5 ? sumG / wsum : float3(0.0, 0.0, 0.0);
@@ -2785,15 +3467,15 @@ float4 CompositeM(int2 full, float2 noisePos)
 	// GrassCover (ColorLow.w; 0 = off, skipped whole); both split passes run with it off
 #if GROUNDFOG_SPLIT_PASS != 0
 #elif GROUNDFOG_COVER_MASK
-	if (ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverMask(full, myDist, lowPos, base, m);
+	if (GF_OUTDOOR_ONLY && ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverMask(full, myDist, lowPos, base, m);
 #else
-	if (ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverM(full, myDist, lowPos, base, m);
+	if (GF_OUTDOOR_ONLY && ColorLow.w > 0.0 && myDist < 1e8) m = GrassCoverM(full, myDist, lowPos, base, m);
 #endif
 	// ini DebugView (diagnosis only): every pixel marches its own ray at full resolution, no upsampling; 2 = 64 steps,
 	// 3 = RaymarchSteps (Box.w). DebugView 0 minus 3 is the upsampling's share of a difference, 3 minus 2 the step
 	// count's. Taken here at the end: as an early return at the top it drew fxc warning X4000 (review 2026-11-14).
 #if GROUNDFOG_SPLIT_PASS == 0   // both split passes run with DebugView 0 only
-	if (FogP.w > 1.5 && FogP.w < 3.5) m = MarchPixel(full, noisePos, FogP.w > 2.5 ? (int)Box.w : 64);
+	if (debugFullMarch) m = ownMarch;
 #endif
 	return m;
 }
@@ -3074,7 +3756,7 @@ void FarPiece(float3 e, float3 dir, float ta, float tb, float ga, float gb, floa
 	if (!(t > 0.0)) return;
 	const float shown = exp(-tau) * (1.0 - exp(-t)) * (1.0 - smoothstep(FarThinStart(), kFarThin1, tFog));
 	sumW += shown;
-	[branch] if (SunShadowP.x > 0.0) {
+	[branch] if (GF_OUTDOOR_ONLY && SunShadowP.x > 0.0) {
 		// the whole layer above (not x the field's share: the field carries the rest of the same fog)
 		const float above = FogP.x * H * FarProfileSpan(0.5 * (ca + cb), H, H, a) / kUnitsPerMetre * keep * FarP.x * lerp(1.0, fb, Fluff3.w);
 		sumB += shown * SunBright(0.5 * (ca + cb) / H, SunTauVertical(above));
@@ -3345,7 +4027,7 @@ float FarPoolTau(float3 eye, float3 dir, float dist, out float a_bright, out flo
 		const float tFog = lerp(tA, tB, lerp(u1, u2, centre));
 		const float shown = exp(-tau) * (1.0 - exp(-t)) * (1.0 - smoothstep(FarThinStart(), kFarThin1, tFog));
 		sumW += shown;
-		[branch] if (SunShadowP.x > 0.0) {
+		[branch] if (GF_OUTDOOR_ONLY && SunShadowP.x > 0.0) {
 			// profile part above zMid, plus the even part under the coarse ground up to its top (not x share, as the far layer)
 			float above = H >= 1.0 ? FogP.x * (H / kUnitsPerMetre) * PoolF.x * ProfileSpan(clamp(zMid - g, 0.0, H), H, H, aUp, 0.0) : 0.0;
 			above += FogP.x * rho0 * max(floorTop - zMid, 0.0) / kUnitsPerMetre;
@@ -3389,7 +4071,8 @@ float3 HeightFogColour(float tau, float L)
 {
 	float mean = 0.5 * L;
 	if (tau > 1e-3) {
-		mean = L * saturate(1.0 / tau - exp(-tau) / max(1.0 - exp(-tau), 1e-6));
+		const float t = exp(-tau);
+		mean = L * saturate(1.0 / tau - t / max(1.0 - t, 1e-6));
 	}
 	const float range = max(DistFog.y - DistFog.x, 1.0);
 	return lerp(DistColorNear.rgb, DistColorFar.rgb, saturate((mean - DistFog.x) / range));
@@ -3411,6 +4094,80 @@ bool SkyPixel(int2 full)
 // r07; light from above). Unbound reads 0: no shading.
 Texture2D<float> ReliefCols : register(t7);
 
+// Indoor openness (ReliefCols, 0 = against a wall .. 1 = open floor) at world point a_wp. False where it has none of its
+// own: outside the field, an invalid navmesh hole (tap.wFloor == 0) or a floor above a_wp (beyond kIndoorZJump).
+bool SampleIndoorOpenAt(float3 a_wp, out float a_open)
+{
+	a_open = 1.0;
+	const float2 rcuv = (a_wp.xy - Field.xy) / Field.z;
+	if (!(all(rcuv >= 0.0) && all(rcuv <= 1.0))) return false;
+	[branch] if (IndoorSideBitsOn()) {
+		const IndoorTap tap = SampleIndoorTap(rcuv);
+		if (!(tap.wFloor > 1e-6 && a_wp.z >= (tap.col.z / max(tap.col.w, 1e-6)) - kIndoorZJump)) return false;
+		const float4 rv = saturate(float4(
+			ReliefCols.Load(int3(tap.c0, 0)),
+			ReliefCols.Load(int3(tap.c1, 0)),
+			ReliefCols.Load(int3(tap.c2, 0)),
+			ReliefCols.Load(int3(tap.c3, 0))));
+		a_open = saturate(dot(tap.passW, rv) / tap.wFloor);
+		return true;
+	}
+	const int2   ic = IndoorCoord(rcuv);
+	const float4 c0 = Columns.Load(int3(ic, 0));
+	if (!(c0.w >= 0.5 && a_wp.z >= (c0.z / c0.w) - kIndoorZJump)) return false;
+	a_open = saturate(ReliefCols.Load(int3(ic, 0)));
+	return true;
+}
+
+// The openness of the fog this pixel's ray holds: at its absorption-weighted distance a_m.z first; where that point has none
+// (a hole or a step edge, often right beside a wall at open ~0.1), the mean of the valid points of a bracket along the ray
+// (0.5 m.z and halfway on toward the surface, then 0.25 m.z and 3/4 of the way to the surface), and 1.0 only where all of
+// those miss too. Snapping straight to 1.0 doubled the fog's brightness along wall-side holes (2026-12-10 edge glow).
+float IndoorOpenAlongRay(float3 a_eye, float3 a_dir, float4 a_m)
+{
+	const float3 o = PosAdjust.xyz + a_eye;
+	const float  mz = min(a_m.z, a_m.w);
+	float        open;
+	if (SampleIndoorOpenAt(o + a_dir * mz, open)) return open;
+	const float tA = mz * 0.5;
+	const float tB = lerp(mz, a_m.w, 0.5);
+	float       oA, oB;
+	const bool  vA = SampleIndoorOpenAt(o + a_dir * tA, oA);
+	const bool  vB = SampleIndoorOpenAt(o + a_dir * tB, oB);
+	if (vA || vB) return ((vA ? oA : 0.0) + (vB ? oB : 0.0)) / ((vA ? 1.0 : 0.0) + (vB ? 1.0 : 0.0));
+	const float tC = mz * 0.25;
+	const float tD = lerp(mz, a_m.w, 0.75);
+	float       oC, oD;
+	const bool  vC = SampleIndoorOpenAt(o + a_dir * tC, oC);
+	const bool  vD = SampleIndoorOpenAt(o + a_dir * tD, oD);
+	if (vC || vD) return ((vC ? oC : 0.0) + (vD ? oD : 0.0)) / ((vC ? 1.0 : 0.0) + (vD ? 1.0 : 0.0));
+	return 1.0;
+}
+)" R"(
+
+// Stylized tone ramp (t27 StylizedLutTex, HandP.w; 0 = off): 256 x 96 sRGB, three 32-row bands at V = 1/6 (outdoor day),
+// 3/6 (indoor dungeon) and 5/6 (dusk / night), U = the fog's brightness. Indoors band 1; outdoors band 0 and band 2 by the
+// sun's height, straight from one to the other (never through band 1). Only the hue is taken: the ramp colour is scaled to
+// a_cF's luminance, so the fog keeps its brightness (and the indoor openness shade and lift after it act as before).
+float3 StylizedLutTone(float3 a_cF, float a_bright)
+{
+	const float lutU = saturate(a_bright);
+	float3      lutSrgb;
+	if (IsIndoor()) {
+		lutSrgb = StylizedLutTex.SampleLevel(LinearClamp, float2(lutU, 0.5), 0).rgb;
+	} else {
+		const float  dayF = saturate(SunDir.z * 3.0);
+		const float3 lDay = StylizedLutTex.SampleLevel(LinearClamp, float2(lutU, 1.0 / 6.0), 0).rgb;
+		const float3 lTwil = StylizedLutTex.SampleLevel(LinearClamp, float2(lutU, 5.0 / 6.0), 0).rgb;
+		lutSrgb = lerp(lTwil, lDay, dayF);
+	}
+	const float3 lutLin = pow(max(lutSrgb, 0.0), 2.2);
+	const float  cfLum = dot(a_cF, float3(0.2126, 0.7152, 0.0722));
+	const float  lutLum = dot(lutLin, float3(0.2126, 0.7152, 0.0722));
+	if (!(cfLum > 1e-5 && lutLum > 1e-4)) return a_cF;
+	return lerp(a_cF, lutLin * (cfLum / lutLum), saturate(HandP.w));
+}
+
 // What the composite writes for m at pixel `full`; alpha 0 where it discards (the probe records the same value).
 // Layered front to back: wind field fog, far ground layer, height fog: alpha = 1 - (1 - aF)(1 - aG)(1 - aH).
 float4 CompositeOut(float4 m, int2 full)
@@ -3430,6 +4187,7 @@ float4 CompositeOut(float4 m, int2 full)
 	float  aG = 0.0;
 	float3 farPremul = float3(0.0, 0.0, 0.0);
 	float  farLit = 0.0;
+#if GF_OUTDOOR_ONLY
 #if GROUNDFOG_FAR_HALF
 	// Split A (FarFogHalfRes): far layer and far pools come from kFarFogPS; edge/unmatched pixels were discarded to Split B.
 	aG = saturate(gFarUp.a);
@@ -3476,44 +4234,30 @@ float4 CompositeOut(float4 m, int2 full)
 		}
 	}
 #endif
-	const float tauH = HeightFogTau(eye, dir, distB);
+#endif
+	const float tauH = GF_OUTDOOR_ONLY ? HeightFogTau(eye, dir, distB) : 0.0;
 	const float aH = 1.0 - exp(-min(tauH, 50.0));
 	const float a = 1.0 - (1.0 - aF) * (1.0 - aG) * (1.0 - aH);
 	if (!(a >= 1e-3)) return float4(0.0, 0.0, 0.0, 0.0);
 	if (FogP.w > 0.5 && FogP.w < 1.5) return float4(1.0, 0.0, 1.0, 0.5 * step(0.01, aF));   // debug: magenta where the field fog is
 	float3 cF = FogColour(m);
+	[branch] if (HandP.w > 0.0) cF = StylizedLutTone(cF, m.y);   // before the indoor openness shade and lift
 	if (IsIndoor()) {
-		if (Field.w > 0.5) {
-			const float3 pm = PosAdjust.xyz + eye + dir * m.z;
-			const float2 rcuv = (pm.xy - Field.xy) / Field.z;
-			if (all(rcuv >= 0.0) && all(rcuv <= 1.0)) {
-				float open;
-				[branch] if (IndoorSideBitsOn()) {
-					const IndoorTap tap = SampleIndoorTap(rcuv);
-					if (tap.wFloor > 1e-6) {
-						const float4 rv = saturate(float4(
-							ReliefCols.Load(int3(tap.c0, 0)),
-							ReliefCols.Load(int3(tap.c1, 0)),
-							ReliefCols.Load(int3(tap.c2, 0)),
-							ReliefCols.Load(int3(tap.c3, 0))));
-						open = saturate(dot(tap.passW, rv) / tap.wFloor);
-					} else {
-						open = saturate(ReliefCols.Load(int3(IndoorCoord(rcuv), 0)));
-					}
-				} else {
-					open = saturate(ReliefCols.Load(int3(IndoorCoord(rcuv), 0)));
-				}
-				cF *= lerp(0.50, 1.0, open);
-			}
-		}
+		// Invalid navmesh holes (tap.wFloor == 0) and cells whose floor lies above pm.z have no openness of their own (reading
+		// ReliefCols == 0.0 there drew sharp 50% dark contour rings): IndoorOpenAlongRay brackets valid floor along the ray.
+		float open = 1.0;
+		if (Field.w > 0.5) open = IndoorOpenAlongRay(eye, dir, m);
+		const float openShade = lerp(0.50, 1.0, open);
+		cF *= openShade;
 		if (IndoorP.x != 0.0) {
 			// Style 3 (> 0): working-space floor lift only in lower 35% of layer height (<= 1.5/255 sRGB);
-			// Style 2 (< 0): soft room-wide silhouette lift across the layer.
-			const float lift = IndoorP.x > 0.0 ? (IndoorP.x * (1.0 - smoothstep(0.0, 0.35, saturate(m.y)))) : (-IndoorP.x);
+			// Style 2 (< 0): soft room-wide silhouette lift across the layer. Shaded by openness like cF, so the lift does not
+			// raise the darkened fog along walls and holes back up (2026-12-10 edge glow; open 1.0 = as before).
+			const float lift = (IndoorP.x > 0.0 ? (IndoorP.x * (1.0 - smoothstep(0.0, 0.35, saturate(m.y)))) : (-IndoorP.x)) * openShade;
 			cF = max(cF, float3(lift, lift, lift));
 		}
 	}
-	if (ColorHigh.w > 0.0 && Field.w > 0.5) {
+	if (GF_OUTDOOR_ONLY && ColorHigh.w > 0.0 && Field.w > 0.5) {
 		// read where this pixel's field fog lies along its ray (m.z, the absorption-weighted distance)
 		const float3 pm = PosAdjust.xyz + eye + dir * m.z;
 		cF *= clamp(1.0 + ColorHigh.w * ReliefCols.SampleLevel(LinearClamp, (pm.xy - Field.xy) / Field.z, 0), 0.7, 1.2);
@@ -3544,11 +4288,11 @@ float4 CompositeOut(float4 m, int2 full)
 	// forward peak over the isotropic level, capped at 1.5 (Blender Cycles with g 0.6: multiple scattering flattens
 	// the peak to about 1.6x the plain fog near the sun, 1.3x at 40 degrees), times the sunlight colour. Added once to the mixed colour of
 	// all three media (the same as adding it to each, they share the light); alpha unchanged (GPT design review).
-	if (SunDir.w > 0.0) {
+	if (GF_OUTDOOR_ONLY && SunDir.w > 0.0) {
 		const float g = SunColor.w;
 		const float c = dot(dir, SunDir.xyz);
 		const float hg4pi = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5);
-		[branch] if (SunShadowP.x > 0.0) {
+		[branch] if (GF_OUTDOOR_ONLY && SunShadowP.x > 0.0) {
 			// SunShadow: only the sunlit share glows (the media's brightness, mixed as their colours; height fog taken as lit)
 			const float lit = (aF * saturate(m.y) + (1.0 - aF) * farLit + (1.0 - aF) * (1.0 - aG) * aH) / a;
 			colour += SunColor.rgb * SunDir.w * min(max(hg4pi - 1.0, 0.0), 1.5) * lerp(1.0, lit, SunShadowP.y);
@@ -3564,7 +4308,7 @@ float4 CompositeOut(float4 m, int2 full)
 // function called before the fog: an early return inside CompositeOut drew fxc warning X4000 (2026-11-17).
 float4 ShadowDebugOut(int2 full)
 {
-	if (!(ShadowUse.x > 0.5)) return float4(1.0, 0.0, 1.0, 1.0);
+	if (!GF_OUTDOOR_ONLY || !(ShadowUse.x > 0.5)) return float4(1.0, 0.0, 1.0, 1.0);
 	const float3 eye = EyeRel();
 	float3 dir;
 	float  dist;
@@ -3658,12 +4402,12 @@ float4 main(VSOut i) : SV_TARGET
 	[unroll] for (int y = -1; y <= 1; ++y) {
 		[unroll] for (int x = -1; x <= 1; ++x) {
 			const int2  c = clamp(wbase + int2(x, y), int2(0, 0), int2(LowRes.xy) - 1);
-			const float rel = abs(NoMatchMarch.Load(int3(c, 0)).w - myDist) / max(myDist, 1.0);
-			if (!(rel <= edgeTol)) continue;
+			float       rel, effTol;
+			if (!UpsampleTapPass(NoMatchMarch.Load(int3(c, 0)).w, myDist, edgeTol, rel, effTol)) continue;
 			const float2 off = float2(c) - lowPos;
 			const float2 tw = saturate(1.0 - abs(float2(wbase + int2(x, y)) - lowPos) / 1.5);
 			const float  spatial = tent ? (tw.x * tw.y) : 1.0 / (1.0 + dot(off, off));
-			wsum += (1.0 - rel / edgeTol) * spatial;
+			wsum += (1.0 - rel / effTol) * spatial;
 			if (farTex) {
 				const bool tapSky = NoMatchFarLit.Load(int3(c, 0)) < 0.0;
 				if (tapSky == mySky && (mySky || rel <= farTol)) {
@@ -3972,19 +4716,22 @@ void main(uint3 t : SV_GroupThreadID)
 	{
 		float grid[4];   // x = texels per side, y = texel size (world units), z = profile steepness a (low layer), w = opacity per metre
 		float sun[4];    // xyz = unit direction toward the sun, w = lowest sun slant
-		float top[4];    // x = highest fog top (world z), y = longest path (units), z = 1: undo the field's round fade (while the far layer carries the rest)
-		float origin[4]; // x, y = the grid's origin (world), as the march's Field.xy (unused by the kernel); z = column texels per output texel (0 = 1),
+		float top[4];    // x = highest fog top (world z), y = longest path (units), z = undo the round fade, w = StylizedMix
+		float origin[4]; // x = FluffAmount, y = unused; z = column texels per output texel (0 = 1),
 		                 // w = BodyProfile (the low layer's profile shape, RayCB body[0])
 	};
 	static_assert(sizeof(SunColsCB) == 64);
+	static_assert(alignof(SunColsCB) == 16);
+	static_assert(offsetof(SunColsCB, grid) == 0 && offsetof(SunColsCB, sun) == 16 &&
+	              offsetof(SunColsCB, top) == 32 && offsetof(SunColsCB, origin) == 48);
 
-	inline constexpr const char* kSunColsCS = GROUNDFOG_PROFILE_CORE R"(
+	inline constexpr const char* kSunColsCS = GROUNDFOG_PROFILE_CORE GROUNDFOG_STYLIZED_COLUMN R"(
 cbuffer SunColsCB : register(b1)   // b1: the plugin prepends kCommon, whose RayCB holds b0
 {
 	float4 Grid;   // x = texels per side, y = texel size, z = steepness a, w = opacity per metre
 	float4 Sun;    // xyz toward the sun, w = lowest slant
-	float4 Top;    // x = highest fog top (world z), y = longest path, z = 1 undo the round fade
-	float4 Origin;   // z = column texels per output texel (0 = 1), w = BodyProfile (the low layer's ProfileDensity shape)
+	float4 Top;    // x = highest fog top (world z), y = longest path, z = undo the round fade, w = StylizedMix
+	float4 Origin;   // x = FluffAmount, y = unused, z = column texels per output texel (0 = 1), w = BodyProfile
 };
 Texture2D<float4>   Columns   : register(t0);   // H, W, ground z x known, known
 Texture2D<float2>   UpperCols : register(t1);   // the tall layer: H x known, W x known; unbound = none
@@ -4015,7 +4762,19 @@ float SunDensityAt(int2 q, float z)
 		if (!(fade > 0.0)) return 0.0;
 	}
 	float d = 0.0;
-	if (col.x >= 1.0 && col.y > 0.0) d += col.y * col.w * ProfileDensity(h, col.x, Grid.z, Origin.w) / col.x;
+	if (col.x >= 1.0 && col.y > 0.0) {
+		float low = col.y * col.w * ProfileDensity(h, col.x, Grid.z, Origin.w) / col.x;
+		[branch] if (Top.w > 0.0 && Origin.x > 0.0) {
+			float effH, effW;
+			StylizedColParams(col.x, col.y, false, Top.w, effH, effW);
+			const float sBase = saturate(Top.w);
+			const float orig = ProfileDensity(h, effH, Grid.z, Origin.w);
+			const float cap = ProfileDensity(h, effH, lerp(Grid.z, 0.35, sBase), 0.0);
+			// Blend optical density as the march blends plain/fluff tau, including partial FluffAmount.
+			low = lerp(low, col.w * effW * lerp(orig, cap, sBase) / effH, saturate(Origin.x));
+		}
+		d += low;
+	}
 
 	const float2 up = UpperCols.Load(int3(q, 0));
 	const float  upH = up.x / col.w;
@@ -4106,5 +4865,6 @@ void main(uint3 id : SV_DispatchThreadID)
 #undef GROUNDFOG_COMPOSITE_CORE
 #undef GROUNDFOG_MARCH_CORE
 #undef GROUNDFOG_PROFILE_CORE
+#undef GROUNDFOG_STYLIZED_COLUMN
 
 }

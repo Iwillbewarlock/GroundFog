@@ -6,7 +6,9 @@
 
 #include "GateRule.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace IndoorPresets
 {
@@ -91,5 +93,31 @@ namespace IndoorPresets
 		if (a_style == 1) return kStyles[0];
 		if (a_style == 2) return kStyles[1];
 		return kStyles[2];   // default Style 3 for 3 or any out-of-range value
+	}
+
+	// Shared with the CPU regression checks: a manual cap bounds an automatic floor even after StylizedMix.
+	// If both settings are manual, the floor retains precedence, as in the original max(cap, floor) contract.
+	inline float DarkAlphaCap(const StylePreset& a_style, float a_opacityCap, float a_darkFloor, float a_stylizedMix, float a_ambLum)
+	{
+		const float rawStyle = std::clamp(a_stylizedMix, 0.0f, 2.0f);
+		const float sBase = std::clamp(rawStyle, 0.0f, 1.0f);
+		const float sOver = std::max(rawStyle - 1.0f, 0.0f);
+		float effDarkFloor = a_darkFloor >= 0.0f ? a_darkFloor : (a_style.style == 1 ? kDarkAlphaFloor : 0.26f);
+		float effOpacityCap = a_opacityCap >= 0.0f
+		                          ? (a_darkFloor >= 0.0f ? std::max(a_opacityCap, effDarkFloor) : a_opacityCap)
+		                          : std::max(a_style.style == 1 ? a_style.opacityCap : std::max(a_style.opacityCap, 0.82f), effDarkFloor);
+		if (rawStyle > 0.0f) {
+			if (a_darkFloor < 0.0f) {
+				effDarkFloor = std::lerp(effDarkFloor, 0.58f + 0.18f * sOver, sBase);
+			}
+			if (a_opacityCap < 0.0f) {
+				effOpacityCap = std::max(std::lerp(effOpacityCap, 0.92f + 0.06f * sOver, sBase), effDarkFloor);
+			}
+		}
+		if (a_opacityCap >= 0.0f && a_darkFloor < 0.0f) {
+			effDarkFloor = std::min(effDarkFloor, effOpacityCap);
+		}
+		const float tDark = std::clamp(a_ambLum / kDarkAmbThreshold, 0.0f, 1.0f);
+		return effDarkFloor + (effOpacityCap - effDarkFloor) * tDark;
 	}
 }

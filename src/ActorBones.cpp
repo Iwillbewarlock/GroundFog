@@ -1,6 +1,7 @@
 #include "PCH.h"
 
 #include "ActorBones.h"
+#include "HandParting.h"
 
 #include <mutex>
 #include <unordered_map>
@@ -41,6 +42,8 @@ namespace ActorBones
 		};
 
 		std::mutex g_lock;
+		HandParting::Tracker g_handTracker;
+		float                g_handLastClock{ 0.0f };
 		// Heap-allocated and never freed: the BSFixedStrings inside must not be released by static destructors after the
 		// game's string pool is gone at exit. Clear() empties it while the game is alive.
 		auto& Tracks()
@@ -57,6 +60,17 @@ namespace ActorBones
 			static const auto* names = new std::array<RE::BSFixedString, kCreatureLeg0>{ RE::BSFixedString("NPC L Foot [Lft ]"),
 				RE::BSFixedString("NPC R Foot [Rft ]"), RE::BSFixedString("NPC L Calf [LClf]"), RE::BSFixedString("NPC R Calf [RClf]"),
 				RE::BSFixedString("WEAPON"), RE::BSFixedString("SHIELD") };
+			return *names;
+		}
+
+		const std::array<RE::BSFixedString, 4>& HandNames()
+		{
+			static const auto* names = new std::array<RE::BSFixedString, 4>{
+				RE::BSFixedString("NPC L Hand [LHnd]"),
+				RE::BSFixedString("NPC R Hand [RHnd]"),
+				RE::BSFixedString("NPC L Forearm [LLar]"),
+				RE::BSFixedString("NPC R Forearm [RLar]"),
+			};
 			return *names;
 		}
 
@@ -289,6 +303,109 @@ namespace ActorBones
 	{
 		const std::scoped_lock lock(g_lock);
 		Tracks().clear();
+		g_handTracker.Clear();
+		g_handLastClock = 0.0f;
+	}
+
+	void UpdatePlayerHands(RE::Actor* a_player, float a_nowSec, bool a_enabled)
+	{
+		const std::scoped_lock lock(g_lock);
+		if (!a_enabled || !a_player || !std::isfinite(a_nowSec) || a_player->IsDisabled() || a_player->IsMarkedForDeletion()) {
+			g_handTracker.Clear();
+			return;
+		}
+		g_handLastClock = a_nowSec;
+		const auto* const cam = RE::PlayerCamera::GetSingleton();
+		const bool        isVR = REL::Module::IsVR();
+		const bool        firstPerson = cam && cam->IsInFirstPerson();
+		// Never fall back to 3rd-person pose in 1st-person (Codex 2026-12-07 review #2: poses diverge on screen).
+		RE::NiAVObject* const handRoot = (firstPerson || isVR) ? a_player->Get3D(true) : a_player->Get3D(false);
+		if (!handRoot) {
+			g_handTracker.Clear();
+			return;
+		}
+		bool              remapFp = false;
+		HandParting::Vec3 camPos{};
+		HandParting::Vec3 camFwd{};
+		float             fpFov = 0.0f, worldFov = 0.0f;
+		if (!isVR && firstPerson && cam && cam->cameraRoot) {
+			const auto& rd2 = cam->GetRuntimeData2();
+			fpFov = rd2.firstPersonFOV;
+			worldFov = rd2.worldFOV;
+			// Prefer NiCamera child world basis (col 0 = forward); fall back to cameraRoot col 1.
+			RE::NiCamera* niCam = nullptr;
+			for (const auto& ch : cam->cameraRoot->GetChildren()) {
+				if (ch) {
+					if (auto* c = netimmerse_cast<RE::NiCamera*>(ch.get())) {
+						niCam = c;
+						break;
+					}
+				}
+			}
+			if (niCam) {
+				const auto& w = niCam->world;
+				camPos = { w.translate.x, w.translate.y, w.translate.z };
+				camFwd = { w.rotate.entry[0][0], w.rotate.entry[1][0], w.rotate.entry[2][0] };
+				remapFp = true;
+			} else {
+				const auto& w = cam->cameraRoot->world;
+				camPos = { w.translate.x, w.translate.y, w.translate.z };
+				camFwd = { w.rotate.entry[0][1], w.rotate.entry[1][1], w.rotate.entry[2][1] };
+				remapFp = true;
+			}
+		}
+		auto mapPt = [&](const RE::NiPoint3& a_p) -> HandParting::Vec3 {
+			HandParting::Vec3 v{ a_p.x, a_p.y, a_p.z };
+			if (remapFp) v = HandParting::ReprojectFirstPersonFov(v, camPos, camFwd, fpFov, worldFov);
+			return v;
+		};
+		const auto&       hNames = HandNames();
+		const auto&       bNames = HumanoidNames();
+		auto* const       state = a_player->AsActorState();
+		const bool        drawn = state && state->IsWeaponDrawn();
+		const auto*       rightObj = drawn ? a_player->GetEquippedObject(false) : nullptr;
+		const auto*       leftObj = drawn ? a_player->GetEquippedObject(true) : nullptr;
+		const bool        rightBlade = rightObj && rightObj->IsWeapon();
+		const bool        leftBlade = leftObj && leftObj->IsWeapon();
+		const float       actorScale = a_player->GetScale();
+		const auto        buildHand = [&](int a_side) -> HandParting::HandInput {
+			HandParting::HandInput out{};
+			out.scale = actorScale;
+			RE::NiAVObject* const hNode = handRoot->GetObjectByName(hNames[static_cast<std::size_t>(a_side)]);
+			if (!hNode || !Finite3(hNode->world.translate)) return out;
+			out.valid = true;
+			out.hand = mapPt(hNode->world.translate);
+			RE::NiAVObject* const fNode = handRoot->GetObjectByName(hNames[static_cast<std::size_t>(2 + a_side)]);
+			if (fNode && Finite3(fNode->world.translate)) {
+				out.hasForearm = true;
+				out.forearm = mapPt(fNode->world.translate);
+			}
+			const bool hasBlade = (a_side == 0) ? leftBlade : rightBlade;
+			if (hasBlade) {
+				RE::NiAVObject* const wNode = handRoot->GetObjectByName(bNames[a_side == 0 ? kShield : kWeapon]);
+				if (wNode && Finite3(wNode->world.translate)) {
+					const auto&  w = wNode->world;
+					const float  wScale = std::isfinite(w.scale) && w.scale > 0.0f ? std::min(w.scale, 4.0f) : 1.0f;
+					RE::NiPoint3 tip = w.translate;
+					if (EstimateWeaponTip(w.translate.x, w.translate.y, w.translate.z,
+							w.rotate.entry[0][1], w.rotate.entry[1][1], w.rotate.entry[2][1],
+							kBladeLength * wScale, tip.x, tip.y, tip.z)) {
+						out.hasTip = true;
+						out.tip = mapPt(tip);
+					}
+				}
+			}
+			return out;
+		};
+		const auto leftIn = buildHand(0);
+		const auto rightIn = buildHand(1);
+		g_handTracker.Update(reinterpret_cast<std::uintptr_t>(handRoot), a_nowSec, leftIn, rightIn);
+	}
+
+	int PackHandRows(float (*a_out)[2][4], int a_max)
+	{
+		const std::scoped_lock lock(g_lock);
+		return g_handTracker.PackRows(g_handLastClock, a_out, a_max);
 	}
 
 	void Collect(RE::Actor* a_player, const std::vector<RE::Actor*>& a_nearbyActors, float a_nowSec, std::vector<BoneMover>& a_out, float a_reach)

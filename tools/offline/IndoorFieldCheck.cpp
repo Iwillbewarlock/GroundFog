@@ -15,15 +15,19 @@
 #include "IndoorVariation.h"
 #include "NoiseVolume.h"
 #include "RaymarchShaders.h"
+#include "ShaderCache.h"
 #include "WindSim.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
 
+#include "StylizedTextures.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <format>
 #include <string>
 #include <vector>
@@ -1006,6 +1010,10 @@ namespace
 			return;
 		}
 		auto compile = [](const std::string& a_src, const char* a_profile) -> ID3DBlob* {
+			const std::string key = ShaderCache::detail::Key(a_src, "main", a_profile);
+			for (const char* dir : { "dist/SKSE/Plugins/GroundFogShaders", "../dist/SKSE/Plugins/GroundFogShaders", "../../dist/SKSE/Plugins/GroundFogShaders" }) {
+				if (ID3DBlob* cached = ShaderCache::detail::DiskLoad(dir, key)) return cached;
+			}
 			ID3DBlob* code = nullptr;
 			ID3DBlob* err = nullptr;
 			const HRESULT hr = D3DCompile(a_src.data(), a_src.size(), "IndoorRayTest", nullptr, nullptr, "main", a_profile,
@@ -1486,10 +1494,66 @@ namespace
 				auto rcD = make8Cb(65.5f, 65.5f, 16.0f, true);   // inside texel (4,4), corner (3,3) is diagonally opposite across invalid (4,3)/(3,4)
 				std::array<float, 4> mD{}, cD{};
 				run8(rcD, true, mD, cD);
-				const bool ok = mG1[0] == 0.0f && mG2[0] == 0.0f && mW[0] == 0.0f && mFb[0] == 0.0f && mD[0] == 0.0f;
-				Check(ok, "indoor smooth B': invalid gap, open-SideBits water jump (0/512.5), diagonal 2-hop block, and t23-off fallback all 0 ghost/leak",
-					std::format("gap={:.6f}/{:.6f}, waterJump={:.6f}, t23Fallback={:.6f}, diag2hop={:.6f}",
-						mG1[0], mG2[0], mW[0], mFb[0], mD[0]));
+				// 6e: Ray crossing a 2-texel invalid navmesh gap (kWorld=64 -> 8u texels; y=3,4 invalid [24..40], rel=0; y<=2 and y>=5 valid, rel=1):
+				// ray [16..48] has meanDist ~16 -> pm.y ~32 where all 4 corners (y=3,4) are invalid (tap.wFloor == 0).
+				// CompositeOut must bracket valid floor along the ray instead of snapping to 0.5x dark ring.
+				float         relGap[kN * kN]{};
+				std::uint16_t zeroLmGap[kN * kN]{};
+				std::memset(cols, 0, sizeof(cols));
+				for (int y = 0; y < kN; ++y) {
+					for (int x = 0; x < kN; ++x) {
+						const int idx = y * kN + x;
+						if (y <= 2 || y >= 5) {
+							cols[idx * 4 + 0] = 80.0f; cols[idx * 4 + 1] = 2.0f; cols[idx * 4 + 2] = 0.0f; cols[idx * 4 + 3] = 1.0f;
+							relGap[idx] = 1.0f;
+						}
+					}
+				}
+				ctx->UpdateSubresource(col8, 0, nullptr, cols, kN * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(rel8, 0, nullptr, relGap, kN * sizeof(float), 0);
+				ctx->UpdateSubresource(lm8, 0, nullptr, zeroLmGap, kN * sizeof(std::uint16_t), 0);
+				auto rcGap = make8Cb(32.0f, 16.0f, 20.0f, true);
+				rcGap.field[2] = 64.0f;   // 8u texels so ray [16..48] spans both valid sides + 16u invalid gap [24..40]
+				std::array<float, 4> mGap{}, cGap{};
+				run8(rcGap, true, mGap, cGap);
+				const bool gapOk = mGap[0] > 0.05f && mGap[2] > 12.0f && mGap[2] < 20.0f && cGap[0] > 0.95f;
+				const bool ok = mG1[0] == 0.0f && mG2[0] == 0.0f && mW[0] == 0.0f && mFb[0] == 0.0f && mD[0] == 0.0f && gapOk;
+				Check(ok, "indoor smooth B': invalid gap, open-SideBits water jump (0/512.5), diagonal 2-hop block, t23-off fallback, and ReliefCols hole-bracket",
+					std::format("gap={:.6f}/{:.6f}, waterJump={:.6f}, t23Fallback={:.6f}, diag2hop={:.6f}, holeMeanDist={:.1f} holeColor={:.3f}",
+						mG1[0], mG2[0], mW[0], mFb[0], mD[0], mGap[2], cGap[0]));
+
+				// 6f: asymmetric wall-side hole (near side y<=2 rel = 0.1, far side y>=5 rel = 0.3, gap y=3,4 rel = 0): pm lands in
+				// the hole, so bracketing BOTH sides along the ray must average to open ~0.2 -> shade lerp(0.50, 1.0, 0.2) = 0.60
+				// of 6e's colour (single-side would read 0.55 or 0.65; snapping to 1.0 would read 1.00).
+				float relWall[kN * kN]{};
+				for (int y = 0; y < kN; ++y) {
+					const float r = (y <= 2) ? 0.1f : ((y >= 5) ? 0.3f : 0.0f);
+					for (int x = 0; x < kN; ++x) relWall[y * kN + x] = r;
+				}
+				ctx->UpdateSubresource(rel8, 0, nullptr, relWall, kN * sizeof(float), 0);
+				std::array<float, 4> mGapLow{}, cGapLow{};
+				run8(rcGap, true, mGapLow, cGapLow);
+				const float lowRatio = cGap[0] > 1e-6f ? cGapLow[0] / cGap[0] : 0.0f;
+				const bool  lowOk = mGapLow[2] > 12.0f && mGapLow[2] < 20.0f && cGapLow[0] > 0.54f && cGapLow[0] < 0.66f &&
+				                   lowRatio > 0.57f && lowRatio < 0.63f;
+				Check(lowOk, "indoor edge glow 6f: asymmetric wall-side hole brackets both sides (~0.60 shade, neither single-side nor 1.0)",
+					std::format("holeMeanDist={:.1f} holeColor={:.4f} (6e {:.4f}, ratio {:.4f}, expect ~0.60)", mGapLow[2], cGapLow[0], cGap[0], lowRatio));
+
+				// 6g: Style 2 room-wide lift (IndoorP.x = -0.9) with dark fog colour 0.3 is shaded by openness: at open ~0.2 the
+				// base colour is 0.3 * 0.60 = 0.18 and shaded lift is 0.9 * 0.60 = 0.54 (proves exact shaded lift, not unshaded 0.9
+				// and not zeroed lift 0.18). At open = 1.0 (6e's rel = 1 ground) the lift still raises 0.3 to 0.9 as before.
+				auto rcLift = rcGap;
+				rcLift.indoor[0] = -0.9f;
+				rcLift.colorLow[0] = 0.3f; rcLift.colorLow[1] = 0.3f; rcLift.colorLow[2] = 0.3f;
+				rcLift.colorHigh[0] = 0.3f; rcLift.colorHigh[1] = 0.3f; rcLift.colorHigh[2] = 0.3f;
+				std::array<float, 4> mLiftLow{}, cLiftLow{};
+				run8(rcLift, true, mLiftLow, cLiftLow);
+				ctx->UpdateSubresource(rel8, 0, nullptr, relGap, kN * sizeof(float), 0);
+				std::array<float, 4> mLiftOpen{}, cLiftOpen{};
+				run8(rcLift, true, mLiftOpen, cLiftOpen);
+				const bool liftOk = std::fabs(cLiftLow[0] - 0.54f) < 0.03f && std::fabs(cLiftOpen[0] - 0.9f) < 0.02f;
+				Check(liftOk, "indoor edge glow 6g: Style 2 lift shaded by openness (wall-side hole 0.54, open floor 0.90)",
+					std::format("liftHole={:.4f} (expect ~0.54), liftOpen={:.4f} (expect 0.90)", cLiftLow[0], cLiftOpen[0]));
 			}
 
 			// Subtest 7: Smoothness & monotonicity across invalid floor edge and shadow boundary + H/UpperCols preservation
@@ -1649,7 +1713,7 @@ namespace
 				ctx->PSSetSamplers(2, 1, &wrapSamp);
 				ctx->PSSetShaderResources(14, 1, &noiseSrv);
 
-				auto sampleWisp = [&](float a_eyeX, float a_wispStr, float a_cap, float a_W) {
+				auto sampleWisp = [&](float a_eyeX, float a_wispStr, float a_cap, float a_W, float a_mask = 0.0f) {
 					float cols[4 * 4 * 4]{};
 					for (int i = 0; i < 16; ++i) {
 						cols[i * 4 + 0] = 60.0f; cols[i * 4 + 1] = a_W; cols[i * 4 + 2] = 0.0f; cols[i * 4 + 3] = 1.0f;
@@ -1665,12 +1729,13 @@ namespace
 					rc.fluff[1] = 0.25f; rc.fluff[2] = 0.35f; rc.fluff[3] = 0.35f;
 					rc.fluff2[0] = a_wispStr > 0.0f ? 1.0f : 0.0f;
 					rc.fluff2[3] = 100.0f;
-					rc.flow[2] = nStats.var[0]; rc.flow[3] = nStats.var[1];
+					rc.flow[0] = 1.0f; rc.flow[1] = 2.0f; rc.flow[2] = 0.62f; rc.flow[3] = 0.0f;   // explicit indoor ParticleScale=1.0, FlowSpeed=2.0, CoarseShare=0.62 (matches 1241d52 test span)
 					rc.flow2[0] = 1.0f;
 					rc.flow2[1] = nStats.q10; rc.flow2[2] = nStats.q90;
 					rc.stereo[3] = a_wispStr;
 					rc.colorLow[0] = 0.25f; rc.colorLow[1] = 0.27f; rc.colorLow[2] = 0.30f;
 					rc.colorHigh[0] = 0.25f; rc.colorHigh[1] = 0.27f; rc.colorHigh[2] = 0.30f;
+					rc.handP[2] = a_mask;   // StylizedMaskStrength (t26), subtest 10
 					std::array<float, 4> mm{}, cc{};
 					runPass(rc, mm, cc);
 					return std::pair<float, float>{ mm[0], cc[3] };
@@ -1688,6 +1753,49 @@ namespace
 					wispMin = std::min(wispMin, mw); wispMax = std::max(wispMax, mw);
 					maxDarkA = std::max(maxDarkA, ad);
 				}
+
+				// Subtest 10 (method A): StylizedMaskStrength (HandP.z) with stylized_mask.png on t26 in the same lit wispy room.
+				// 0.0 with the texture bound must equal the unbound run bit for bit (off path), 0.8 must vary the fog from
+				// place to place (not one uniform scale), every value finite, and the dark room still capped at 0.10.
+				{
+					ID3D11Texture2D*          maskTex = nullptr;
+					ID3D11ShaderResourceView* maskSrv = nullptr;
+					const std::filesystem::path maskPath = std::filesystem::path(GROUNDFOG_SOURCE_DIR) / "dist" / "SKSE" / "Plugins" /
+					                                       StylizedTextures::kFolder / StylizedTextures::kMaskFile;
+					if (StylizedTextures::LoadTexture(dev, maskPath, maskTex, maskSrv)) {
+						bool  offExact = true, maskFinite = true;
+						float maxDiff = 0.0f, ratioMin = 1e9f, ratioMax = -1e9f, maskDarkA = 0.0f, flatSum = 0.0f;
+						for (int i = 0; i < 8; ++i) {
+							const float x = -140.0f + 40.0f * static_cast<float>(i);
+							const auto [m0, a0] = sampleWisp(x, 1.0f, 0.55f, 0.6f);                       // t26 unbound
+							ctx->PSSetShaderResources(26, 1, &maskSrv);
+							const auto [mb, ab] = sampleWisp(x, 1.0f, 0.55f, 0.6f, 0.0f);                 // bound, strength 0
+							const auto [m8, a8] = sampleWisp(x, 1.0f, 0.55f, 0.6f, 0.8f);                 // bound, strength 0.8
+							const auto [md, ad] = sampleWisp(x, 1.0f, IndoorPresets::kDarkAlphaFloor, 2.0f, 0.8f);
+							ID3D11ShaderResourceView* no26 = nullptr;
+							ctx->PSSetShaderResources(26, 1, &no26);
+							offExact = offExact && mb == m0 && ab == a0;
+							maskFinite = maskFinite && std::isfinite(m8) && std::isfinite(a8) && std::isfinite(md) && std::isfinite(ad);
+							maxDiff = std::max(maxDiff, std::fabs(m8 - m0));
+							flatSum += m0;
+							if (m0 > 1e-4f) {
+								ratioMin = std::min(ratioMin, m8 / m0);
+								ratioMax = std::max(ratioMax, m8 / m0);
+							}
+							maskDarkA = std::max(maskDarkA, ad);
+						}
+						const float ratioSpan = ratioMax - ratioMin;
+						Check(offExact && maskFinite && flatSum > 0.01f && maxDiff > 1e-3f && ratioSpan > 2e-3f && maskDarkA <= 0.105f,
+							"indoor stylized mask WARP: HandP.z=0.8 + t26 varies the fog by place, 0.0 bound == unbound bit-exact, finite, dark-room alpha <= 0.10",
+							std::format("offExact={} finite={} flatSum={:.4f} maxDiff={:.5f} (>0.001) ratio=[{:.4f},{:.4f}] span={:.5f} (>0.002) darkA={:.4f}",
+								offExact, maskFinite, flatSum, maxDiff, ratioMin, ratioMax, ratioSpan, maskDarkA));
+					} else {
+						Check(false, "indoor stylized mask WARP: load stylized_mask.png", maskPath.string());
+					}
+					if (maskSrv) maskSrv->Release();
+					if (maskTex) maskTex->Release();
+				}
+
 				ID3D11ShaderResourceView* no14 = nullptr;
 				ctx->PSSetShaderResources(14, 1, &no14);
 				const float flatSpan = flatMax - flatMin;
@@ -1702,6 +1810,76 @@ namespace
 			if (wrapSamp) wrapSamp->Release();
 			if (noiseSrv) noiseSrv->Release();
 			if (noiseTex) noiseTex->Release();
+		}
+
+		// Subtest 11 (method B): StylizedLutStrength (HandP.w) with stylized_lut.png on t27. Neutral grey fog on a level ray at
+		// half the layer height (m.y ~ 0.5: the middle of band 1, the steel-blue dungeon band), Style 1 (no floor lift, whose
+		// max() would change the luminance), no fluff: 0.8 keeps the composite's luminance within 2 % and alpha unchanged
+		// while the colour turns blue (B > R) from a grey with R = B.
+		{
+			ID3D11Texture2D*            lutTex = nullptr;
+			ID3D11ShaderResourceView*   lutSrv = nullptr;
+			const std::filesystem::path lutPath = std::filesystem::path(GROUNDFOG_SOURCE_DIR) / "dist" / "SKSE" / "Plugins" /
+			                                      StylizedTextures::kFolder / StylizedTextures::kLutFile;
+			if (StylizedTextures::LoadTexture(dev, lutPath, lutTex, lutSrv)) {
+				float cols[4 * 4 * 4]{};
+				for (int i = 0; i < 16; ++i) {
+					cols[i * 4 + 0] = 100.0f; cols[i * 4 + 1] = 1.0f; cols[i * 4 + 2] = 0.0f; cols[i * 4 + 3] = 1.0f;
+				}
+				const std::uint16_t zeroLm[4 * 4]{};
+				ctx->UpdateSubresource(colTex, 0, nullptr, cols, 4 * 4 * sizeof(float), 0);
+				ctx->UpdateSubresource(upTex, 0, nullptr, zeroUp, 4 * 2 * sizeof(float), 0);
+				ctx->UpdateSubresource(lmTex, 0, nullptr, zeroLm, 4 * sizeof(std::uint16_t), 0);
+				auto rc = makeBaseCb(0.0f, -200.0f, 50.0f);
+				rc.body[2] = 1.0f; rc.body[3] = 0.55f;
+				rc.indoor[0] = 0.0f; rc.indoor[1] = 4.0f; rc.indoor[3] = 1.0f;
+				for (int c = 0; c < 3; ++c) rc.colorLow[c] = rc.colorHigh[c] = 0.27f;
+				std::array<float, 4> m0{}, c0{}, m8{}, c8{};
+				ctx->PSSetShaderResources(27, 1, &lutSrv);
+				runPass(rc, m0, c0);   // strength 0, texture bound
+				rc.handP[3] = 0.8f;
+				runPass(rc, m8, c8);
+				ID3D11ShaderResourceView* no27 = nullptr;
+				ctx->PSSetShaderResources(27, 1, &no27);
+				auto lum = [](const std::array<float, 4>& a_c) { return 0.2126f * a_c[0] + 0.7152f * a_c[1] + 0.0722f * a_c[2]; };
+				const float lum0 = lum(c0), lum8 = lum(c8);
+				bool        finite = true;
+				for (int c = 0; c < 4; ++c) finite = finite && std::isfinite(c0[c]) && std::isfinite(c8[c]);
+				const float lumRatio = lum0 > 1e-6f ? lum8 / lum0 : 0.0f;
+				// Also verify black-LUT guard (1x1 pure black texture must keep cF luminance intact, not drop to ~55%)
+				// and outdoor Band 0 (day, SunDir.z=0.8) vs Band 2 (dusk, SunDir.z=0.0) distinct tinting.
+				const std::uint32_t       blackPx = 0xFF000000u;
+				ID3D11Texture2D*          blkTex = nullptr;
+				ID3D11ShaderResourceView* blkSrv = nullptr;
+				ID3D11RenderTargetView*   blkRtv = nullptr;
+				mkTex(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, &blackPx, 4, blkTex, blkSrv, blkRtv);
+				std::array<float, 4> mBlk{}, cBlk{};
+				ctx->PSSetShaderResources(27, 1, &blkSrv);
+				runPass(rc, mBlk, cBlk);
+				ctx->PSSetShaderResources(27, 1, &lutSrv);
+				auto rcDay = rc;
+				rcDay.body[2] = 0.0f;   // outdoor
+				rcDay.sunDir[2] = 0.8f; // day -> Band 0 (sage-teal/cream)
+				std::array<float, 4> mDay{}, cDay{}, mDusk{}, cDusk{};
+				runPass(rcDay, mDay, cDay);
+				auto rcDusk = rcDay;
+				rcDusk.sunDir[2] = 0.0f; // dusk -> Band 2 (warm amber-gray)
+				runPass(rcDusk, mDusk, cDusk);
+				ctx->PSSetShaderResources(27, 1, &no27);
+				if (blkSrv) blkSrv->Release();
+				if (blkTex) blkTex->Release();
+				const float blkLumRatio = lum0 > 1e-6f ? lum(cBlk) / lum0 : 0.0f;
+				const bool  bandDiffOk = (cDay[1] - cDay[0]) > (cDusk[1] - cDusk[0]) + 0.005f;   // day is cooler/greener than dusk
+				const bool  ok = finite && c0[3] > 0.01f && lum0 > 1e-4f && std::fabs(lumRatio - 1.0f) < 0.02f && c8[2] > c8[0] &&
+				                std::fabs(c0[0] - c0[2]) < 1e-5f && c8[3] == c0[3] && std::fabs(blkLumRatio - 1.0f) < 0.01f && bandDiffOk;
+				Check(ok, "indoor stylized LUT WARP: HandP.w=0.8 + t27 keeps luminance (incl. black LUT), indoor steel blue (B>R), outdoor day vs dusk bands",
+					std::format("m.y={:.3f} a={:.4f}/{:.4f} rgb0=({:.4f},{:.4f},{:.4f}) rgb0.8=({:.4f},{:.4f},{:.4f}) lumRatio={:.4f} blkLumRatio={:.4f} dayG-R={:.4f} duskG-R={:.4f}",
+						m0[1], c0[3], c8[3], c0[0], c0[1], c0[2], c8[0], c8[1], c8[2], lumRatio, blkLumRatio, cDay[1] - cDay[0], cDusk[1] - cDusk[0]));
+			} else {
+				Check(false, "indoor stylized LUT WARP: load stylized_lut.png", lutPath.string());
+			}
+			if (lutSrv) lutSrv->Release();
+			if (lutTex) lutTex->Release();
 		}
 
 		for (auto* p : { depthSrv, marchSrv, compSrv, colSrv, upSrv, lmSrv }) if (p) p->Release();

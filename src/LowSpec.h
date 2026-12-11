@@ -27,6 +27,9 @@ namespace LowSpec
 	// [Wind] Resolution and [Terrain] HeightResolution change together (256 = 2 x (129 - 1): whole wind texels per
 	// height cell, Settings.cpp). Level 2 adds the far fog: in an open view it is the largest share of the
 	// full-resolution composite (CHANGELOG cost section: far layer 0.13 and far pools 0.09 of 0.31 ms).
+	// 0.5.0: [Interior] StylizedMix (the indoor copy split from [Render] StylizedMix), [Wind] CliffCascade 0 (no
+	// CSCascadeMap/CSCascadeStep/CSCascadeSmooth and no cascade read in the march) and [Render] FlowNoise 0 (no 2-pass
+	// MacCormack Carry and no CarryCols read; WindSim.cpp runs Carry only while FlowNoise is on).
 	inline constexpr Entry kEntries[] = {
 		{ "render|raymarchsteps", "18", 1 },
 		{ "render|raymarchscale", "0.375", 1 },
@@ -37,7 +40,14 @@ namespace LowSpec
 		{ "render|locallights", "8", 1 },
 		{ "farfog|pools", "0", 1 },
 		{ "wind|singlestepfps", "20", 1 },
+		{ "render|finedetail", "0", 1 },
+		{ "render|domainwarp", "0", 1 },
+		{ "render|handparting", "0", 1 },
+		{ "render|stylizedmix", "0", 1 },
 		{ "interior|wispstrength", "0", 1 },
+		{ "interior|stylizedmix", "0", 1 },
+		{ "wind|cliffcascade", "0", 1 },
+		{ "render|flownoise", "0", 1 },
 		{ "farfog|enable", "0", 2 },
 	};
 

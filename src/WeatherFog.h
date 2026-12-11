@@ -18,6 +18,9 @@ namespace WeatherFog
 	// From any thread: queues Build on the main thread (after an ini change).
 	void RequestBuild();
 
+	// Render thread, indoors and outdoors: check for CS settings changes at most once every five seconds.
+	void WatchCsSettings();
+
 	// Render thread, once per frame: the factor for the current sky (transition blend, smoothed over a few seconds).
 	float CurrentFactor();
 

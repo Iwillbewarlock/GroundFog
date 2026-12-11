@@ -22,7 +22,8 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	const auto jobs = ShaderJobs::Shipped();
-	if (!ShaderCache::StartPrecompile(jobs)) {
+	const std::size_t workers = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+	if (!ShaderCache::StartPrecompile(jobs, workers)) {
 		std::fprintf(stderr, "ShaderPack: the compile job could not start\n");
 		return 1;
 	}

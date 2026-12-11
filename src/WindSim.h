@@ -36,13 +36,15 @@ public:
 
 	// One frame. a_heights may be null (no walls). a_pressureIterations Jacobi steps from a zero guess.
 	// In indoor mode (a_cb.pushHead[2] > 0.5), pass the 4-bit SideBits SRV as a_sideBits (bound to t10).
+	// a_wantCarry: run the 2-pass Carry (indoors and outdoors) on the last substep; it writes only the carry map, so false
+	// leaves velocity and fog unchanged (the plugin passes [Render] FlowNoise > 0).
 	void Step(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_heights,
 		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0,
-		bool a_wantCarry = false, bool a_wantFlowGrad = true);
+		bool a_wantCarry = true, bool a_wantFlowGrad = true);
 	// Multiple substeps in one frame with one ComputeGuard and one CSWall pass (a_heights and wallSlope stay unchanged across substeps).
 	void StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_cbs, int a_count, ID3D11ShaderResourceView* a_heights,
 		int a_pressureIterations, ID3D11ShaderResourceView* a_sideBits = nullptr, std::uint64_t a_heightRev = 0,
-		bool a_wantCarry = false, bool a_wantFlowGrad = true);
+		bool a_wantCarry = true, bool a_wantFlowGrad = true);
 
 	// Populates _landCache and _wall from 1:1 indoor floor textures (CSIndoorLand) on indoor upload/recenter frames.
 	void UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB& a_cb, ID3D11ShaderResourceView* a_floorZ,
@@ -65,7 +67,7 @@ public:
 	// for the composite's relief shading.
 	[[nodiscard]] ID3D11ShaderResourceView* ReliefSrv() const { return _relief.srv; }
 	[[nodiscard]] ID3D11Texture2D*          ReliefTexture() const { return _relief.tex; }
-	[[nodiscard]] ID3D11ShaderResourceView* CascadeSrv() const { return _cascade[_cascadeCur].srv; }
+	[[nodiscard]] ID3D11ShaderResourceView* CascadeSrv() const { return _cascadeLastIndoor ? _cascade[_cascadeCur].srv : _cascadeSmooth.srv; }
 	[[nodiscard]] ID3D11Texture2D*          CascadeTexture() const { return _cascade[_cascadeCur].tex; }
 
 	// Fog columns for the raymarch from the current fog field and the height texture (see CSColumn).
@@ -119,6 +121,7 @@ private:
 		kFlowGrad,
 		kCascadeMap,
 		kCascadeStep,
+		kCascadeSmooth,
 		kKernelCount
 	};
 
@@ -139,6 +142,7 @@ private:
 	void ReleaseTarget(Target& a_t);
 	void SetIter(ID3D11DeviceContext* a_ctx, float a_x, float a_y, float a_z, float a_w);
 	void Run(ID3D11DeviceContext* a_ctx, Kernel a_kernel);
+	void RefreshCascadeSmooth(ID3D11DeviceContext* a_ctx);
 	void ShiftOne(ID3D11DeviceContext* a_ctx, Target (&a_pair)[2], int& a_cur, std::array<float, 4> a_fill);
 
 	std::array<ID3D11ComputeShader*, kKernelCount> _cs{};
@@ -159,8 +163,9 @@ private:
 	Target              _relief{};     // R16: column height factor - 1 (CSColumn OutRelief)
 	Target              _flowGrad{};   // R16: precomputed 2D FlowGradient scalar (CSFlowGrad -> Raymarch t22)
 	Target              _landCache{};  // R32G32B32A32: cached ground/known, hollow, flat, wallFade (CSLandCache -> CSColumn)
-	Target              _cascadeMap{}; // R32G32: static D8 steepest-descent code (dir + 16*role) and dropZ (CSCascadeMap)
-	Target              _cascade[2]{}; // R32G32B32A32: pre-multiplied (topZ*m, botZ*m, m, phase) cliff spillover curtain
+	Target              _cascadeMap{};    // R32G32: static D8 steepest-descent code (dir + 16*role) and dropZ (CSCascadeMap)
+	Target              _cascade[2]{};    // R32G32B32A32: pre-multiplied (topZ*m, botZ*m, m, phase) cliff spillover curtain
+	Target              _cascadeSmooth{}; // R32G32B32A32: render-only 3x3 tent-smoothed outdoor cascade (CSCascadeSmooth)
 	LandCacheKey        _landKey{};
 	bool                _landCacheValid{ false };
 	LandCacheKey        _wallKey{};
@@ -168,6 +173,7 @@ private:
 	LandCacheKey        _cascadeMapKey{};
 	bool                _cascadeMapValid{ false };
 	bool                _cascadeDirty{ false };
+	bool                _cascadeLastIndoor{ false };
 	bool                _indoorLandReady{ false };
 	std::uint64_t       _landCacheHits{ 0 };
 	std::uint64_t       _landCacheMisses{ 0 };

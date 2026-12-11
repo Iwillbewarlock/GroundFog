@@ -70,6 +70,8 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     d3dcompiler.lib
     dxguid.lib
     version.lib   # VerQueryValueW: the loaded CommunityShaders.dll version (WeatherFog.cpp)
+    windowscodecs.lib   # WIC PNG decode of GroundFogTextures (StylizedTextures.h)
+    ole32.lib           # CoInitializeEx / CoCreateInstance for WIC
 )
 
 option(BUILD_OFFLINE_TOOLS "Build the offline shader check" ON)
@@ -83,7 +85,7 @@ if(BUILD_OFFLINE_TOOLS)
     target_compile_definitions(FogShaderCheck PRIVATE GROUNDFOG_OFFLINE)
     # STL index checks in Release for the checker only: a read one past the end fails fast (CsLinearCheck.cpp, the JSON scan).
     target_compile_definitions(FogShaderCheck PRIVATE _MSVC_STL_HARDENING=1)
-    target_link_libraries(FogShaderCheck PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib)
+    target_link_libraries(FogShaderCheck PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib windowscodecs.lib ole32.lib)
     target_compile_definitions(FogShaderCheck PRIVATE GROUNDFOG_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     # Reads the indoor probe's dumps ([Debug] IndoorProbe): IndoorDumpReport <dump file or folder>
     add_executable(IndoorDumpReport tools/offline/IndoorDumpReport.cpp)

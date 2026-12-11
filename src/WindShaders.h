@@ -1679,5 +1679,27 @@ void CSCascadeStep(uint3 id : SV_DispatchThreadID)
 		OutAny[p] = float4(0.0, 0.0, 0.0, 0.0);
 	}
 }
+
+// ---- render-only 3x3 tent pre-filter on outdoor CascadeCols (2026-12-07).
+// Runs once per frame after the final CSCascadeStep swap (and after Shift) on the _res grid (~0.02 ms) so MarchPixel
+// stays 1 bilinear fetch instead of 4-tap inside the raymarch loop. Filters pre-multiplied (topZ*m, botZ*m, m, phase)
+// conservatively, bridging [m, 0, m] D8 channel gaps without altering the conservative ping-pong simulation or indoor masks.
+[numthreads(8, 8, 1)]
+void CSCascadeSmooth(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= Res())) return;
+	const int2 p = int2(id.xy);
+	const int  n = (int)Res() - 1;
+	float4     sum = float4(0.0, 0.0, 0.0, 0.0);
+	[unroll] for (int dy = -1; dy <= 1; ++dy) {
+		const float wy = (dy == 0) ? 2.0 : 1.0;
+		const int   py = clamp(p.y + dy, 0, n);
+		[unroll] for (int dx = -1; dx <= 1; ++dx) {
+			const float w = wy * ((dx == 0) ? 2.0 : 1.0);
+			sum += w * InPlace[int2(clamp(p.x + dx, 0, n), py)];
+		}
+	}
+	OutAny[p] = sum * (1.0 / 16.0);
+}
 )";
 }

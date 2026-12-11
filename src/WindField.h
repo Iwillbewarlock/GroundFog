@@ -97,6 +97,8 @@ namespace WindField
 	// a_out[i][0] = start x, y, z (world), radius there; a_out[i][1] = end x, y, z, radius there (the tube closes with age).
 	// Returns the rows written, 0 when the mode is off. Render thread.
 	int TubeRows(float (*a_out)[2][4], int a_max);
+	// Sub-texel 3D player hand / forearm / blade capsules for HandParting (0 when off). Render thread.
+	int HandRows(float (*a_out)[2][4], int a_max);
 
 	// Where the field lies in the world, and whether it has been stepped.
 	bool                      Ready();

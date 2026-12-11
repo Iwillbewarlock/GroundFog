@@ -79,7 +79,7 @@ namespace
 }
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 0, 4, 2, 0 },
+	.Version = REL::Version{ 0, 5, 0, 0 },
 	.Name = "GroundFog"sv,
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)
 
@@ -104,9 +104,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 #endif
 	SKSE::Init(a_skse, false);  // false: keep our own log set up above
 #if defined(EXCLUSIVE_SKYRIM_VR)
-	logger::info("GroundFog 0.4.2 (Skyrim VR) loading on runtime {}", a_skse->RuntimeVersion().string());
+	logger::info("GroundFog 0.5.0 (Skyrim VR) loading on runtime {}", a_skse->RuntimeVersion().string());
 #else
-	logger::info("GroundFog 0.4.2 loading on runtime {}", a_skse->RuntimeVersion().string());
+	logger::info("GroundFog 0.5.0 loading on runtime {}", a_skse->RuntimeVersion().string());
 #endif
 
 	Settings::Load();

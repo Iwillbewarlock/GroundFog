@@ -110,14 +110,15 @@ namespace NoiseVolume
 		return data;
 	}
 
-	// A volume's texels: R8G8, x fastest, a_size a side.
+	// A volume's texels: R8G8 (channels=2) or R8G8B8A8 (channels=4), x fastest, a_size a side.
 	struct Volume
 	{
 		UINT                      size{ 0 };
 		std::vector<std::uint8_t> rg;
+		UINT                      channels{ 2 };
 	};
 
-	inline Volume BuildValue() { return { kSize, BuildRG8() }; }
+	inline Volume BuildValue() { return { kSize, BuildRG8(), 2 }; }
 
 	// Single-fetch value volume (64^3 R8G8): R = 4-cell clumps, G = 12-cell detail shifted by +0.13 so one 3D fetch at p
 	// reads both octaves without tile seams (roxorvic NOISE_ONE_FETCH).
@@ -140,7 +141,7 @@ namespace NoiseVolume
 				}
 			}
 		}
-		Volume out{ kN, std::vector<std::uint8_t>(count * 2) };
+		Volume out{ kN, std::vector<std::uint8_t>(count * 2), 2 };
 		for (int c = 0; c < 2; ++c) {
 			double sum = 0.0;
 			for (std::size_t i = 0; i < count; ++i) sum += values[i * 2 + c];
@@ -155,10 +156,11 @@ namespace NoiseVolume
 	// Mean and standard deviation of one channel's texels.
 	inline std::array<double, 2> ChannelStats(const Volume& a_v, int a_channel)
 	{
-		const std::size_t n = a_v.rg.size() / 2;
+		const std::size_t ch = a_v.channels > 0 ? a_v.channels : 2u;
+		const std::size_t n = a_v.rg.size() / ch;
 		double            sum = 0.0, squares = 0.0;
 		for (std::size_t i = 0; i < n; ++i) {
-			const double x = a_v.rg[i * 2 + a_channel] / 255.0;
+			const double x = a_v.rg[i * ch + a_channel] / 255.0;
 			sum += x;
 			squares += x * x;
 		}
@@ -218,7 +220,9 @@ namespace NoiseVolume
 		const Volume          value = BuildValue();
 		const auto            target = std::array{ ChannelStats(value, 0), ChannelStats(value, 1) };
 		constexpr std::size_t kCount = static_cast<std::size_t>(kPW) * kPW * kPW;
-		std::vector<float>    noise[2] = { std::vector<float>(kCount), std::vector<float>(kCount) };
+		const int             numCh = a_oneFetch ? 4 : 2;
+		std::vector<float>    noise[4];
+		for (int c = 0; c < numCh; ++c) noise[c].resize(kCount);
 		for (std::uint32_t z = 0; z < kPW; ++z) {
 			for (std::uint32_t y = 0; y < kPW; ++y) {
 				for (std::uint32_t x = 0; x < kPW; ++x) {
@@ -242,6 +246,20 @@ namespace NoiseVolume
 						const float dw = std::fmod(w + 0.13f, 1.0f);
 						noise[1][i] = worley(12u, 20u, du * 12.0f, dv * 12.0f, dw * 12.0f) * 0.70f +
 						              worley(24u, 21u, du * 24.0f, dv * 24.0f, dw * 24.0f) * 0.30f;
+						// Pre-warped band-limited fine wisps packed into B & A (2026-12-07; Codex design review):
+						// smooth 4-cell gradient warp baked at build time -> 0 extra runtime 3D texture fetches,
+						// 16-cell (4.0 texels/cell) & 12-cell (5.3 texels/cell) strictly above Nyquist on 64^3.
+						const float wx = gradient(4u, 31u, px, py, pz) * 0.032f;
+						const float wy = gradient(4u, 37u, px, py, pz) * 0.032f;
+						const float wz = gradient(4u, 41u, px, py, pz) * 0.032f;
+						auto wrap01 = [](float a_t) {
+							float r = std::fmod(a_t, 1.0f);
+							return r < 0.0f ? r + 1.0f : r;
+						};
+						const float bu = wrap01(u + wx + 0.27f), bv = wrap01(v + wy + 0.53f), bw = wrap01(w + wz + 0.71f);
+						const float au = wrap01(u - wx * 0.8f + 0.61f), av = wrap01(v + wz * 0.8f + 0.19f), aw = wrap01(w - wy * 0.8f + 0.37f);
+						noise[2][i] = worley(16u, 53u, bu * 16.0f, bv * 16.0f, bw * 16.0f);
+						noise[3][i] = worley(12u, 67u, au * 12.0f, av * 12.0f, aw * 12.0f);
 					} else {
 						noise[1][i] = fbm(worley, 8u, 20u, { 0.625f, 0.25f, 0.125f });   // detail
 					}
@@ -251,18 +269,19 @@ namespace NoiseVolume
 				}
 			}
 		}
-		Volume out{ kPW, std::vector<std::uint8_t>(kCount * 2) };
-		for (int c = 0; c < 2; ++c) {
+		Volume out{ kPW, std::vector<std::uint8_t>(kCount * static_cast<std::size_t>(numCh)), static_cast<UINT>(numCh) };
+		for (int c = 0; c < numCh; ++c) {
 			double sum = 0.0, squares = 0.0;
 			for (const float v : noise[c]) {
 				sum += v;
 				squares += static_cast<double>(v) * v;
 			}
-			const double mean = sum / static_cast<double>(kCount);
-			const double spread = std::sqrt(std::max(squares / static_cast<double>(kCount) - mean * mean, 1e-12));
+			const double       mean = sum / static_cast<double>(kCount);
+			const double       spread = std::sqrt(std::max(squares / static_cast<double>(kCount) - mean * mean, 1e-12));
+			const double       targetSpread = (c < 2) ? target[c][1] : 0.18;
 			std::vector<float> matched(kCount);
 			for (std::size_t i = 0; i < kCount; ++i) {
-				matched[i] = static_cast<float>((noise[c][i] - mean) / spread * target[c][1] + 0.5);
+				matched[i] = static_cast<float>((noise[c][i] - mean) / spread * targetSpread + 0.5);
 			}
 			// the clamp to 0 - 1 moves the mean of a skewed channel: a few rounds of shifting it back (Neon plan review)
 			float shift = 0.0f;
@@ -272,7 +291,7 @@ namespace NoiseVolume
 				shift += 0.5f - static_cast<float>(clampedSum / static_cast<double>(kCount));
 			}
 			for (std::size_t i = 0; i < kCount; ++i) {
-				out.rg[i * 2 + c] = static_cast<std::uint8_t>(std::lround(std::clamp(matched[i] + shift, 0.0f, 1.0f) * 255.0f));
+				out.rg[i * static_cast<std::size_t>(numCh) + c] = static_cast<std::uint8_t>(std::lround(std::clamp(matched[i] + shift, 0.0f, 1.0f) * 255.0f));
 			}
 		}
 		return out;
@@ -294,12 +313,13 @@ namespace NoiseVolume
 		const int   iu = static_cast<int>(fu), iv = static_cast<int>(fv), iw = static_cast<int>(fw);
 		const float tu = cu - fu, tv = cv - fv, tw = cw - fw;
 		const auto  wrap = [n](int a) { const int m = a % n; return m < 0 ? m + n : m; };
-		float       r = 0.0f;
+		const std::size_t ch = a_vol.channels > 0 ? a_vol.channels : 2u;
+		float             r = 0.0f;
 		for (int k = 0; k < 8; ++k) {
 			const int         dx = k & 1, dy = (k >> 1) & 1, dz = k >> 2;
 			const float       w = (dx ? tu : 1.0f - tu) * (dy ? tv : 1.0f - tv) * (dz ? tw : 1.0f - tw);
 			const std::size_t idx = (static_cast<std::size_t>(wrap(iw + dz)) * n + wrap(iv + dy)) * n + wrap(iu + dx);
-			r += w * (a_vol.rg[idx * 2 + a_channel] / 255.0f);
+			r += w * (a_vol.rg[idx * ch + a_channel] / 255.0f);
 		}
 		return r;
 	}
@@ -405,19 +425,20 @@ namespace NoiseVolume
 		return s;
 	}
 
-	// The texture for a built volume (immutable).
+	// The texture for a built volume (immutable; RG8 for 2-channel, RGBA8 for 4-channel pre-warped one-fetch PW).
 	inline bool CreateTexture(ID3D11Device* a_device, const Volume& a_vol, ID3D11Texture3D*& a_tex, ID3D11ShaderResourceView*& a_srv)
 	{
+		const UINT ch = (a_vol.channels == 4u) ? 4u : 2u;
 		D3D11_TEXTURE3D_DESC td{};
 		td.Width = td.Height = td.Depth = a_vol.size;
 		td.MipLevels = 1;
-		td.Format = DXGI_FORMAT_R8G8_UNORM;
+		td.Format = (ch == 4u) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8_UNORM;
 		td.Usage = D3D11_USAGE_IMMUTABLE;
 		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 		D3D11_SUBRESOURCE_DATA init{};
 		init.pSysMem = a_vol.rg.data();
-		init.SysMemPitch = a_vol.size * 2;
-		init.SysMemSlicePitch = a_vol.size * a_vol.size * 2;
+		init.SysMemPitch = a_vol.size * ch;
+		init.SysMemSlicePitch = a_vol.size * a_vol.size * ch;
 		if (FAILED(a_device->CreateTexture3D(&td, &init, &a_tex)) || FAILED(a_device->CreateShaderResourceView(a_tex, nullptr, &a_srv))) {
 			if (a_srv) { a_srv->Release(); a_srv = nullptr; }
 			if (a_tex) { a_tex->Release(); a_tex = nullptr; }

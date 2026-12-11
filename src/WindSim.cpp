@@ -20,7 +20,7 @@ namespace
 
 	constexpr const char* kEntries[] = { "CSShift", "CSWall", "CSCurl", "CSForce", "CSAdvectVel", "CSDivergence",
 		"CSPressure", "CSSubtract", "CSAdvectFog", "CSAdvectCarryFwd", "CSAdvectCarry", "CSLandCache", "CSIndoorLand", "CSColumn", "CSFlowGrad",
-		"CSCascadeMap", "CSCascadeStep" };
+		"CSCascadeMap", "CSCascadeStep", "CSCascadeSmooth" };
 
 	constexpr UINT kSrvSlots = ComputeGuard::kSrvSlots;
 	constexpr UINT kUavSlots = ComputeGuard::kUavSlots;
@@ -121,7 +121,8 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	     CreateTarget(a_device, DXGI_FORMAT_R16_FLOAT, _flowGrad) && // precomputed 2D FlowGradient scalar
 	     CreateTarget(a_device, DXGI_FORMAT_R16G16_FLOAT, _carryHat) &&
 	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _landCache) &&
-	     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _cascadeMap);
+	     CreateTarget(a_device, DXGI_FORMAT_R32G32_FLOAT, _cascadeMap) &&
+	     CreateTarget(a_device, DXGI_FORMAT_R32G32B32A32_FLOAT, _cascadeSmooth);
 	if (!ok) {
 		a_error = "texture, buffer or sampler creation failed";
 		Release();
@@ -134,6 +135,7 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	for (auto& t : _carry) ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
 	ctx->ClearUnorderedAccessViewFloat(_carryHat.uav, zero);
 	for (auto& t : _cascade) ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+	ctx->ClearUnorderedAccessViewFloat(_cascadeSmooth.uav, zero);
 	const float noMap[4]{ 15.0f, 0.0f, 0.0f, 0.0f };
 	ctx->ClearUnorderedAccessViewFloat(_cascadeMap.uav, noMap);
 	SafeRelease(ctx);
@@ -143,6 +145,7 @@ bool WindSim::Create(ID3D11Device* a_device, int a_resolution, std::string& a_er
 	_wallCacheValid = false;
 	_cascadeMapValid = false;
 	_cascadeDirty = false;
+	_cascadeLastIndoor = false;
 	_indoorLandReady = false;
 	_landCacheHits = 0;
 	_landCacheMisses = 0;
@@ -173,12 +176,14 @@ void WindSim::Release()
 	ReleaseTarget(_flowGrad);
 	ReleaseTarget(_landCache);
 	ReleaseTarget(_cascadeMap);
+	ReleaseTarget(_cascadeSmooth);
 	for (auto& t : _cascade) ReleaseTarget(t);
 	_cascadeCur = 0;
 	_landCacheValid = false;
 	_wallCacheValid = false;
 	_cascadeMapValid = false;
 	_cascadeDirty = false;
+	_cascadeLastIndoor = false;
 	_indoorLandReady = false;
 	_ready = false;
 	++_colRevision;
@@ -198,6 +203,14 @@ void WindSim::Run(ID3D11DeviceContext* a_ctx, Kernel a_kernel)
 	Unbind(a_ctx);
 }
 
+void WindSim::RefreshCascadeSmooth(ID3D11DeviceContext* a_ctx)
+{
+	ID3D11ShaderResourceView* src = _cascade[_cascadeCur].srv;
+	a_ctx->CSSetShaderResources(8, 1, &src);
+	a_ctx->CSSetUnorderedAccessViews(4, 1, &_cascadeSmooth.uav, nullptr);
+	Run(a_ctx, kCascadeSmooth);
+}
+
 void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 {
 	if (!_ready) {
@@ -213,6 +226,7 @@ void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 		a_ctx->ClearUnorderedAccessViewFloat(_cascade[i].uav, zero);
 	}
 	a_ctx->ClearUnorderedAccessViewFloat(_carryHat.uav, zero);
+	a_ctx->ClearUnorderedAccessViewFloat(_cascadeSmooth.uav, zero);
 	_carryCur = 0;
 	_cascadeCur = 0;
 	const float noMap[4]{ 15.0f, 0.0f, 0.0f, 0.0f };
@@ -228,6 +242,7 @@ void WindSim::Reset(ID3D11DeviceContext* a_ctx)
 	_wallCacheValid = false;
 	_cascadeMapValid = false;
 	_cascadeDirty = false;
+	_cascadeLastIndoor = false;
 	_indoorLandReady = false;
 	++_colRevision;
 }
@@ -334,6 +349,9 @@ void WindSim::Shift(ID3D11DeviceContext* a_ctx, int a_sx, int a_sy)
 	ShiftOne(a_ctx, _carry, _carryCur, { 0, 0, 0, 0 });
 	if (_cascadeDirty) {
 		ShiftOne(a_ctx, _cascade, _cascadeCur, { 0, 0, 0, 0 });
+		if (!_cascadeLastIndoor) {
+			RefreshCascadeSmooth(a_ctx);
+		}
 	}
 	_lastCb.shift[0] = _lastCb.shift[1] = 0.0f;
 	_landCacheValid = false;
@@ -365,9 +383,11 @@ void WindSim::UpdateIndoorLand(ID3D11DeviceContext* a_ctx, const WindShaders::Si
 	_landCacheValid = false;   // force outdoor CSLandCache / CSWall rebuild if we later return outdoors
 	_wallCacheValid = false;
 	_cascadeMapValid = false;
+	_cascadeLastIndoor = true;
 	if (_cascadeDirty) {
 		const float zero[4]{ 0, 0, 0, 0 };
 		for (auto& t : _cascade) a_ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+		a_ctx->ClearUnorderedAccessViewFloat(_cascadeSmooth.uav, zero);
 		_cascadeDirty = false;
 	}
 }
@@ -454,6 +474,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 			} else if (_cascadeDirty) {
 				const float zero[4]{ 0, 0, 0, 0 };
 				for (auto& t : _cascade) a_ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+				a_ctx->ClearUnorderedAccessViewFloat(_cascadeSmooth.uav, zero);
 				_cascadeDirty = false;
 			}
 		} else if (s == 0 && indoor) {
@@ -477,6 +498,7 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 			} else if (_cascadeDirty) {
 				const float zero[4]{ 0, 0, 0, 0 };
 				for (auto& t : _cascade) a_ctx->ClearUnorderedAccessViewFloat(t.uav, zero);
+				a_ctx->ClearUnorderedAccessViewFloat(_cascadeSmooth.uav, zero);
 				_cascadeDirty = false;
 			}
 		}
@@ -575,10 +597,18 @@ void WindSim::StepMulti(ID3D11DeviceContext* a_ctx, const WindShaders::SimCB* a_
 		if (wantCascade) {
 			_cascadeCur = 1 - _cascadeCur;
 		}
+		if (s == a_count - 1) {
+			_cascadeLastIndoor = indoor;
+			if (wantCascade && !indoor) {
+				RefreshCascadeSmooth(a_ctx);
+			}
+		}
 
 		// Two-pass Selle 2008 MacCormack Carry: once per frame on the final projected velocity (uses full frame dt via Shift.z).
-		// Runs indoors (default) and outdoors when requested (a_wantCarry); never writes velocity or fog.
-		if (s == a_count - 1 && (indoor || a_wantCarry)) {
+		// Runs indoors and outdoors only when requested (a_wantCarry: WindField passes [Render] FlowNoise > 0, the only case
+		// the march reads CarryCols, FogRenderer flow[3] indoors / flow[0] == 2 outdoors); never writes velocity or fog, so
+		// skipping it leaves both bit-identical. Step/StepMulti default to true so the offline checks' indoor calls keep it.
+		if (s == a_count - 1 && a_wantCarry) {
 			srv(0, _vel[_velCur].srv);
 			srv(1, _carry[_carryCur].srv);
 			srv(4, _wall.srv);

@@ -3129,12 +3129,33 @@ void TauMain(uint3 id : SV_DispatchThreadID)
 				if (At(walls, x, midY) < 0.5f) footMaxRho = std::max(footMaxRho, At(rho, x, midY));
 			}
 			const double relErr = initialMass > 0.0 ? std::fabs(finalMass - initialMass) / initialMass : 1.0;
-			const bool   ok = allFin && minRho >= -1e-6f && minCas >= -1e-6f && bandPeak > 0.02f && bandSpanMax > 20.0f &&
-			                crestMinRho < 0.99f && footMaxRho > 1.01f && relErr < 0.01;
+			// Also verify CSCascadeSmooth output via CascadeSrv() is finite, non-zero in cliff band, and smooth.
+			ID3D11Resource*  smoothRes = nullptr;
+			ID3D11Texture2D* smoothTex = nullptr;
+			float            smoothPeak = 0.0f;
+			double           smoothSum = 0.0;
+			bool             smoothOk = false;
+			if (auto* srv = a_sim.CascadeSrv()) {
+				srv->GetResource(&smoothRes);
+				if (smoothRes && SUCCEEDED(smoothRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&smoothTex)))) {
+					const auto smMass = Read32(a_dev, a_ctx, smoothTex, 4, 2);
+					smoothOk = AllFinite(smMass) && smoothTex != a_sim.CascadeTexture();
+					for (int i = 0; i < kRes * kRes; ++i) {
+						smoothSum += static_cast<double>(smMass[i]);
+						const int x = i % kRes, y = i / kRes;
+						if (y >= 16 && y < kRes - 16 && x >= 28 && x <= 32) smoothPeak = std::max(smoothPeak, smMass[i]);
+					}
+					smoothOk = smoothOk && smoothPeak > 0.02f && smoothPeak <= bandPeak + 1e-4f && smoothSum > 0.1;
+				}
+			}
+			SafeRelease(smoothTex);
+			SafeRelease(smoothRes);
+			const bool ok = allFin && minRho >= -1e-6f && minCas >= -1e-6f && bandPeak > 0.02f && bandSpanMax > 20.0f &&
+			                crestMinRho < 0.99f && footMaxRho > 1.01f && relErr < 0.01 && smoothOk;
 			Check(ok, "cliff cascade conserves mass, crosses cliff band, forms curtain and lands on lower floor",
-				"bandPeak=" + std::to_string(bandPeak) + ", spanMax=" + std::to_string(bandSpanMax) +
-					", crestRho=" + std::to_string(crestMinRho) + ", footRho=" + std::to_string(footMaxRho) +
-					", relMassErr=" + std::to_string(relErr));
+				"bandPeak=" + std::to_string(bandPeak) + ", smoothPeak=" + std::to_string(smoothPeak) +
+					", spanMax=" + std::to_string(bandSpanMax) + ", crestRho=" + std::to_string(crestMinRho) +
+					", footRho=" + std::to_string(footMaxRho) + ", relMassErr=" + std::to_string(relErr));
 			SafeRelease(hSrv);
 			SafeRelease(hTex);
 		}
@@ -3325,7 +3346,7 @@ int RunCascadeChecks()
 	WindSim     sim;
 	std::string error;
 	const bool  created = sim.Create(dev, kRes, error, 0);
-	Check(created, "wind compute shaders (with cascade)", created ? "17 kernels compiled" : error);
+	Check(created, "wind compute shaders (with cascade)", created ? "18 kernels compiled" : error);
 	if (created) {
 		TestOutdoorCascade(dev, ctx, sim);
 		TestIndoorCascade(dev, ctx, sim);
